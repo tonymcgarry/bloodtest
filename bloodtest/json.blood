@@ -1,0 +1,41 @@
+/// Reading JSON by name, with an absent or unreadable field as nothing.
+namespace bloodtest
+
+/// A field's value as JSON text.
+fn json_part(text: str, key: str) -> Option<str> {
+    let at = std.json.Cursor.new(std.bytes.of_str(text))
+    try {
+        match at.opt_field(key)? {
+            .Some(found) => Option<str>.Some(std.text.from_utf8_lossy(found.raw()?))
+            .None => .None
+        }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// A field's value when it is a string.
+fn json_text(text: str, key: str) -> Option<str> {
+    let at = std.json.Cursor.new(std.bytes.of_str(text))
+    try { at.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+/// A JSON string's own text, and anything else as it is.
+fn json_plain(text: str) -> str { std.json.Cursor.new(std.bytes.of_str(text)).as_str() ?? text.clone() }
+
+/// An element of a JSON array as JSON text.
+fn json_item(text: str, name: str) -> Option<str> {
+    let at = std.json.Cursor.new(std.bytes.of_str(text))
+    try { Option<str>.Some(std.text.from_utf8_lossy(at.index(std.text.parse_u64(name)?)?.raw()?)) } catch {
+        std.json.Bad { .. } | std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+/// The value at a dotted path of a JSON text, such as `order.lines.0.sku`: a string's own text, and
+/// anything else as JSON. Nothing when the path leads nowhere.
+pub fn json_at(text: str, path: str) -> Option<str> {
+    let here = text.clone()
+    for name in path.split(".") {
+        let next = if here.starts_with("[") { json_item(here, name) } else { json_part(here, name) }
+        match next { .Some(found) => { here = found }, .None => return .None }
+    }
+    .Some(json_plain(here))
+}

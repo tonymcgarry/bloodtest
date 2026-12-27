@@ -1,0 +1,581 @@
+/// The page a test drives. Every action waits until its element can be used, and the first thing that
+/// goes wrong is kept: later actions then do nothing, so a test body needs no error handling and
+/// reports the step that failed rather than what followed from it.
+namespace bloodtest
+
+/// The services a test body may use.
+pub bundle Access = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.HostLookup }
+
+/// Why a step failed, with what was wanted and what was there where the step compares.
+@derive(Eq, Show)
+pub struct Fault { pub message: str, pub expected: Option<str> = .None, pub actual: Option<str> = .None }
+
+fn Fault.new(message: str) -> Fault { Fault { message: message.clone() } }
+
+/// How the runner sets up each test's page.
+struct Setup {
+    base: str,
+    timeout_ms: u64,
+    expect_ms: u64,
+    headers: Vec<(str, str)>,
+    width: u64,
+    height: u64,
+    live: bool,
+}
+
+/// A canned answer for requests whose address holds `part`.
+struct Canned { part: str, status: u64, content_type: str, body: str }
+
+/// One browser page in a browser context of its own: no cookies, storage or cache from another test.
+pub linear struct Page {
+    link: Link,
+    setup: Setup,
+    session: str,
+    context: str,
+    title: str,
+    fault: Option<Fault>,
+    failed_step: str,
+    page_errors: Vec<str>,
+    canned: Vec<Canned>,
+    steps: Vec<str>,
+    until: u64,
+}
+
+const LEFT_BUTTON: str = "\"button\":\"left\",\"clickCount\""
+
+
+/// Whether every step so far went through. A loop that waits for the page should stop when it is false.
+pub fn Page.ok(p: Page) -> bool { p.fault is .None }
+
+/// Fails the test with a message of its own, unless it has failed already.
+pub fn Page.fail(mut p: Page, message: str) needs { Access } { let _ = p.settle<()>(message, std.perf.now_ns(), .Err(Fault.new(message))) }
+
+/// Fails the test unless `ok` holds.
+pub fn Page.check(mut p: Page, ok: bool, message: str) needs { Access } {
+    if p.ok() && !ok { p.fail(message) }
+}
+
+/// Fails the test unless `got` equals `want`.
+pub fn Page.equal<T: Eq + Show>(mut p: Page, got: T, want: T, what: str) needs { Access } {
+    if !p.ok() || got == want { return }
+    let fault = Fault { message: "${what}: wanted ${want}, got ${got}", expected: .Some("${want}"), actual: .Some("${got}") }
+    let _ = p.settle<()>(what, std.perf.now_ns(), .Err(fault))
+}
+
+/// Records how a step went and hands its value on. The first fault is the test's.
+fn Page.settle<T>(mut p: Page, step: str, started: u64, move result: Result<T, Fault>) -> Option<T> needs { Access } {
+    let ms = (std.perf.now_ns() - started) / 1_000_000
+    match move result {
+        .Ok(value) => {
+            p.note(step, ms, .None)
+            .Some(value)
+        }
+        .Err(fault) => {
+            p.note(step, ms, .Some(fault.clone()))
+            if p.fault is .None {
+                p.failed_step = step.clone()
+                p.fault = .Some(fault)
+            }
+            .None
+        }
+    }
+}
+
+fn Page.note(mut p: Page, step: str, ms: u64, fault: Option<Fault>) needs { Access } {
+    let line = "\"title\":${quoted(step)},\"durationMs\":${ms},\"status\":\"${if fault is .None { "passed" } else { "failed" }}\"${fault_json(fault)}"
+    if p.setup.live { say("{\"kind\":\"step\",\"testTitle\":${quoted(p.title)},\"category\":\"bloodtest\",${line}}") }
+    p.steps.push("{${line}}")
+}
+
+/// `fault` as the fields a report line adds for it, or nothing.
+fn fault_json(fault: Option<Fault>) -> str {
+    match fault {
+        .None => ""
+        .Some(f) => {
+            let out = ",\"error\":${quoted(f.message)}"
+            if f.expected is .Some(want) { out.push(",\"expected\":${quoted(want)}") }
+            if f.actual is .Some(got) { out.push(",\"actual\":${quoted(got)}") }
+            out
+        }
+    }
+}
+
+/// Runs one operation of the page's engine and returns its value as JSON text.
+fn Page.ask(mut p: Page, step: str, fields: str, ms: u64) -> Option<str> needs { Access } {
+    if !p.ok() { return .None }
+    let started = std.perf.now_ns()
+    let result: Result<str, Fault> = try { .Ok(p.engine(fields, ms)?) } catch { f => .Err(f) }
+    p.settle<str>(step, started, result)
+}
+
+/// One engine operation, retried while the page is being replaced by the next one. The page is asked
+/// to wait at most two seconds at a time, so an answer lost to a navigation costs no more than that.
+fn Page.engine(mut p: Page, fields: str, ms: u64) -> str needs { Access } fails { Fault } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    let last = Fault.new("the page did not answer in ${ms} ms")
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= p.until { fail Fault.new("the test ran out of time") }
+        let left = if end > now { (end - now) / 1_000_000 } else { 0 }
+        let slice = if left < 2_000 { left } else { 2_000 }
+        let script = "globalThis.__bloodtest?__bloodtest.run({\"ms\":${slice},${fields}}):\"install\""
+        let answer: Option<str> = try { .Some(p.evaluate(script, slice + 3_000)?) } catch {
+            f => {
+                if !gone(f.message) { fail f }
+                last = f
+                .None
+            }
+        }
+        match answer {
+            .Some(text) => {
+                if text == "install" { let _ = p.evaluate("${ENGINE},\"\"", 5_000)?; continue }
+                let at = text
+                let value = json_part(at, "v")
+                if value is .Some(v) { return v }
+                if json_text(at, "error") is .Some(why) { fail Fault.new(why) }
+                let why = json_text(at, "wait") ?? "it did not answer"
+                last = Fault { message: "${why} after ${ms} ms", expected: .None, actual: json_text(at, "got") }
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(5))
+        }
+        if std.sys.Clock.now() >= end { fail last }
+    }
+    fail last
+}
+
+/// Whether a protocol error says the page was replaced while it was being asked.
+fn gone(message: str) -> bool {
+    for part in ["context was destroyed", "Cannot find context", "navigated or closed", "No execution context", "Promise was collected", "no answer"] {
+        if message.contains(part) { return true }
+    }
+    false
+}
+
+/// Runs an expression in the page and returns the text it gives.
+fn Page.evaluate(mut p: Page, script: str, ms: u64) -> str needs { Access } fails { Fault } {
+    let answer = p.send("Runtime.evaluate", "{\"expression\":${quoted(script)},\"awaitPromise\":true,\"returnByValue\":true}", ms)?
+    let result = answer
+    if json_part(result, "exceptionDetails") is .Some(details) {
+        let at = details
+        let thrown = json_part(at, "exception") ?? "{}"
+        fail Fault.new(json_text(thrown, "description") ?? (json_text(at, "text") ?? "the page threw"))
+    }
+    let value = json_part(result, "result") ?? "{}"
+    json_text(value, "value") ?? ""
+}
+
+/// Sends a command to this page, taking in what the page reports meanwhile.
+fn Page.send(mut p: Page, method: str, params: str, ms: u64) -> str needs { Access } fails { Fault } {
+    let id = p.link.post(p.session, method, params)?
+    p.answer(id, method, ms)?
+}
+
+fn Page.answer(mut p: Page, id: u64, method: str, ms: u64) -> str needs { Access } fails { Fault } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), ms)
+    while true {
+        match p.link.next(method, deadline)? {
+            .Answer { id: got, result } => { if got == id { return result } }
+            .Refused { id: got, message } => { if got == id { fail Fault.new("${method}: ${message}") } }
+            .Event { method: name, params, session } => { if session == p.session { p.heard(name, params)? } }
+        }
+    }
+    fail Fault.new("${method}: no answer")
+}
+
+/// Takes in one event: page errors are kept, dialogs closed and requests with a canned answer answered.
+fn Page.heard(mut p: Page, name: str, params: str) needs { Access } fails { Fault } {
+    let at = params
+    if name == "Runtime.exceptionThrown" {
+        let details = json_part(at, "exceptionDetails") ?? "{}"
+        let inside = details
+        let thrown = json_part(inside, "exception") ?? "{}"
+        p.page_errors.push(json_text(thrown, "description") ?? (json_text(inside, "text") ?? details))
+    }
+    if name == "Page.javascriptDialogOpening" { let _ = p.link.post(p.session, "Page.handleJavaScriptDialog", "{\"accept\":false}")? }
+    if name == "Fetch.requestPaused" {
+        let id = quoted(json_text(at, "requestId") ?? "")
+        let request = json_part(at, "request") ?? "{}"
+        let url = json_text(request, "url") ?? ""
+        for i in 0..p.canned.len() {
+            let c = p.canned[p.canned.len() - 1 - i].clone()
+            if !url.contains(c.part) { continue }
+            let body = std.enc.base64_str(std.bytes.of_str(c.body), std.enc.Base64.Standard)
+            let _ = p.link.post(p.session, "Fetch.fulfillRequest", "{\"requestId\":${id},\"responseCode\":${c.status},\"responseHeaders\":[{\"name\":\"Content-Type\",\"value\":${quoted(c.content_type)}}],\"body\":\"${body}\"}")?
+            return
+        }
+        let _ = p.link.post(p.session, "Fetch.continueRequest", "{\"requestId\":${id}}")?
+    }
+}
+
+/// Opens the browser context and page the first time a test needs one, so a test that only calls an
+/// API never starts a browser.
+fn Page.open(mut p: Page) needs { Access } fails { Fault } {
+    if !p.session.is_empty() { return }
+    p.link.connect()?
+    p.context = json_text(p.send("Target.createBrowserContext", "{\"disposeOnDetach\":true}", 20_000)?, "browserContextId") ?? ""
+    let target = json_text(p.send("Target.createTarget", "{\"url\":\"about:blank\",\"browserContextId\":${quoted(p.context)},\"width\":${p.setup.width},\"height\":${p.setup.height}}", 20_000)?, "targetId") ?? ""
+    p.session = json_text(p.send("Target.attachToTarget", "{\"targetId\":${quoted(target)},\"flatten\":true}", 20_000)?, "sessionId") ?? ""
+    let _ = p.link.post(p.session, "Page.enable", "{}")?
+    let _ = p.link.post(p.session, "Runtime.enable", "{}")?
+    let _ = p.link.post(p.session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quoted(ENGINE)}}")?
+    let _ = p.send("Emulation.setDeviceMetricsOverride", "{\"width\":${p.setup.width},\"height\":${p.setup.height},\"deviceScaleFactor\":1,\"mobile\":false}", 5_000)?
+    if p.setup.headers.len() > 0 {
+        let sent = "{"
+        for i in 0..p.setup.headers.len() {
+            if i > 0 { sent.push(",") }
+            sent.push("${quoted(p.setup.headers[i].0)}:${quoted(p.setup.headers[i].1)}")
+        }
+        let _ = p.link.post(p.session, "Network.enable", "{}")?
+        let _ = p.send("Network.setExtraHTTPHeaders", "{\"headers\":${sent}}}", 5_000)?
+    }
+}
+
+/// `path` on the base address, or `path` itself when it is a whole address.
+fn Page.address(p: Page, path: str) -> str {
+    if path.contains("://") || path.starts_with("about:") || path.starts_with("data:") { return path.clone() }
+    let base = if p.setup.base.ends_with("/") { p.setup.base[0..p.setup.base.len() - 1].clone() } else { p.setup.base.clone() }
+    if path.starts_with("/") { "${base}${path}" } else { "${base}/${path}" }
+}
+
+/// Opens an address, waiting until the document and its scripts have been read.
+pub fn Page.goto(mut p: Page, path: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let url = p.address(path)
+    let result: Result<(), Fault> = try {
+        p.open()?
+        let answer = p.send("Page.navigate", "{\"url\":${quoted(url)}}", p.setup.timeout_ms)?
+        if json_text(answer, "errorText") is .Some(why) { fail Fault.new("${url} did not open: ${why}") }
+        let _ = p.engine("\"op\":\"ready\"", p.setup.timeout_ms)?
+        .Ok(())
+    } catch { f => .Err(f) }
+    let _ = p.settle<()>("goto ${path}", started, result)
+}
+
+/// Loads the page again.
+pub fn Page.reload(mut p: Page) needs { Access } {
+    let here = p.url()
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try {
+        let _ = p.evaluate("(globalThis.__bloodtest_old=1,\"\")", 5_000)?
+        let _ = p.send("Page.reload", "{}", p.setup.timeout_ms)?
+        let _ = p.engine("\"op\":\"until\",\"key\":\"!globalThis.__bloodtest_old&&document.readyState!=='loading'\"", p.setup.timeout_ms)?
+        .Ok(())
+    } catch { f => .Err(f) }
+    let _ = p.settle<()>("reload ${here}", started, result)
+}
+
+/// The page's address.
+pub fn Page.url(mut p: Page) -> str needs { Access } { p.js("location.href") }
+
+/// What a JavaScript expression gives, as text. A promise is waited for.
+pub fn Page.js(mut p: Page, expression: str) -> str needs { Access } {
+    if !p.ok() { return "" }
+    let started = std.perf.now_ns()
+    let result: Result<str, Fault> = try {
+        p.open()?
+        .Ok(p.evaluate("(async()=>{const v=await (${expression});return typeof v===\"string\"?v:JSON.stringify(v)??\"\"})()", p.setup.timeout_ms)?)
+    } catch { f => .Err(f) }
+    p.settle<str>("evaluate", started, result) ?? ""
+}
+
+/// What a JavaScript function gives for an element, as text.
+pub fn Page.js_on(mut p: Page, at: Locator, function: str) -> str needs { Access } {
+    plain(p.ask("evaluate on ${at}", "\"op\":\"eval\",\"at\":${at.steps_json()},\"key\":${quoted(function)}", p.setup.timeout_ms))
+}
+
+/// Waits until a JavaScript expression, or function, gives something true.
+pub fn Page.wait_until(mut p: Page, expression: str) needs { Access } {
+    let _ = p.ask("wait until ${expression}", "\"op\":\"until\",\"key\":${quoted(expression)}", p.setup.timeout_ms)
+}
+
+/// Resizes the window.
+pub fn Page.resize(mut p: Page, width: u64, height: u64) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try {
+        p.open()?
+        let _ = p.send("Emulation.setDeviceMetricsOverride", "{\"width\":${width},\"height\":${height},\"deviceScaleFactor\":1,\"mobile\":false}", 5_000)?
+        .Ok(())
+    } catch { f => .Err(f) }
+    let _ = p.settle<()>("resize to ${width} by ${height}", started, result)
+}
+
+/// Answers requests whose address holds `part` with `body`, in place of the network.
+pub fn Page.answer_requests(mut p: Page, part: str, status: u64, content_type: str, body: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    p.canned.push(Canned { part: part.clone(), status, content_type: content_type.clone(), body: body.clone() })
+    let result: Result<(), Fault> = try {
+        p.open()?
+        if p.canned.len() == 1 { let _ = p.send("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\"}]}", 5_000)? }
+        .Ok(())
+    } catch { f => .Err(f) }
+    let _ = p.settle<()>("answer requests for ${part}", started, result)
+}
+
+/// Where an element can be clicked, as the coordinate fields of an input event, once it can be.
+fn Page.point(mut p: Page, at: Locator) -> (str, bool) needs { Access } fails { Fault } {
+    let c = p.engine("\"op\":\"point\",\"at\":${at.steps_json()}", p.setup.timeout_ms)?
+    let x = json_part(c, "x") ?? "0"
+    let y = json_part(c, "y") ?? "0"
+    ("\"x\":${x},\"y\":${y}", (json_part(c, "checked") ?? "") == "true")
+}
+
+/// Moves the mouse to a point and presses `times` times. The events are sent together, and only the
+/// last answer is waited for.
+fn Page.press_at(mut p: Page, point: str, times: u64) needs { Access } fails { Fault } {
+    let last = p.link.post(p.session, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",${point}}")?
+    for n in 1..times + 1 {
+        let _ = p.link.post(p.session, "Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",${point},${LEFT_BUTTON}:${n}}")?
+        last = p.link.post(p.session, "Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",${point},${LEFT_BUTTON}:${n}}")?
+    }
+    let _ = p.answer(last, "Input.dispatchMouseEvent", p.setup.timeout_ms)?
+}
+
+fn Page.click_times(mut p: Page, at: Locator, times: u64, step: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try {
+        let point = p.point(at)?
+        p.press_at(point.0, times)?
+        .Ok(())
+    } catch { f => .Err(f) }
+    let _ = p.settle<()>(step, started, result)
+}
+
+/// Clicks an element with the mouse, once it is visible, still, enabled and not covered.
+pub fn Page.click(mut p: Page, at: Locator) needs { Access } { p.click_times(at, 1, "click ${at}") }
+
+pub fn Page.double_click(mut p: Page, at: Locator) needs { Access } { p.click_times(at, 2, "double click ${at}") }
+
+/// Rests the mouse on an element.
+pub fn Page.hover(mut p: Page, at: Locator) needs { Access } { p.click_times(at, 0, "hover over ${at}") }
+
+/// Clicks at a point of the window.
+pub fn Page.click_at(mut p: Page, x: f64, y: f64) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try { p.press_at("\"x\":${x},\"y\":${y}", 1)?; .Ok(()) } catch { f => .Err(f) }
+    let _ = p.settle<()>("click at ${x}, ${y}", started, result)
+}
+
+/// Presses the mouse at one point and lets it go at another.
+pub fn Page.drag(mut p: Page, x: f64, y: f64, to_x: f64, to_y: f64) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try {
+        let method = "Input.dispatchMouseEvent"
+        let _ = p.link.post(p.session, method, "{\"type\":\"mouseMoved\",\"x\":${x},\"y\":${y}}")?
+        let _ = p.link.post(p.session, method, "{\"type\":\"mousePressed\",\"x\":${x},\"y\":${y},${LEFT_BUTTON}:1}")?
+        for n in 1..6u64 {
+            let part = n.to_f64() / 5.0
+            let _ = p.link.post(p.session, method, "{\"type\":\"mouseMoved\",\"x\":${x + (to_x - x) * part},\"y\":${y + (to_y - y) * part},\"button\":\"left\",\"buttons\":1}")?
+        }
+        let _ = p.send(method, "{\"type\":\"mouseReleased\",\"x\":${to_x},\"y\":${to_y},${LEFT_BUTTON}:1}", p.setup.timeout_ms)?
+        .Ok(())
+    } catch { f => .Err(f) }
+    let _ = p.settle<()>("drag", started, result)
+}
+
+/// Sets a checkbox, radio button or switch on or off.
+pub fn Page.set_checked(mut p: Page, at: Locator, on: bool) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try {
+        let point = p.point(at)?
+        if point.1 != on { p.press_at(point.0, 1)? }
+        if p.engine("\"op\":\"expect\",\"what\":\"checked\",\"at\":${at.steps_json()},\"value\":\"${on}\",\"mode\":\"exact\"", p.setup.expect_ms)? != "true" { fail Fault.new("it did not change") }
+        .Ok(())
+    } catch { f => .Err(f) }
+    let _ = p.settle<()>("${if on { "check" } else { "uncheck" }} ${at}", started, result)
+}
+
+/// Replaces what a field holds.
+pub fn Page.fill(mut p: Page, at: Locator, value: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try {
+        let state = p.engine("\"op\":\"edit\",\"at\":${at.steps_json()},\"key\":${quoted(value)}", p.setup.timeout_ms)?
+        if value.is_empty() {
+            if state == "\"selected\"" { p.press_key("Delete")? }
+        } else if state != "\"set\"" {
+            let _ = p.send("Input.insertText", "{\"text\":${quoted(value)}}", p.setup.timeout_ms)?
+        }
+        .Ok(())
+    } catch { f => .Err(f) }
+    let _ = p.settle<()>("fill ${at}", started, result)
+}
+
+/// Picks an option of a select by its value, or by its label.
+pub fn Page.choose(mut p: Page, at: Locator, option: str) needs { Access } {
+    let _ = p.ask("choose \"${option}\" in ${at}", "\"op\":\"choose\",\"at\":${at.steps_json()},\"key\":${quoted(option)}", p.setup.timeout_ms)
+}
+
+/// Presses a key, or keys held together such as `Shift+Tab`, where the focus is.
+pub fn Page.press(mut p: Page, keys: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try { p.press_key(keys)?; .Ok(()) } catch { f => .Err(f) }
+    let _ = p.settle<()>("press ${keys}", started, result)
+}
+
+fn Page.press_key(mut p: Page, keys: str) needs { Access } fails { Fault } {
+    let key = key_event(keys)?
+    let _ = p.link.post(p.session, "Input.dispatchKeyEvent", "{\"type\":\"${if key.text.is_empty() { "rawKeyDown" } else { "keyDown" }}\",${key.fields}${key.text}}")?
+    let _ = p.send("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",${key.fields}}", p.setup.timeout_ms)?
+}
+
+fn Page.read(mut p: Page, at: Locator, what: str, key: str) -> str needs { Access } {
+    plain(p.ask("read the ${what} of ${at}", "\"op\":\"read\",\"at\":${at.steps_json()},\"what\":\"${what}\",\"key\":${quoted(key)}", p.setup.timeout_ms))
+}
+
+/// The text an element holds.
+pub fn Page.text(mut p: Page, at: Locator) -> str needs { Access } { p.read(at, "text", "") }
+
+/// What a field holds.
+pub fn Page.value(mut p: Page, at: Locator) -> str needs { Access } { p.read(at, "value", "") }
+
+/// An attribute's text, empty when the element has none.
+pub fn Page.attr(mut p: Page, at: Locator, name: str) -> str needs { Access } { p.read(at, "attr", name) }
+
+/// A computed style of an element.
+pub fn Page.style(mut p: Page, at: Locator, property: str) -> str needs { Access } { p.read(at, "css", property) }
+
+/// Where an element is in the window.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Box { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+
+pub fn Page.box(mut p: Page, at: Locator) -> Box needs { Access } {
+    let none = Box { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    match p.ask("measure ${at}", "\"op\":\"read\",\"at\":${at.steps_json()},\"what\":\"box\"", p.setup.timeout_ms) {
+        .Some(raw) => std.json.decode<Box>(raw) ?? none
+        .None => none
+    }
+}
+
+/// How many elements there are now, without waiting.
+pub fn Page.count(mut p: Page, at: Locator) -> u64 needs { Access } {
+    match p.ask("count ${at}", "\"op\":\"count\",\"at\":${at.steps_json()}", 0) {
+        .Some(raw) => std.text.parse_u64(raw) ?? 0
+        .None => 0
+    }
+}
+
+/// Whether an element is visible now, without waiting.
+pub fn Page.is_visible(mut p: Page, at: Locator) -> bool needs { Access } {
+    (p.ask("look for ${at}", "\"op\":\"is_visible\",\"at\":${at.steps_json()}", 0) ?? "") == "true"
+}
+
+/// The text of every element there is now, without waiting.
+pub fn Page.texts(mut p: Page, at: Locator) -> Vec<str> needs { Access } { p.all(at, "text", "") }
+
+/// An attribute of every element there is now, without waiting.
+pub fn Page.attrs(mut p: Page, at: Locator, name: str) -> Vec<str> needs { Access } { p.all(at, "attr", name) }
+
+fn Page.all(mut p: Page, at: Locator, what: str, key: str) -> Vec<str> needs { Access } {
+    match p.ask("read every ${at}", "\"op\":\"all\",\"at\":${at.steps_json()},\"what\":\"${what}\",\"key\":${quoted(key)}", 0) {
+        .Some(raw) => std.json.decode<Vec<str>>(raw) ?? []
+        .None => []
+    }
+}
+
+/// Runs a check that waits, adding what was wanted to the fault when it does not come.
+fn Page.expect(mut p: Page, step: str, fields: str, want: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try { let _ = p.engine(fields, p.setup.expect_ms)?; .Ok(()) } catch {
+        f => {
+            let there = match f.actual { .Some(got) => ", got \"${got}\"", .None => "" }
+            .Err(Fault { message: "${step}: ${f.message}${there}", expected: .Some(want.clone()), actual: f.actual })
+        }
+    }
+    let _ = p.settle<()>(step, started, result)
+}
+
+/// Waits until an element is visible.
+pub fn Page.expect_visible(mut p: Page, at: Locator) needs { Access } {
+    p.expect("expect ${at} to be visible", "\"op\":\"visible\",\"at\":${at.steps_json()}", "visible")
+}
+
+/// Waits until no element is visible, or there is none.
+pub fn Page.expect_hidden(mut p: Page, at: Locator) needs { Access } {
+    p.expect("expect ${at} to be hidden", "\"op\":\"hidden\",\"at\":${at.steps_json()}", "hidden")
+}
+
+/// Waits until there are exactly `n` elements.
+pub fn Page.expect_count(mut p: Page, at: Locator, n: u64) needs { Access } {
+    p.expect("expect ${n} of ${at}", "\"op\":\"expect_count\",\"at\":${at.steps_json()},\"n\":${n}", "${n}")
+}
+
+/// Waits until an element's text holds `words`, whatever their case and spacing.
+pub fn Page.expect_text(mut p: Page, at: Locator, words: str) needs { Access } { p.expect_read(at, "text", "", words, "part") }
+
+/// Waits until an element's whole text is `words`.
+pub fn Page.expect_exact_text(mut p: Page, at: Locator, words: str) needs { Access } { p.expect_read(at, "text", "", words, "exact") }
+
+/// Waits until an element's text matches a JavaScript regular expression.
+pub fn Page.expect_match(mut p: Page, at: Locator, pattern: str) needs { Access } { p.expect_read(at, "text", "", pattern, "regex") }
+
+/// Waits until a field holds exactly `value`.
+pub fn Page.expect_value(mut p: Page, at: Locator, value: str) needs { Access } { p.expect_read(at, "value", "", value, "exact") }
+
+/// Waits until an attribute is exactly `value`.
+pub fn Page.expect_attr(mut p: Page, at: Locator, name: str, value: str) needs { Access } { p.expect_read(at, "attr", name, value, "exact") }
+
+/// Waits until an element is enabled, or disabled.
+pub fn Page.expect_enabled(mut p: Page, at: Locator, on: bool) needs { Access } { p.expect_read(at, "enabled", "", "${on}", "exact") }
+
+/// Waits until an element is checked, or not.
+pub fn Page.expect_checked(mut p: Page, at: Locator, on: bool) needs { Access } { p.expect_read(at, "checked", "", "${on}", "exact") }
+
+/// Waits until the page's address holds `part`.
+pub fn Page.expect_url(mut p: Page, part: str) needs { Access } {
+    p.expect("expect the address to hold ${part}", "\"op\":\"url\",\"value\":${quoted(part)},\"mode\":\"part\"", part)
+}
+
+fn Page.expect_read(mut p: Page, at: Locator, what: str, key: str, want: str, how: str) needs { Access } {
+    let name = if key.is_empty() { what.clone() } else { key.clone() }
+    p.expect("expect the ${name} of ${at} to be ${want}", "\"op\":\"expect\",\"at\":${at.steps_json()},\"what\":\"${what}\",\"key\":${quoted(key)},\"value\":${quoted(want)},\"mode\":\"${how}\"", want)
+}
+
+/// The errors the page's own scripts have thrown and not caught.
+pub fn Page.errors(mut p: Page) -> Vec<str> needs { Access } {
+    // A round trip first, so errors already on their way are in.
+    if p.ok() && !p.session.is_empty() { let _ = p.js("0") }
+    p.page_errors.clone()
+}
+
+/// Fails the test if the page's own scripts threw an error.
+pub fn Page.expect_no_errors(mut p: Page) needs { Access } {
+    let errors = p.errors()
+    if errors.len() > 0 { p.fail("the page threw: ${std.text.join(errors, "; ")}") }
+}
+
+/// Writes a PNG of the window to `path`.
+pub fn Page.screenshot(mut p: Page, path: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try { p.capture(path)?; .Ok(()) } catch { f => .Err(f) }
+    let _ = p.settle<()>("screenshot ${path}", started, result)
+}
+
+fn Page.capture(mut p: Page, path: str) needs { Access } fails { Fault } {
+    let answer = p.send("Page.captureScreenshot", "{\"format\":\"png\"}", 15_000)?
+    let data = json_text(answer, "data") ?? ""
+    try {
+        std.sys.Fs.write(path, std.enc.base64_decode_vec(std.bytes.of_str(data), std.enc.Base64.Standard)?)?
+    } catch {
+        std.Malformed { .. } => fail Fault.new("the browser sent a screenshot that is not base64")
+        std.sys.IoError { path: at, .. } => fail Fault.new("the screenshot could not be written to ${at}")
+    }
+}
+
+/// The value of an answer as plain text: a JSON string's own text, `null` as nothing.
+fn plain(raw: Option<str>) -> str {
+    match raw {
+        .None => ""
+        .Some(v) => { if v == "null" { "" } else { json_plain(v) } }
+    }
+}

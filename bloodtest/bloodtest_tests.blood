@@ -1,0 +1,65 @@
+/// The parts of bloodtest that need no browser.
+namespace bloodtest
+
+test "a locator writes its steps for the engine and names itself for a person" {
+    let l = css("#payees").find(role("button", "Add")).with_text("it's \"quoted\"").nth(-1)
+    let json = l.steps_json()
+    assert json_at(json, "0.value") == .Some("#payees")
+    assert json_at(json, "1.role") == .Some("button")
+    assert json_at(json, "1.mode") == .Some("part")
+    assert json_at(json, "2.value") == .Some("it's \"quoted\"")
+    assert json_at(json, "3.n") == .Some("-1")
+    assert "${l}" == "#payees › button \"Add\" › with text \"it's \"quoted\"\" › nth -1"
+}
+
+test "exact and regex change the last step only" {
+    let json = text("a").find(text("b")).exact().steps_json()
+    assert json_at(json, "0.mode") == .Some("part")
+    assert json_at(json, "1.mode") == .Some("exact")
+    assert json_at(text("^a$").regex().steps_json(), "0.mode") == .Some("regex")
+}
+
+test "a locator given to another is left as it was" {
+    let base = css("li")
+    let _ = base.nth(2)
+    assert json_at(base.steps_json(), "1") == .None
+}
+
+test "json_at follows a path and gives nothing where it ends" {
+    let text = "{\"order\": {\"lines\": [{\"sku\": \"A\"}, {\"sku\": \"B\", \"n\": 2}]}}"
+    assert json_at(text, "order.lines.1.sku") == .Some("B")
+    assert json_at(text, "order.lines.1.n") == .Some("2")
+    assert json_at(text, "order.lines.7.sku") == .None
+    assert json_at(text, "order.total") == .None
+}
+
+test "keys are named as the browser names them" {
+    let tab = key_event("Shift+Tab")?
+    assert json_at("{${tab.fields}}", "modifiers") == .Some("8")
+    assert json_at("{${tab.fields}}", "windowsVirtualKeyCode") == .Some("9")
+    let letter = key_event("a")?
+    assert json_at("{${letter.fields}}", "code") == .Some("KeyA")
+    assert letter.text == ",\"text\":\"a\""
+    assert key_event("Control+a")?.text == ""
+    let refused = try { let _ = key_event("Nope")?; false } catch { Fault { .. } => true }
+    assert refused
+}
+
+test "a message is an answer, a refusal or an event" {
+    match heard("{\"id\":3,\"result\":{\"a\":1}}") { .Answer { id, result } => { assert id == 3 && result == "{\"a\":1}" }, _ => { assert false } }
+    match heard("{\"id\":4,\"error\":{\"message\":\"no\"}}") { .Refused { id, message } => { assert id == 4 && message == "no" }, _ => { assert false } }
+    match heard("{\"method\":\"Page.x\",\"params\":{},\"sessionId\":\"s\"}") { .Event { method, session, .. } => { assert method == "Page.x" && session == "s" }, _ => { assert false } }
+}
+
+fn made(index: u64, status: str, line: str, note: str) -> Outcome {
+    Outcome { index, title: "t${index}", status: status.clone(), ms: 5, line: line.clone(), note: note.clone() }
+}
+
+test "the report keeps failures, skips and what the second browser said" {
+    let report = report_json([made(0, "passed", "{}", "failed in A, passed in B"), made(1, "failed", "{\"error\":\"why\"}", ""), made(2, "skipped", "{\"reason\":\"later\"}", "")], [], 9)
+    assert json_at(report, "suites.0.specs.0.ok") == .Some("true")
+    assert json_at(report, "suites.0.specs.0.tests.0.annotations.0.description") == .Some("failed in A, passed in B")
+    assert json_at(report, "suites.0.specs.1.tests.0.results.0.error.message") == .Some("why")
+    assert json_at(report, "suites.0.specs.2.tests.0.status") == .Some("skipped")
+    assert json_at(report, "stats.unexpected") == .Some("1")
+}

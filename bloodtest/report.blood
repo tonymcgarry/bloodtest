@@ -1,0 +1,37 @@
+/// The report, in the JSON format Playwright writes, so tools that read those reports read these.
+namespace bloodtest
+
+fn report_json(outcomes: Vec<Outcome>, faults: Vec<str>, ms: u64) -> str {
+    let specs: Vec<str> = []
+    for o in outcomes { specs.push(spec_json(o)) }
+    let errors: Vec<str> = []
+    for f in faults { errors.push("{\"message\":${quoted(f)}}") }
+    let stats = "{\"expected\":${tally(outcomes, "passed")},\"unexpected\":${tally(outcomes, "failed")},\"skipped\":${tally(outcomes, "skipped")},\"flaky\":0,\"duration\":${ms}}"
+    "{\"config\":{},\"suites\":[{\"title\":\"\",\"specs\":[${std.text.join(specs, ",")}],\"suites\":[]}],\"errors\":[${std.text.join(errors, ",")}],\"stats\":${stats}}\n"
+}
+
+fn tally(outcomes: Vec<Outcome>, status: str) -> u64 {
+    let n: u64 = 0
+    for o in outcomes { if o.status == status { n += 1 } }
+    n
+}
+
+fn spec_json(o: Outcome) -> str {
+    let line = o.line.clone()
+    let error = match json_text(line, "error") { .Some(why) => ",\"error\":{\"message\":${quoted(why)}}", .None => "" }
+    let shot = json_text(line, "shot") ?? ""
+    let attached = if shot.is_empty() { "" } else { "{\"name\":\"screenshot\",\"contentType\":\"image/png\",\"path\":${quoted(shot)}}" }
+    let verdict = match o.status { "passed" => "expected", "skipped" => "skipped", _ => "unexpected" }
+    let told = if o.note.is_empty() { json_text(line, "reason") ?? "" } else { o.note.clone() }
+    let notes = if told.is_empty() { "" } else { "{\"type\":\"${if o.note.is_empty() { "skip" } else { "browser" }}\",\"description\":${quoted(told)}}" }
+    let result = "{\"status\":\"${o.status}\",\"duration\":${o.ms}${error},\"attachments\":[${attached}],\"steps\":${json_part(line, "steps") ?? "[]"},\"pageErrors\":${json_part(line, "pageErrors") ?? "[]"}}"
+    "{\"title\":${quoted(o.title)},\"ok\":${o.status != "failed"},\"tests\":[{\"status\":\"${verdict}\",\"annotations\":[${notes}],\"results\":[${result}]}]}"
+}
+
+/// Prints how the run went and returns the program's exit code.
+fn summary(outcomes: Vec<Outcome>, faults: Vec<str>, ms: u64) -> u8 needs { std.sys.Stdio } {
+    for f in faults { std.sys.Stdio.eprintln(f) }
+    let failed = tally(outcomes, "failed")
+    std.sys.Stdio.eprintln("${tally(outcomes, "passed")} passed, ${failed} failed, ${tally(outcomes, "skipped")} skipped in ${ms} ms")
+    if faults.len() > 0 { 2 } else if failed > 0 { 1 } else { 0 }
+}

@@ -1,0 +1,100 @@
+/// The connection to the browser, in the Chrome DevTools Protocol that Blood Browser and Chromium
+/// both speak.
+namespace bloodtest
+
+/// One worker's connection. It is made when a test first needs the browser.
+linear struct Link { conn: Option<http.WsConn>, last_id: u64 }
+
+enum Heard {
+    Answer { id: u64, result: str },
+    Refused { id: u64, message: str },
+    Event { method: str, params: str, session: str },
+}
+
+/// Large enough for a full-page screenshot.
+const MAX_MESSAGE_BYTES: u64 = 67_108_864
+
+/// The marker before every line a worker writes for the runner, so a test's own prints are not taken for one.
+const WORKER_MARK: str = "@@BLOODTEST@@"
+
+/// Connects to the browser the runner keeps warm, asking for its address on standard output and
+/// reading it from standard input. Only the first test that needs a browser pays for one.
+fn Link.connect(mut l: Link) needs { Access } fails { Fault } {
+    if l.conn is .Some(_) { return }
+    let url = try {
+        std.sys.Stdio.write_out("${WORKER_MARK}{\"kind\":\"browser\"}\n")?
+        let read = std.bytes.Bytes.new()
+        while !(read.to_str() ?? "").contains("\n") {
+            if std.sys.Stdio.read_in(mut read)? == 0 { break }
+        }
+        (read.to_str() ?? "").trim()
+    } catch { std.sys.IoError { kind, .. } => "the runner could not be asked for a browser: ${kind}" }
+    if !url.starts_with("ws") { fail Fault.new(if url.is_empty() { "there is no browser to connect to" } else { url }) }
+    let client = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE_BYTES, max_message_bytes: MAX_MESSAGE_BYTES }
+    let conn = try { http.WsConn.connect(url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true, client })? } catch {
+        e => fail Fault.new("the browser at ${url} refused the connection: ${e}")
+    }
+    l.keep(conn)
+}
+
+/// Lends the connection out for one call. The caller puts it back.
+fn Link.take(mut l: Link) -> http.WsConn fails { Fault } {
+    match std.mem.replace(mut l.conn, .None) {
+        .Some(conn) => conn
+        .None => fail Fault.new("open a page first")
+    }
+}
+
+/// Puts the connection back.
+fn Link.keep(mut l: Link, move conn: http.WsConn) needs { Access } {
+    match std.mem.replace(mut l.conn, .Some(conn)) {
+        .Some(old) => old.abort()
+        .None => {}
+    }
+}
+
+/// Sends a command without waiting for its answer, and returns its number.
+fn Link.post(mut l: Link, session: str, method: str, params: str) -> u64 needs { Access } fails { Fault } {
+    l.last_id += 1
+    let tail = if session.is_empty() { "" } else { ",\"sessionId\":${quoted(session)}" }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 10_000)
+    let conn = l.take()?
+    let sent = try {
+        conn.send_text("{\"id\":${l.last_id},\"method\":\"${method}\",\"params\":${params}${tail}}", deadline)?
+        ""
+    } catch { e => "${e}" }
+    l.keep(conn)
+    if !sent.is_empty() { fail Fault.new("${method}: the browser went away (${sent})") }
+    l.last_id
+}
+
+/// The next message from the browser. `method` names what is being waited for, for the fault.
+fn Link.next(mut l: Link, method: str, deadline: u64) -> Heard needs { Access } fails { Fault } {
+    while true {
+        let conn = l.take()?
+        let event: Result<Option<http.WsEvent>, str> = try { .Ok(conn.next_event(deadline)?) } catch { e => .Err("${e}") }
+        l.keep(conn)
+        match event {
+            .Ok(.Some(.Message(.Text(text)))) => return heard(text)
+            .Ok(.Some(_)) => {}
+            .Ok(.None) => fail Fault.new("${method}: the browser closed the connection")
+            .Err(why) => fail Fault.new("${method}: no answer (${why})")
+        }
+    }
+    fail Fault.new("${method}: no answer")
+}
+
+fn heard(text: str) -> Heard {
+    let id = std.text.parse_u64(json_part(text, "id") ?? "0") ?? 0
+    if id == 0 { return .Event { method: json_text(text, "method") ?? "", params: json_part(text, "params") ?? "{}", session: json_text(text, "sessionId") ?? "" } }
+    if json_part(text, "error") is .Some(error) { return .Refused { id, message: json_text(error, "message") ?? error } }
+    .Answer { id, result: json_part(text, "result") ?? "{}" }
+}
+
+fn Link.close(move l: Link) needs { Access } {
+    let Link { conn, .. } = l
+    match move conn {
+        .Some(open) => open.close(http.WsClose.normal(), 200)
+        .None => {}
+    }
+}

@@ -1,0 +1,121 @@
+/// bloodtest tried on the page `test/selftest.mjs` serves. Tests whose title
+/// starts with `[fails]` are meant to fail: it checks what they report.
+namespace suites.selftest
+
+const BUTTON: str = "button"
+
+pub fn main() -> u8 {
+    provide { bloodtest.Host } {
+        bloodtest.run() { t =>
+            t.test("finds elements by role, label, text and CSS, inside a shadow root too") { page =>
+                page.goto("/")
+                page.expect_text(bloodtest.role("heading", "Payees"), "Payees")
+                page.expect_count(bloodtest.css("#payees li"), 2)
+                page.expect_exact_text(bloodtest.css("#payees li").first(), "Grace Hopper")
+                page.expect_exact_text(bloodtest.css("#payees li").last(), "Alan Turing")
+                page.expect_attr(bloodtest.role("link", "Statement"), "href", "/statement")
+                page.expect_visible(bloodtest.text("In the shadow").exact())
+                page.expect_count(bloodtest.css("li").with_text("turing"), 1)
+                page.expect_count(bloodtest.css("section").with(bloodtest.role(BUTTON, "Add")), 1)
+                page.expect_count(bloodtest.css("#payees").find(bloodtest.text("Grace")), 1)
+                page.expect_count(bloodtest.role(BUTTON, "^Add$").regex(), 1)
+                page.equal(page.count(bloodtest.role(BUTTON, "Never shown")), 0, "buttons a reader cannot reach")
+            }
+            t.test("types, picks and ticks with real input") { page =>
+                page.goto("/")
+                page.fill(bloodtest.label("Payee"), "Ada \"the first\" Lovelace ✓")
+                page.choose(bloodtest.label("Currency"), "Euro")
+                page.set_checked(bloodtest.label("Save as a template"), true)
+                page.click(bloodtest.role(BUTTON, "Add"))
+                page.expect_exact_text(bloodtest.css("#payees li").last(), "Ada \"the first\" Lovelace ✓ EUR template")
+                page.expect_value(bloodtest.label("Payee"), "")
+                page.expect_no_errors()
+            }
+            t.test("sends a form with the keyboard and empties a field") { page =>
+                page.goto("/")
+                page.fill(bloodtest.label("Payee"), "wrong")
+                page.fill(bloodtest.label("Payee"), "")
+                page.expect_value(bloodtest.label("Payee"), "")
+                page.fill(bloodtest.label("Payee"), "Katherine")
+                page.press("Enter")
+                page.expect_text(bloodtest.css("#payees li").last(), "Katherine")
+            }
+            t.test("waits for a button that comes late, disabled at first") { page =>
+                page.goto("/")
+                page.click(bloodtest.role(BUTTON, "Load more"))
+                page.click(bloodtest.role(BUTTON, "Ready"))
+                page.expect_text(bloodtest.css("#late"), "clicked once ready")
+            }
+            t.test("waits until nothing covers the button") { page =>
+                page.goto("/")
+                page.click(bloodtest.role(BUTTON, "Cover"))
+                page.click(bloodtest.role(BUTTON, "Under"))
+                page.expect_text(bloodtest.css("#cover-log"), "clicked after the cover left")
+            }
+            t.test("clicks a line of an SVG on the line") { page =>
+                page.goto("/")
+                page.click(bloodtest.css("#curve"))
+                page.expect_text(bloodtest.css("#svg-log"), "curve")
+            }
+            t.test("follows a link and comes back with a fresh page") { page =>
+                page.goto("/")
+                page.click(bloodtest.role("link", "Statement"))
+                page.expect_url("/statement")
+                page.expect_visible(bloodtest.text("Nothing here yet"))
+                page.reload()
+                page.expect_visible(bloodtest.text("Nothing here yet"))
+            }
+            t.test("keeps each test's storage to itself (first)") { page =>
+                page.goto("/")
+                page.equal(page.js("localStorage.getItem('mark') ?? 'none'"), "none", "the stored mark")
+                let _ = page.js("localStorage.setItem('mark', 'first')")
+            }
+            t.test("keeps each test's storage to itself (second)") { page =>
+                page.goto("/")
+                page.equal(page.js("localStorage.getItem('mark') ?? 'none'"), "none", "the stored mark")
+                let _ = page.js("localStorage.setItem('mark', 'second')")
+            }
+            t.test("answers requests in place of the network") { page =>
+                page.answer_requests("/api/rate", 200, "application/json", "{\"rate\": 1.25}")
+                page.goto("/")
+                page.click(bloodtest.role(BUTTON, "Rate"))
+                page.expect_text(bloodtest.css("#rate"), "1.25")
+            }
+            t.test("calls an API with the run's headers and without a browser") { page =>
+                let reply = page.request("POST", "/api/orders", "{\"sku\": \"COFFEE\"}")
+                page.equal(reply.status, 201u16, "the status")
+                page.equal(reply.field("order.sku"), "COFFEE", "the sku")
+                page.equal(reply.field("header"), "run-7", "the run header")
+            }
+            t.test("sends the run's headers from the page") { page =>
+                page.goto("/")
+                page.equal(page.js("fetch('/api/orders', { method: 'POST', body: '{}' }).then((r) => r.json()).then((o) => o.header)"), "run-7", "the run header")
+            }
+            t.test("changes the size of the window") { page =>
+                page.goto("/")
+                page.resize(640, 480)
+                page.equal(page.js("innerWidth + 'x' + innerHeight"), "640x480", "the window")
+            }
+            t.skip("is not written yet", "waiting for the refunds page")
+            t.test("[fails] an expectation that never comes true") { page =>
+                page.goto("/")
+                page.expect_text(bloodtest.role("heading", "Payees"), "Refunds")
+                page.fill(bloodtest.label("Payee"), "never typed")
+            }
+            t.test("[fails] an ambiguous click") { page =>
+                page.goto("/")
+                page.click(bloodtest.css("#payees li"))
+            }
+            t.test("[fails] an error the page throws") { page =>
+                page.goto("/")
+                page.click(bloodtest.role(BUTTON, "Break"))
+                page.expect_no_errors()
+            }
+            t.test("[fails] a body that stops the program") { _page =>
+                let none: Vec<u64> = []
+                let at: u64 = 3
+                std.sys.Stdio.eprintln("${none[at]}")
+            }
+        }
+    }
+}

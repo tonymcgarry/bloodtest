@@ -1,0 +1,6 @@
+Package {
+    name: "suites"
+    version: "0.1.0"
+    entry: "suites.selftest.main"
+    deps: [Dep { name: "bloodtest", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }]
+}

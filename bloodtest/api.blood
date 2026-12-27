@@ -1,0 +1,53 @@
+/// Calls to a system's own API from a test, beside the page.
+///
+/// Blood's TLS is not yet meant for production, so a call never uses it: the program that starts a suite
+/// may name a relay on this machine (`BLOODTEST_RELAY`) that makes the call for it, and without one an
+/// HTTPS address is refused.
+namespace bloodtest
+
+/// What an API call answered. A call that failed has status 0 and an empty body.
+pub struct Reply { pub status: u16, pub body: str }
+
+/// The value at a dotted path of the answer's JSON, empty when there is none.
+pub fn Reply.field(r: Reply, path: str) -> str { json_at(r.body, path) ?? "" }
+
+/// Sends a request with the run's headers. `body` is JSON text, or empty for none. Any status is an
+/// answer; only a request that gets none fails the test.
+pub fn Page.request(mut p: Page, method: str, path: str, body: str) -> Reply needs { Access } {
+    if !p.ok() { return Reply { status: 0, body: "" } }
+    let started = std.perf.now_ns()
+    let url = p.address(path)
+    let headers = p.setup.headers.clone()
+    let limit = p.setup.timeout_ms
+    let result: Result<Reply, Fault> = try {
+        .Ok(exchange(method, url, body, headers, limit)?)
+    } catch { f => .Err(f) }
+    p.settle<Reply>("${method} ${path}", started, result) ?? Reply { status: 0, body: "" }
+}
+
+fn exchange(method: str, url: str, body: str, headers: Vec<(str, str)>, limit_ms: u64) -> Reply needs { Access } fails { Fault } {
+    let verb: http.Method = match method {
+        "GET" => .Get, "POST" => .Post, "PUT" => .Put, "PATCH" => .Patch, "DELETE" => .Delete, "HEAD" => .Head,
+        _ => fail Fault.new("there is no request method ${method}")
+    }
+    let relay = std.sys.Env.var("BLOODTEST_RELAY") ?? ""
+    if relay.is_empty() && !url.starts_with("http://") { fail Fault.new("${method} ${url}: only http addresses can be called without a relay") }
+    let to = if relay.is_empty() { url.clone() } else { relay }
+    let sent = headers.clone()
+    if to != url { sent.push(("x-bloodtest-url", url.clone())) }
+    let options = http.RequestOptions { headers: sent, timeout: .Some(http.ClientTimeout { total_ms: limit_ms }) }
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        try {
+            let request = http.ClientRequest.new(verb, to)
+            if !body.is_empty() { request = request.with_json_body(body) }
+            let answer = http.Client.execute(request.with_options(options)?)?
+            if to != url && answer.header("x-bloodtest-error") is .Some(why) { fail Fault.new("${method} ${url} got no answer: ${why}") }
+            Reply { status: answer.status, body: std.text.from_utf8_lossy(answer.bytes()) }
+        } catch {
+            Fault { message, .. } => fail Fault.new(message)
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail Fault.new("${method} ${url}: a header is not valid")
+            http.ClientError.Request { kind, .. } => fail Fault.new("${method} ${url} got no answer: ${kind}")
+            http.ClientError.Response { kind, .. } => fail Fault.new("${method} ${url} got no whole answer: ${kind}")
+        }
+    }
+}

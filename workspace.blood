@@ -1,0 +1,10 @@
+/// bloodtest, and the suite it is tested with. `toolchain` pins the compiler; `install-blood.sh` reads the pin.
+Workspace {
+    members: ["bloodtest", "suites"]
+    toolchain: "0.0.23"
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

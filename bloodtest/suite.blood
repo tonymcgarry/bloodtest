@@ -1,0 +1,195 @@
+/// A suite as a program: `main` hands `run` a block that states its tests one after another.
+///
+/// The same program is the runner and its workers. The runner starts one browser and several copies
+/// of the program; every copy walks through the suite and runs the tests no other copy has claimed,
+/// each on a page of its own.
+namespace bloodtest
+
+/// What `main` provides to a suite.
+pub bundle Host = { std.sys.Host, http.DnsLookup }
+
+/// What the runner itself needs, beside what tests may use.
+pub bundle RunnerAccess = { Access, std.sys.Process }
+
+@derive(cli.Command)
+struct Options {
+    @cli.Command(help: "Browser to start: Blood Browser or Chromium", value_name: "PATH")
+    browser: Option<str>,
+    @cli.Command(help: "Browser already running, by its DevTools WebSocket address", value_name: "URL")
+    ws: Option<str>,
+    @cli.Command(help: "Second browser that repeats what failed; its result counts", value_name: "PATH")
+    confirm: Option<str>,
+    @cli.Command(long: "base-url", help: "Address that paths such as /orders start from", default: "http://127.0.0.1")
+    base_url: str,
+    @cli.Command(help: "Run only tests whose title holds this text", default: "")
+    grep: str,
+    @cli.Command(help: "Tests at once", default: "4")
+    workers: u64,
+    @cli.Command(help: "Milliseconds a test may take", default: "30000")
+    timeout: u64,
+    @cli.Command(long: "action-timeout", help: "Milliseconds an action may wait", default: "10000")
+    action_timeout: u64,
+    @cli.Command(long: "expect-timeout", help: "Milliseconds an expectation may wait", default: "5000")
+    expect_timeout: u64,
+    @cli.Command(help: "Window width", default: "1280")
+    width: u64,
+    @cli.Command(help: "Window height", default: "720")
+    height: u64,
+    @cli.Command(help: "Write a JSON report in Playwright's format", value_name: "PATH")
+    report: Option<str>,
+    @cli.Command(help: "Write a screenshot of each failure to this folder", value_name: "DIR")
+    shots: Option<str>,
+    @cli.Command(help: "Print each step as a JSON line while the suite runs")
+    live: bool,
+    @cli.Command(help: "Used by the runner: the folder where tests are claimed", default: "")
+    claims: str,
+    @cli.Command(help: "Used by the runner: the numbers of the only tests to run", default: "")
+    only: str,
+}
+
+/// The tests of a program, as a worker walks through them.
+pub linear struct Suite {
+    options: Options,
+    page: Page,
+    seen: u64,
+}
+
+/// Runs a suite and returns the program's exit code: 0 when every test passed, 1 when one failed, 2
+/// when the suite could not run.
+pub fn run(body: (mut Suite) -> ()) -> u8 needs { RunnerAccess } {
+    let options = try { cli.parse<Options>(std.os.args())? } catch { usage => return cli.report(usage) }
+    if options.claims.is_empty() { return run_all(options) }
+    let setup = Setup {
+        base: options.base_url.clone(),
+        timeout_ms: options.action_timeout,
+        expect_ms: options.expect_timeout,
+        headers: headers_from(std.sys.Env.var("BLOODTEST_HEADERS") ?? ""),
+        width: options.width,
+        height: options.height,
+        live: options.live,
+    }
+    let suite = Suite { options, page: Page.new(setup), seen: 0 }
+    body(mut suite)
+    let Suite { page, .. } = suite
+    page.close()
+    0
+}
+
+/// Headers for every request, from a JSON object in the environment: an address or a header can hold
+/// a secret, and a command line is there for every program on the machine to read.
+fn headers_from(json: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if json.is_empty() { return out }
+    let at = std.json.Cursor.new(std.bytes.of_str(json))
+    try {
+        while at.next_field()? is .Some(field) { out.push((std.text.from_utf8_lossy(field.key_raw), field.value.as_str()?)) }
+    } catch { std.json.Bad { .. } => { out.clear() } }
+    out
+}
+
+/// States a test. Its body gets a page nothing else has touched.
+pub fn Suite.test(mut s: Suite, title: str, body: (mut Page) -> ()) needs { Access } {
+    if !s.mine(title) { return }
+    let index = s.seen - 1
+    say_worker("{\"kind\":\"begin\",\"index\":${index},\"title\":${quoted(title)}}")
+    let started = std.perf.now_ns()
+    s.page.begin(title, std.sys.Clock.now() + s.options.timeout * 1_000_000)
+    body(mut s.page)
+    let ms = (std.perf.now_ns() - started) / 1_000_000
+    let shot = if s.page.fault is .Some(_) { s.page.shoot(s.options.shots, index) } else { "" }
+    say_worker("{\"kind\":\"end\",\"index\":${index},\"title\":${quoted(title)},\"ms\":${ms}${s.page.result_json()},\"shot\":${quoted(shot)}}")
+    s.page.end()
+}
+
+/// States a test that does not run, and why.
+pub fn Suite.skip(mut s: Suite, title: str, reason: str) needs { Access } {
+    if !s.mine(title) { return }
+    say_worker("{\"kind\":\"end\",\"index\":${s.seen - 1},\"title\":${quoted(title)},\"ms\":0,\"status\":\"skipped\",\"reason\":${quoted(reason)}}")
+}
+
+/// Counts a test and claims it, unless it is not picked or another worker has it. Making a folder
+/// either succeeds for one worker or fails, which is all a claim needs.
+fn Suite.mine(mut s: Suite, title: str) -> bool needs { Access } {
+    let index = s.seen
+    s.seen += 1
+    if !s.options.grep.is_empty() && !title.contains(s.options.grep) { return false }
+    if !s.options.only.is_empty() && !",${s.options.only},".contains(",${index},") { return false }
+    try {
+        std.sys.Fs.create_dir_mode("${s.options.claims}/${index}", 448)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// A line for the runner.
+fn say_worker(line: str) needs { std.sys.Stdio } { say("${WORKER_MARK}${line}") }
+
+/// A line on standard output. A runner that has gone away is not the test's failure.
+fn say(line: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("${line}\n")? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn Page.new(move setup: Setup) -> Page {
+    Page {
+        link: Link { conn: .None, last_id: 0 },
+        setup, session: "", context: "", title: "", fault: .None, failed_step: "",
+        page_errors: [], canned: [], steps: [], until: 0,
+    }
+}
+
+/// Clears what the last test left, and gives the next one until `until`.
+fn Page.begin(mut p: Page, title: str, until: u64) {
+    p.title = title.clone()
+    p.until = until
+    p.fault = .None
+    p.failed_step = ""
+    p.page_errors.clear()
+    p.canned.clear()
+    p.steps.clear()
+}
+
+/// Throws the test's browser context away. Nothing waits for it, as the next test has its own.
+fn Page.end(mut p: Page) needs { Access } {
+    if !p.context.is_empty() {
+        try { let _ = p.link.post("", "Target.disposeBrowserContext", "{\"browserContextId\":${quoted(p.context)}}")? } catch { Fault { .. } => {} }
+    }
+    p.session = ""
+    p.context = ""
+}
+
+fn Page.close(move p: Page) needs { Access } {
+    let Page { link, .. } = p
+    link.close()
+}
+
+/// Takes a screenshot of a failed test and returns its path, empty when there is no page to show.
+fn Page.shoot(mut p: Page, folder: Option<str>, index: u64) -> str needs { Access } {
+    if p.session.is_empty() { return "" }
+    match folder {
+        .None => ""
+        .Some(dir) => {
+            let path = "${dir}/${index}.png"
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+                p.capture(path)?
+                path
+            } catch {
+                Fault { message, .. } => { std.sys.Stdio.eprintln("no screenshot: ${message}"); "" }
+                std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("no screenshot in ${dir}: ${kind}"); "" }
+            }
+        }
+    }
+}
+
+/// How the test went, as the fields of its last line.
+fn Page.result_json(p: Page) -> str {
+    let steps = std.text.join(p.steps.clone(), ",")
+    match p.fault {
+        .None => ",\"status\":\"passed\",\"steps\":[${steps}]"
+        .Some(f) => {
+            let told = if f.message.starts_with(p.failed_step) { f.message.clone() } else { "${p.failed_step}: ${f.message}" }
+            let whole = Fault { message: told, expected: f.expected.clone(), actual: f.actual.clone() }
+            let errors = std.json.encode(p.page_errors)
+            ",\"status\":\"failed\"${fault_json(.Some(whole))},\"pageErrors\":${errors},\"steps\":[${steps}]"
+        }
+    }
+}

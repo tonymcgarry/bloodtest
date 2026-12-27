@@ -1,0 +1,235 @@
+/// The part of bloodtest that runs inside the page: it finds elements, waits until they are usable
+/// and checks what they show. Waiting happens here, so an action costs one message to the browser
+/// however long it waits.
+namespace bloodtest
+
+/// Defines `__bloodtest.run(spec)` on the page once. A spec holds the locator, the operation and the
+/// milliseconds left; the answer is JSON text: `{"v":...}` for a value, `{"wait":...}` when the time
+/// ran out, with what was wanted and what was there.
+const ENGINE: str = r#"(() => {
+  if (globalThis.__bloodtest) return;
+  const squash = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+  const fits = (text, m) => {
+    const t = squash(text);
+    if (m.mode === "regex") return new RegExp(m.value).test(t);
+    const want = squash(m.value);
+    return m.mode === "exact" ? t === want : t.toLowerCase().includes(want.toLowerCase());
+  };
+  const shown = (el) => {
+    const box = el.getBoundingClientRect();
+    if (box.width <= 0 && box.height <= 0) return false;
+    const style = getComputedStyle(el);
+    return style.visibility === "visible" && style.display !== "none";
+  };
+  const ariaHidden = (el) => {
+    for (let e = el; e; e = e.parentElement ?? e.getRootNode().host) {
+      if (e.getAttribute("aria-hidden") === "true" || getComputedStyle(e).display === "none") return true;
+    }
+    return getComputedStyle(el).visibility !== "visible";
+  };
+  const every = function* (root) {
+    for (const el of root.querySelectorAll("*")) {
+      yield el;
+      if (el.shadowRoot) yield* every(el.shadowRoot);
+    }
+  };
+  const select = (root, css) => {
+    const found = [...root.querySelectorAll(css)];
+    for (const el of every(root)) if (el.shadowRoot) found.push(...el.shadowRoot.querySelectorAll(css));
+    return found;
+  };
+  const INPUT_ROLES = { button: "button", submit: "button", reset: "button", image: "button", checkbox: "checkbox", radio: "radio", range: "slider", number: "spinbutton", search: "searchbox", email: "textbox", tel: "textbox", text: "textbox", url: "textbox" };
+  const TAG_ROLES = { ARTICLE: "article", ASIDE: "complementary", BUTTON: "button", DATALIST: "listbox", DD: "definition", DIALOG: "dialog", DT: "term", FIELDSET: "group", FIGURE: "figure", H1: "heading", H2: "heading", H3: "heading", H4: "heading", H5: "heading", H6: "heading", HR: "separator", LI: "listitem", MAIN: "main", MENU: "list", METER: "meter", NAV: "navigation", OL: "list", OPTGROUP: "group", OPTION: "option", OUTPUT: "status", P: "paragraph", PROGRESS: "progressbar", SEARCH: "search", SUMMARY: "button", TABLE: "table", TBODY: "rowgroup", TD: "cell", TEXTAREA: "textbox", TFOOT: "rowgroup", THEAD: "rowgroup", TR: "row", UL: "list", DETAILS: "group" };
+  const roleOf = (el) => {
+    const given = el.getAttribute("role");
+    if (given) return given.trim().split(/\s+/)[0];
+    const tag = el.tagName.toUpperCase();
+    if (tag === "A" || tag === "AREA") return el.hasAttribute("href") ? "link" : "";
+    if (tag === "INPUT") return el.hasAttribute("list") ? "combobox" : (INPUT_ROLES[el.type] ?? "");
+    if (tag === "SELECT") return el.multiple || el.size > 1 ? "listbox" : "combobox";
+    if (tag === "IMG") return el.getAttribute("alt") === "" ? "presentation" : "img";
+    if (tag === "TH") return el.scope === "row" ? "rowheader" : "columnheader";
+    if (tag === "SECTION") return el.hasAttribute("aria-label") || el.hasAttribute("aria-labelledby") ? "region" : "";
+    if (tag === "HEADER" || tag === "FOOTER") return el.closest("article,aside,main,nav,section") ? "" : tag === "HEADER" ? "banner" : "contentinfo";
+    if (tag === "FORM") return nameOf(el) ? "form" : "";
+    return TAG_ROLES[tag] ?? "";
+  };
+  const NAMED_BY_CONTENT = new Set(["button", "cell", "checkbox", "columnheader", "gridcell", "heading", "link", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "radio", "row", "rowheader", "switch", "tab", "tooltip", "treeitem"]);
+  const contentName = (el) => {
+    let out = "";
+    for (const node of el.childNodes) {
+      if (node.nodeType === 3) out += node.data;
+      else if (node.nodeType === 1 && !ariaHidden(node)) {
+        const label = node.getAttribute("aria-label");
+        const inner = label ? label : node.tagName === "IMG" ? (node.getAttribute("alt") ?? "") : contentName(node);
+        out += getComputedStyle(node).display.startsWith("inline") ? inner : " " + inner + " ";
+      }
+    }
+    return out || (el.shadowRoot ? contentName(el.shadowRoot) : "");
+  };
+  const labelsOf = (el) => {
+    const ids = (el.getAttribute("aria-labelledby") ?? "").split(/\s+/).filter(Boolean);
+    const named = ids.map((id) => el.getRootNode().getElementById?.(id)).filter(Boolean).map((e) => e.textContent);
+    if (named.length) return [named.join(" ")];
+    const label = el.getAttribute("aria-label");
+    if (label && label.trim()) return [label];
+    return [...(el.labels ?? [])].map((l) => l.textContent);
+  };
+  const nameOf = (el) => {
+    const labels = labelsOf(el);
+    if (labels.length) return squash(labels.join(" "));
+    const tag = el.tagName.toUpperCase();
+    if (tag === "INPUT" && ["button", "submit", "reset"].includes(el.type)) return squash(el.value || (el.type === "submit" ? "Submit" : el.type === "reset" ? "Reset" : ""));
+    if (tag === "IMG" || tag === "AREA" || (tag === "INPUT" && el.type === "image")) return squash(el.getAttribute("alt") || el.title);
+    const part = { FIELDSET: "legend", TABLE: "caption", FIGURE: "figcaption" }[tag];
+    const caption = part && [...el.children].find((c) => c.matches(part));
+    if (caption) return squash(caption.textContent);
+    if (tag === "svg".toUpperCase()) { const t = [...el.children].find((c) => c.tagName === "title"); if (t) return squash(t.textContent); }
+    if (tag === "FORM") return squash(el.title);
+    const text = NAMED_BY_CONTENT.has(roleOf(el)) ? squash(contentName(el)) : "";
+    return text || squash(el.title || el.getAttribute("placeholder"));
+  };
+  const textOf = (el) => (el.tagName === "INPUT" && ["button", "submit", "reset"].includes(el.type) ? el.value : el.textContent);
+  const NOT_TEXT = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "HEAD", "TITLE", "TEMPLATE"]);
+  const byText = (root, m) => {
+    const hits = [...(root.nodeType === 1 ? [root] : []), ...every(root)].filter((el) => !NOT_TEXT.has(el.tagName.toUpperCase()) && fits(textOf(el), m));
+    const set = new Set(hits);
+    // The smallest element that holds the text, not every ancestor of it.
+    return hits.filter((el) => ![...el.children].some((c) => set.has(c)));
+  };
+  const step = (scopes, s) => {
+    if (s.kind === "nth") { const at = s.n < 0 ? scopes.length + s.n : s.n; return scopes[at] ? [scopes[at]] : []; }
+    if (s.kind === "visible") return scopes.filter(shown);
+    if (s.kind === "has_text") return scopes.filter((el) => fits(el.textContent, s));
+    if (s.kind === "has") return scopes.filter((el) => find(s.inner, [el]).length > 0);
+    const one = (root) => {
+      if (s.kind === "css") return select(root, s.value);
+      if (s.kind === "text") return byText(root, s);
+      if (s.kind === "label") return [...every(root)].filter((el) => labelsOf(el).some((t) => fits(t, s)));
+      if (s.kind === "attr") return select(root, `[${s.role}]`).filter((el) => fits(el.getAttribute(s.role), s));
+      if (s.kind === "role") return [...every(root)].filter((el) => roleOf(el) === s.role && !ariaHidden(el) && (s.value === "" || fits(nameOf(el), s)));
+      throw new Error(`unknown locator step ${s.kind}`);
+    };
+    if (scopes.length === 1) return one(scopes[0]);
+    const all = [...new Set(scopes.flatMap(one))];
+    return all.sort((a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1));
+  };
+  const find = (steps, from) => steps.reduce(step, from);
+  const say = (el) => {
+    const open = el.cloneNode(false).outerHTML ?? "";
+    return open.length > 160 ? open.slice(0, 160) + "…" : open;
+  };
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const frame = () => new Promise((done) => { const t = setTimeout(done, 50); requestAnimationFrame(() => { clearTimeout(t); done(); }); });
+  const moving = (el) => {
+    if (!el.getAnimations || !document.getAnimations) return true;
+    return document.getAnimations().some((a) => a.playState === "running" && a.effect?.target && a.effect.target.contains(el));
+  };
+  const place = (el) => {
+    // An SVG path's box centre is often off its line, so a click aims at a point on the line.
+    if (el.getTotalLength && el.getScreenCTM && !(el instanceof SVGCircleElement)) {
+      const fill = getComputedStyle(el).fill;
+      if (fill === "none" || fill === "rgba(0, 0, 0, 0)") {
+        const at = el.getPointAtLength(el.getTotalLength() / 2), m = el.getScreenCTM();
+        return { x: m.a * at.x + m.c * at.y + m.e, y: m.b * at.x + m.d * at.y + m.f };
+      }
+    }
+    const box = el.getBoundingClientRect();
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  };
+  const top = (x, y) => {
+    let hit = document.elementFromPoint(x, y);
+    while (hit?.shadowRoot) { const inner = hit.shadowRoot.elementFromPoint(x, y); if (!inner || inner === hit) break; hit = inner; }
+    return hit;
+  };
+  const within = (hit, el) => { for (let e = hit; e; e = e.parentNode ?? e.host) if (e === el) return true; return false; };
+  const disabled = (el) => el.matches(":disabled") || !!el.closest("[aria-disabled=true]");
+  /** Where to click, or why the element cannot be clicked yet. */
+  const usable = async (el) => {
+    if (!shown(el)) return { why: "it is not visible" };
+    if (disabled(el)) return { why: "it is disabled" };
+    let at = place(el);
+    if (at.x < 0 || at.y < 0 || at.x > innerWidth || at.y > innerHeight) { el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" }); at = place(el); }
+    if (moving(el)) { await frame(); const next = place(el); if (Math.abs(next.x - at.x) > 0.5 || Math.abs(next.y - at.y) > 0.5) return { why: "it is still moving" }; }
+    const hit = top(at.x, at.y), label = el.closest("label");
+    if (hit && !within(hit, el) && !(label && within(hit, label))) {
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      at = place(el);
+      const again = top(at.x, at.y);
+      if (again && !within(again, el)) return { why: `${say(again)} covers it` };
+    }
+    return { at };
+  };
+  const setValue = (el, value) => {
+    const proto = el.tagName === "SELECT" ? HTMLSelectElement.prototype : el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  const read = (el, what, key) => {
+    if (what === "text") return el.textContent;
+    if (what === "inner_text") return el.innerText ?? el.textContent;
+    if (what === "value") return String(el.value ?? "");
+    if (what === "attr") return el.getAttribute(key);
+    if (what === "css") return getComputedStyle(el).getPropertyValue(key);
+    if (what === "checked") return el.checked ?? el.getAttribute("aria-checked") === "true";
+    if (what === "enabled") return !disabled(el);
+    if (what === "box") { const b = el.getBoundingClientRect(); return { x: b.x, y: b.y, width: b.width, height: b.height }; }
+    throw new Error(`cannot read ${what}`);
+  };
+  const PLAIN_INPUTS = new Set(["text", "search", "email", "tel", "url", "password", "number", ""]);
+  /** One try at an operation: `{v}` when done, `{why, got}` when it has to wait. */
+  const attempt = async (s) => {
+    if (s.op === "until") { const v = await (0, eval)(`(${s.key})`); const r = typeof v === "function" ? await v() : v; return r ? { v: r === true ? true : r } : { why: "it is not true yet" }; }
+    if (s.op === "ready") return document.readyState === "loading" ? { why: "the page is still loading" } : { v: true };
+    if (s.op === "url") return fits(location.href, s) ? { v: true } : { why: "the address differs", got: location.href };
+    const all = find(s.at, [document]);
+    if (s.op === "count") return { v: all.length };
+    if (s.op === "is_visible") return { v: all.length > 0 && shown(all[0]) };
+    if (s.op === "all") return { v: all.map((el) => read(el, s.what, s.key)) };
+    if (s.op === "expect_count") return all.length === s.n ? { v: true } : { why: "the number of elements differs", got: String(all.length) };
+    if (s.op === "hidden") return all.some(shown) ? { why: "it is still visible", got: "visible" } : { v: true };
+    if (all.length > 1) return { why: `it matches ${all.length} elements: ${all.slice(0, 3).map(say).join(", ")}` };
+    const el = all[0];
+    if (!el) return { why: "no element matches" };
+    if (s.op === "visible") return shown(el) ? { v: true } : { why: "it is not visible", got: "hidden" };
+    if (s.op === "read") return { v: read(el, s.what, s.key) };
+    if (s.op === "expect") {
+      const got = String(read(el, s.what, s.key));
+      return fits(got, s) ? { v: true } : { why: `its ${s.what === "attr" || s.what === "css" ? s.key : s.what.replace("_", " ")} differs`, got: squash(got) };
+    }
+    if (s.op === "eval") return { v: (await (0, eval)(`(${s.key})`)(el)) ?? null };
+    const u = await usable(el);
+    if (!u.at) return u;
+    if (s.op === "point") return { v: { x: u.at.x, y: u.at.y, checked: !!read(el, "checked") } };
+    if (s.op === "edit") {
+      if (el.readOnly) return { why: "it is read only" };
+      if (el.tagName === "INPUT" && !PLAIN_INPUTS.has(el.type)) { el.focus(); setValue(el, s.key); return { v: "set" }; }
+      el.focus();
+      if (el.select) el.select();
+      else { const r = document.createRange(); r.selectNodeContents(el); const g = getSelection(); g.removeAllRanges(); g.addRange(r); }
+      return { v: el.value === "" || el.textContent === "" && el.isContentEditable ? "empty" : "selected" };
+    }
+    if (s.op === "choose") {
+      const target = el.tagName === "LABEL" ? el.control : el;
+      const option = [...target.options].find((o) => o.value === s.key) ?? [...target.options].find((o) => squash(o.label) === squash(s.key));
+      if (!option) return { why: `it has no option ${JSON.stringify(s.key)}`, got: [...target.options].map((o) => o.value || o.label).join(", ") };
+      target.focus();
+      if (!option.selected) { option.selected = true; target.dispatchEvent(new Event("input", { bubbles: true, composed: true })); target.dispatchEvent(new Event("change", { bubbles: true })); }
+      return { v: option.value };
+    }
+    throw new Error(`unknown operation ${s.op}`);
+  };
+  const run = async (s) => {
+    const end = performance.now() + s.ms;
+    let last = { why: "it was not tried" };
+    for (let pause = 4; ; pause = Math.min(pause * 1.5, 50)) {
+      try { last = await attempt(s); } catch (e) { return JSON.stringify({ error: String(e?.message ?? e) }); }
+      if ("v" in last) return JSON.stringify({ v: last.v ?? null });
+      const left = end - performance.now();
+      if (left <= 0) return JSON.stringify({ wait: last.why, got: last.got });
+      await wait(Math.min(pause, left));
+    }
+  };
+  Object.defineProperty(globalThis, "__bloodtest", { value: { run }, enumerable: false });
+})()"#

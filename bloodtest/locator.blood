@@ -1,0 +1,124 @@
+/// How a test names an element. A locator is a plain value: it finds nothing until an action uses it,
+/// and every action finds it afresh, so it never goes stale.
+namespace bloodtest
+
+/// How a step compares text: any part of it whatever its case, the whole of it, or a regular expression.
+@derive(Copy, Eq)
+enum Match { Part, Exact, Regex }
+
+struct Step { kind: str, role: str = "", value: str = "", how: Match = .Part, n: i64 = 0, inner: str = "", said: str }
+
+/// One or more elements of a page, found by the steps in turn.
+pub struct Locator { steps: Vec<Step> }
+
+fn first_step(move step: Step) -> Locator { Locator { steps: [step] } }
+
+/// Elements a CSS selector matches, inside open shadow roots too.
+pub fn css(selector: str) -> Locator { first_step(Step { kind: "css", value: selector.clone(), said: selector.clone() }) }
+
+/// Elements with an ARIA role and an accessible name. An empty name matches any.
+pub fn role(name: str, named: str) -> Locator {
+    let said = if named.is_empty() { name.clone() } else { "${name} \"${named}\"" }
+    first_step(Step { kind: "role", role: name.clone(), value: named.clone(), said })
+}
+
+/// The smallest elements that hold the text. Inside another locator, that one's own element counts too.
+pub fn text(words: str) -> Locator { first_step(Step { kind: "text", value: words.clone(), said: "text \"${words}\"" }) }
+
+/// Fields by their label.
+pub fn label(words: str) -> Locator { first_step(Step { kind: "label", value: words.clone(), said: "label \"${words}\"" }) }
+
+/// Fields by their placeholder.
+pub fn placeholder(words: str) -> Locator {
+    first_step(Step { kind: "attr", role: "placeholder", value: words.clone(), said: "placeholder \"${words}\"" })
+}
+
+/// Elements whose `data-testid` is exactly `id`.
+pub fn test_id(id: str) -> Locator {
+    first_step(Step { kind: "attr", role: "data-testid", value: id.clone(), how: .Exact, said: "test id \"${id}\"" })
+}
+
+fn Locator.plus(l: Locator, move step: Step) -> Locator {
+    let out = l.clone()
+    out.steps.push(step)
+    out
+}
+
+fn Locator.matching(l: Locator, how: Match, word: str) -> Locator {
+    let out = l.clone()
+    let at = out.steps.len() - 1
+    out.steps[at].how = how
+    out.steps[at].said.push(word)
+    out
+}
+
+/// The last step's text must be the whole text, in the same case.
+pub fn Locator.exact(l: Locator) -> Locator { l.matching(.Exact, " exactly") }
+
+/// The last step's text is a JavaScript regular expression.
+pub fn Locator.regex(l: Locator) -> Locator { l.matching(.Regex, " (regex)") }
+
+/// What `inner` finds inside these elements.
+pub fn Locator.find(l: Locator, inner: Locator) -> Locator {
+    let out = l.clone()
+    for step in inner.steps { out.steps.push(step.clone()) }
+    out
+}
+
+/// Only the elements that hold the text.
+pub fn Locator.with_text(l: Locator, words: str) -> Locator {
+    l.plus(Step { kind: "has_text", value: words.clone(), said: "with text \"${words}\"" })
+}
+
+/// Only the elements that hold a match of `inner`.
+pub fn Locator.with(l: Locator, inner: Locator) -> Locator {
+    l.plus(Step { kind: "has", inner: inner.steps_json(), said: "with (${inner})" })
+}
+
+/// Only the elements that are visible.
+pub fn Locator.visible(l: Locator) -> Locator { l.plus(Step { kind: "visible", said: "visible" }) }
+
+/// The element at `n`, counting from 0, or from the end when it is negative.
+pub fn Locator.nth(l: Locator, n: i64) -> Locator { l.plus(Step { kind: "nth", n, said: "nth ${n}" }) }
+
+pub fn Locator.first(l: Locator) -> Locator { l.nth(0) }
+
+pub fn Locator.last(l: Locator) -> Locator { l.nth(-1) }
+
+/// The steps as the page's engine reads them.
+fn Locator.steps_json(l: Locator) -> str {
+    let out = "["
+    for i in 0..l.steps.len() {
+        if i > 0 { out.push(",") }
+        out.push(l.steps[i].json())
+    }
+    out.push("]")
+    out
+}
+
+fn Match.word(m: Match) -> str { match m { .Part => "part", .Exact => "exact", .Regex => "regex" } }
+
+fn Step.json(s: Step) -> str {
+    let out = "{\"kind\":${quoted(s.kind)}"
+    if !s.role.is_empty() { out.push(",\"role\":${quoted(s.role)}") }
+    if s.kind == "nth" { out.push(",\"n\":${s.n}") }
+    if s.kind == "has" { out.push(",\"inner\":${s.inner}") } else { out.push(",\"value\":${quoted(s.value)},\"mode\":\"${s.how.word()}\"") }
+    out.push("}")
+    out
+}
+
+impl Show for Locator {
+    fn show(l: Locator, mut out: str) {
+        for i in 0..l.steps.len() {
+            if i > 0 { out.push(" › ") }
+            out.push(l.steps[i].said)
+        }
+    }
+}
+
+/// `s` as JSON text, quotes included.
+fn quoted(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    out.to_str() ?? "\"\""
+}

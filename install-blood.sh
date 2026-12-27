@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Installs the Blood compiler that workspace.blood pins, into ~/.blood. Safe to run again.
+#
+#   ./install-blood.sh
+#
+# Blood's own installer is taken from the tag and checked against the digest below before it runs; it then
+# checks the compiler against the release's checksums. Compiling needs Clang 16 or newer.
+set -euo pipefail
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+version="$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' "$repo/workspace.blood")"
+# The installer of v0.0.23. A new pin needs the digest of its own tag's tools/install/install.sh.
+digest=efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
+
+installer="$(mktemp)"
+trap 'rm -f "$installer"' EXIT
+curl -fsSL -o "$installer" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+if command -v sha256sum >/dev/null 2>&1; then found="$(sha256sum "$installer")"; else found="$(shasum -a 256 "$installer")"; fi
+if [[ "${found%% *}" != "$digest" ]]; then
+  echo "blood: the installer of v$version is not the one this repo checked (${found%% *}); not running it." >&2
+  exit 1
+fi
+sh "$installer" --version "$version"
+command -v clang >/dev/null 2>&1 || echo "blood: Clang is not on PATH; compiling a suite needs Clang 16 or newer." >&2

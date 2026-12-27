@@ -1,0 +1,225 @@
+/// The runner: one warm browser, several workers, and what came of each test.
+namespace bloodtest
+
+/// The marker each live event starts with, before its JSON (`--live`).
+const LIVE_MARK: str = "@@BLOODTEST-STEP@@"
+
+/// Milliseconds a test may overrun before the runner stops its worker, for a body that never returns.
+const GRACE_MS: u64 = 5_000
+
+struct Outcome { index: u64, title: str, status: str, ms: u64, line: str, note: str }
+
+struct Running { index: u64, title: str, started: u64 }
+
+struct Worker { child: std.sys.IoChild, read: str, now: Option<Running>, done: bool }
+
+struct Browser { child: std.sys.IoChild, url: str }
+
+/// The run's own state: outcomes so far, faults of the run itself, and the browser once one is up.
+struct Run {
+    options: Options,
+    folder: str,
+    path: Option<str>,
+    browser: Option<Browser>,
+    outcomes: Vec<Outcome>,
+    faults: Vec<str>,
+}
+
+fn run_all(options: Options) -> u8 needs { RunnerAccess } {
+    let started = std.perf.now_ns()
+    let folder = try { scratch_folder()? } catch { Fault { message, .. } => { std.sys.Stdio.eprintln(message); return 2 } }
+    let run = Run { options: options.clone(), folder: folder.clone(), path: options.browser.clone(), browser: .None, outcomes: [], faults: [] }
+    run.pass("first", "")
+    run.stop_browser()
+    if options.confirm is .Some(second) { run.confirm(second) }
+    run.outcomes.sort_by { a, b => a.index.cmp(b.index) }
+    let ms = (std.perf.now_ns() - started) / 1_000_000
+    if options.report is .Some(path) {
+        let report = report_json(run.outcomes, run.faults, ms)
+        try { std.sys.write_text(path, report)? } catch { std.sys.IoError { .. } => run.faults.push("the report could not be written to ${path}") }
+    }
+    try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { .. } => {} }
+    let code = summary(run.outcomes, run.faults, ms)
+    run.finish()
+    code
+}
+
+/// Repeats what failed in a second browser, whose result counts.
+fn Run.confirm(mut run: Run, second: str) needs { RunnerAccess } {
+    let only: Vec<str> = []
+    let first: Vec<Outcome> = []
+    let kept: Vec<Outcome> = []
+    for o in run.outcomes {
+        if o.status == "failed" { only.push("${o.index}"); first.push(o.clone()) } else { kept.push(o.clone()) }
+    }
+    if only.len() == 0 { return }
+    run.path = .Some(second.clone())
+    run.options.ws = .None
+    run.outcomes = []
+    run.pass("second", std.text.join(only, ","))
+    run.stop_browser()
+    for o in mut run.outcomes {
+        if o.status == "passed" { o.note = "failed in ${run.options.browser ?? "the first browser"}, passed in ${second}" }
+    }
+    // A test the second browser never got to keeps the result it had.
+    for o in first {
+        if !run.outcomes.any({ again => again.index == o.index }) { run.outcomes.push(o.clone()) }
+    }
+    for o in kept { run.outcomes.push(o.clone()) }
+}
+
+/// Runs the suite once over, on as many workers as asked for.
+fn Run.pass(mut run: Run, name: str, only: str) needs { RunnerAccess } {
+    let claims = "${run.folder}/${name}"
+    try { std.sys.Fs.make_dir_all(claims)? } catch { std.sys.IoError { .. } => { run.faults.push("${claims} could not be made"); return } }
+    let workers: Vec<Worker> = []
+    for _i in 0..run.options.workers { run.start_worker(mut workers, claims, only) }
+    let busy = true
+    while busy {
+        busy = false
+        for i in 0..workers.len() {
+            if workers[i].done { continue }
+            busy = true
+            run.listen(mut workers[i])
+            if workers[i].done {
+                if run.lost(mut workers[i]) { run.start_worker(mut workers, claims, only) }
+            }
+        }
+    }
+    for w in move workers { let _ = try { w.child.close_exit()? } catch { std.sys.IoError { .. } => .Unknown } }
+}
+
+fn Run.start_worker(mut run: Run, mut workers: Vec<Worker>, claims: str, only: str) needs { RunnerAccess } {
+    let program = match std.sys.Env.arg0_bytes() { .Some(name) => std.text.from_utf8_lossy(name), .None => "" }
+    let cmd = std.sys.command(program)
+    for a in std.os.args() { std.sys.arg(mut cmd, a) }
+    for a in ["--claims", claims.clone(), "--only", only.clone()] { std.sys.arg(mut cmd, a) }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    try { workers.push(Worker { child: std.sys.spawn_io(cmd, options)?, read: "", now: .None, done: false }) } catch {
+        std.sys.IoError { kind, path } => run.faults.push("a worker could not start: ${kind} ${path}")
+    }
+}
+
+/// Takes in what a worker has written, for a millisecond at most, so no worker waits on another.
+fn Run.listen(mut run: Run, mut w: Worker) needs { RunnerAccess } {
+    let fresh = std.bytes.Bytes.new()
+    let ended = try { w.child.read_stdout_within(mut fresh, 1_000_000)? == 0 } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => false
+        std.sys.IoError { .. } => true
+    }
+    w.read.push(std.text.from_utf8_lossy(fresh))
+    while (w.read.find("\n") ?? w.read.len()) < w.read.len() {
+        let end = w.read.find("\n") ?? 0
+        let line = w.read[0..end].clone()
+        w.read = w.read[end + 1..].clone()
+        run.heard(mut w, line)
+    }
+    if ended { w.done = true }
+    let limit = (run.options.timeout + GRACE_MS) * 1_000_000
+    if w.now is .Some(t) {
+        if std.sys.Clock.now() > t.started + limit { w.done = true }
+    }
+}
+
+fn Run.heard(mut run: Run, mut w: Worker, line: str) needs { RunnerAccess } {
+    if !line.starts_with(WORKER_MARK) {
+        if line.starts_with("{\"kind\":\"step\"") { say("${LIVE_MARK}${line}") } else { std.sys.Stdio.eprintln(line) }
+        return
+    }
+    let at_text = line[WORKER_MARK.len()..].clone()
+    let kind = json_text(at_text, "kind") ?? ""
+    if kind == "browser" {
+        let answer = try { run.browser_url()? } catch { Fault { message, .. } => message }
+        try { w.child.write_all(std.bytes.of_str("${answer.replace("\n", " ")}\n"))? } catch { std.sys.IoError { .. } => {} }
+        return
+    }
+    let index = std.text.parse_u64(json_part(at_text, "index") ?? "0") ?? 0
+    let title = json_text(at_text, "title") ?? ""
+    if kind == "begin" {
+        w.now = .Some(Running { index, title: title.clone(), started: std.sys.Clock.now() })
+        if run.options.live { say("${LIVE_MARK}{\"kind\":\"test-begin\",\"title\":${quoted(title)}}") }
+        return
+    }
+    w.now = .None
+    run.record(Outcome { index, title, status: json_text(at_text, "status") ?? "failed", ms: std.text.parse_u64(json_part(at_text, "ms") ?? "0") ?? 0, line: at_text, note: "" })
+}
+
+fn Run.record(mut run: Run, move o: Outcome) needs { RunnerAccess } {
+    if run.options.live { say("${LIVE_MARK}{\"kind\":\"test-end\",\"title\":${quoted(o.title)},\"status\":\"${o.status}\"}") }
+    let mark = if o.status == "passed" { "✓" } else if o.status == "skipped" { "-" } else { "✗" }
+    std.sys.Stdio.eprintln("  ${mark} ${o.title} (${o.ms} ms)")
+    if o.status == "failed" { std.sys.Stdio.eprintln("      ${json_text(o.line, "error") ?? ""}") }
+    run.outcomes.push(o)
+}
+
+/// Settles a worker that has ended. One that ended inside a test failed that test, and another worker
+/// takes over the rest; the answer says whether to start it.
+fn Run.lost(mut run: Run, mut w: Worker) -> bool needs { RunnerAccess } {
+    let stuck = match w.now { .None => return false, .Some(t) => Running { index: t.index, title: t.title.clone(), started: t.started } }
+    w.now = .None
+    let ms = (std.sys.Clock.now() - stuck.started) / 1_000_000
+    let why = if ms > run.options.timeout { "the test did not finish in ${run.options.timeout} ms" } else { "the test stopped its program; its message is above" }
+    run.record(Outcome { index: stuck.index, title: stuck.title, status: "failed", ms, line: "{\"error\":${quoted(why)}}", note: "" })
+    true
+}
+
+/// The browser's address, starting it for the first test that asks.
+fn Run.browser_url(mut run: Run) -> str needs { RunnerAccess } fails { Fault } {
+    if run.options.ws is .Some(given) { return given.clone() }
+    if run.browser is .Some(up) { return up.url.clone() }
+    let path = match run.path { .Some(p) => p.clone(), .None => fail Fault.new("name a browser with --browser or --ws") }
+    let up = start_browser(path, run.folder)?
+    let url = up.url.clone()
+    run.keep_browser(.Some(up))
+    url
+}
+
+/// Ends the run, with the browser if one is still up.
+fn Run.finish(move run: Run) needs { RunnerAccess } {
+    let Run { browser, .. } = run
+    match move browser { .Some(Browser { child, .. }) => child.abort(), .None => {} }
+}
+
+/// Holds on to a browser, or to none, and stops the one before it.
+fn Run.keep_browser(mut run: Run, move next: Option<Browser>) needs { RunnerAccess } {
+    let up = std.mem.replace(mut run.browser, next)
+    match move up { .Some(Browser { child, .. }) => child.abort(), .None => {} }
+}
+
+fn Run.stop_browser(mut run: Run) needs { RunnerAccess } {
+    run.keep_browser(.None)
+}
+
+fn scratch_folder() -> str needs { RunnerAccess } fails { Fault } {
+    let base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    try {
+        let folder = "${base}/bloodtest-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+        std.sys.Fs.create_dir_mode(folder, 448)?
+        folder
+    } catch { _ => fail Fault.new("a folder for the run could not be made in ${base}") }
+}
+
+/// Starts Blood Browser or Chromium on a free port and reads its address from what it prints.
+fn start_browser(path: str, folder: str) -> Browser needs { RunnerAccess } fails { Fault } {
+    let log = "${folder}/browser.log"
+    let cmd = std.sys.command(path)
+    let args: Vec<str> = if path.contains("blood-browser") { ["serve", "--cdp", "--port", "0"] } else {
+        ["--headless=new", "--no-sandbox", "--remote-debugging-port=0", "--user-data-dir=${folder}/profile", "--no-first-run",
+         "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+         "--disable-extensions", "--disable-component-update", "--disable-sync", "--hide-scrollbars", "--mute-audio", "--disable-dev-shm-usage", "about:blank"]
+    }
+    for a in args { std.sys.arg(mut cmd, a) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: log.clone() }, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { kind, .. } => fail Fault.new("${path} could not start: ${kind}") }
+    let mark = "DevTools listening on "
+    for _i in 0..4_000 {
+        let printed = try { std.sys.Fs.read_text(log)? } catch { _ => "" }
+        if printed.contains(mark) {
+            let rest = printed[(printed.find(mark) ?? 0) + mark.len()..]
+            if rest.contains("\n") { return Browser { child, url: rest[0..rest.find("\n") ?? 0].clone() } }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    child.abort()
+    fail Fault.new("${path} did not say where it listens within 20 s")
+}
