@@ -1,17 +1,21 @@
 /// The runner: one warm browser, several workers, and what came of each test.
 namespace bloodtest
 
-/// The marker each live event starts with, before its JSON (`--live`).
+/// The marker that live events start with.
 const LIVE_MARK: str = "@@BLOODTEST-STEP@@"
+
+/// Lets every worker claim tests.
+const ANY_NUMBER: u64 = 1_000_000
 
 /// Milliseconds a test may overrun before the runner stops its worker, for a body that never returns.
 const GRACE_MS: u64 = 5_000
 
 struct Outcome { index: u64, title: str, status: str, ms: u64, line: str, note: str }
 
-struct Running { index: u64, title: str, started: u64 }
+/// `extra` is the time a load asked for beyond the test's own limit, in milliseconds.
+struct Running { index: u64, title: str, started: u64, extra: u64 }
 
-struct Worker { child: std.sys.IoChild, read: str, now: Option<Running>, done: bool }
+struct Worker { child: std.sys.IoChild, number: u64, read: str, now: Option<Running>, done: bool }
 
 struct Browser { child: std.sys.IoChild, url: str }
 
@@ -23,12 +27,14 @@ struct Run {
     browser: Option<Browser>,
     outcomes: Vec<Outcome>,
     faults: Vec<str>,
+    most: u64,
+    pace: Pace,
 }
 
 fn run_all(options: Options) -> u8 needs { RunnerAccess } {
     let started = std.perf.now_ns()
     let folder = try { scratch_folder()? } catch { Fault { message, .. } => { std.sys.Stdio.eprintln(message); return 2 } }
-    let run = Run { options: options.clone(), folder: folder.clone(), path: options.browser.clone(), browser: .None, outcomes: [], faults: [] }
+    let run = Run { options: options.clone(), folder: folder.clone(), path: options.browser.clone(), browser: .None, outcomes: [], faults: [], most: 0, pace: Pace { since: 0, done: 0, spent_ms: 0, before: .None, not_before: 0 } }
     run.pass("first", "")
     run.stop_browser()
     if options.confirm is .Some(second) { run.confirm(second) }
@@ -39,7 +45,7 @@ fn run_all(options: Options) -> u8 needs { RunnerAccess } {
         try { std.sys.write_text(path, report)? } catch { std.sys.IoError { .. } => run.faults.push("the report could not be written to ${path}") }
     }
     try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { .. } => {} }
-    let code = summary(run.outcomes, run.faults, ms)
+    let code = summary(run.outcomes, run.faults, ms, run.most)
     run.finish()
     code
 }
@@ -68,34 +74,70 @@ fn Run.confirm(mut run: Run, second: str) needs { RunnerAccess } {
     for o in kept { run.outcomes.push(o.clone()) }
 }
 
-/// Runs the suite once over, on as many workers as asked for.
+/// Runs the suite once over, on as many workers as asked for, or as many as the machine has room for.
 fn Run.pass(mut run: Run, name: str, only: str) needs { RunnerAccess } {
     let claims = "${run.folder}/${name}"
     try { std.sys.Fs.make_dir_all(claims)? } catch { std.sys.IoError { .. } => { run.faults.push("${claims} could not be made"); return } }
     let workers: Vec<Worker> = []
-    for _i in 0..run.options.workers { run.start_worker(mut workers, claims, only) }
+    let cores = std.num.max(1, Crowd.cores())
+    let fixed = run.options.workers > 0
+    let allowed = if fixed { run.options.workers } else { cores }
+    allow(claims, allowed)
+    for i in 0..allowed { run.start_worker(mut workers, i, claims, only) }
+    let started = allowed
+    let ticks = read_ticks()
+    let looked = std.sys.Clock.now()
+    let all_claimed = false
     let busy = true
     while busy {
         busy = false
+        let running: u64 = 0
+        for w in workers { if w.now is .Some(_) { running += 1 } }
+        run.most = std.num.max(run.most, running)
+        if !fixed && !all_claimed && std.sys.Clock.now() >= looked + BALANCE_NS {
+            looked = std.sys.Clock.now()
+            let after = read_ticks()
+            if ticks is .Some(before) && after is .Some(now) && read_memory() is .Some(memory) {
+                let next = run.pace.step(allowed, balanced(allowed, cores, room_between(before, now, memory)), looked)
+                if next != allowed { allow(claims, next) }
+                while started < next { run.start_worker(mut workers, started, claims, only); started += 1 }
+                allowed = next
+            }
+            ticks = after
+        }
         for i in 0..workers.len() {
             if workers[i].done { continue }
             busy = true
             run.listen(mut workers[i])
             if workers[i].done {
-                if run.lost(mut workers[i]) { run.start_worker(mut workers, claims, only) }
+                let number = workers[i].number
+                if run.lost(mut workers[i]) { run.start_worker(mut workers, number, claims, only) } else if !all_claimed {
+                    // It walked through the whole suite, so there is nothing left to hold anyone back from.
+                    all_claimed = true
+                    allow(claims, ANY_NUMBER)
+                }
             }
         }
     }
     for w in move workers { let _ = try { w.child.close_exit()? } catch { std.sys.IoError { .. } => .Unknown } }
+    end_claimed(claims)
 }
 
-fn Run.start_worker(mut run: Run, mut workers: Vec<Worker>, claims: str, only: str) needs { RunnerAccess } {
+/// Says how many workers may claim tests. The file is put in place whole, as workers read it at any moment.
+fn allow(claims: str, count: u64) needs { std.sys.Fs } {
+    try {
+        std.sys.write_text("${claims}/allowed.new", "${count}")?
+        std.sys.Fs.rename("${claims}/allowed.new", "${claims}/allowed")?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+fn Run.start_worker(mut run: Run, mut workers: Vec<Worker>, number: u64, claims: str, only: str) needs { RunnerAccess } {
     let program = match std.sys.Env.arg0_bytes() { .Some(name) => std.text.from_utf8_lossy(name), .None => "" }
     let cmd = std.sys.command(program)
     for a in std.os.args() { std.sys.arg(mut cmd, a) }
-    for a in ["--claims", claims.clone(), "--only", only.clone()] { std.sys.arg(mut cmd, a) }
+    for a in ["--claims", claims.clone(), "--only", only.clone(), "--number", "${number}"] { std.sys.arg(mut cmd, a) }
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }
-    try { workers.push(Worker { child: std.sys.spawn_io(cmd, options)?, read: "", now: .None, done: false }) } catch {
+    try { workers.push(Worker { child: std.sys.spawn_io(cmd, options)?, number, read: "", now: .None, done: false }) } catch {
         std.sys.IoError { kind, path } => run.faults.push("a worker could not start: ${kind} ${path}")
     }
 }
@@ -115,9 +157,8 @@ fn Run.listen(mut run: Run, mut w: Worker) needs { RunnerAccess } {
         run.heard(mut w, line)
     }
     if ended { w.done = true }
-    let limit = (run.options.timeout + GRACE_MS) * 1_000_000
     if w.now is .Some(t) {
-        if std.sys.Clock.now() > t.started + limit { w.done = true }
+        if std.sys.Clock.now() > t.started + (run.options.timeout + t.extra + GRACE_MS) * 1_000_000 { w.done = true }
     }
 }
 
@@ -133,15 +174,22 @@ fn Run.heard(mut run: Run, mut w: Worker, line: str) needs { RunnerAccess } {
         try { w.child.write_all(std.bytes.of_str("${answer.replace("\n", " ")}\n"))? } catch { std.sys.IoError { .. } => {} }
         return
     }
+    if kind == "longer" {
+        let more = std.text.parse_u64(json_part(at_text, "ms") ?? "0") ?? 0
+        if w.now is .Some(t) { w.now = .Some(Running { index: t.index, title: t.title.clone(), started: t.started, extra: t.extra + more }) }
+        return
+    }
     let index = std.text.parse_u64(json_part(at_text, "index") ?? "0") ?? 0
     let title = json_text(at_text, "title") ?? ""
     if kind == "begin" {
-        w.now = .Some(Running { index, title: title.clone(), started: std.sys.Clock.now() })
+        w.now = .Some(Running { index, title: title.clone(), started: std.sys.Clock.now(), extra: 0 })
         if run.options.live { say("${LIVE_MARK}{\"kind\":\"test-begin\",\"title\":${quoted(title)}}") }
         return
     }
+    let ms = std.text.parse_u64(json_part(at_text, "ms") ?? "0") ?? 0
+    if w.now is .Some(t) { run.pace.count(t.started, ms) }
     w.now = .None
-    run.record(Outcome { index, title, status: json_text(at_text, "status") ?? "failed", ms: std.text.parse_u64(json_part(at_text, "ms") ?? "0") ?? 0, line: at_text, note: "" })
+    run.record(Outcome { index, title, status: json_text(at_text, "status") ?? "failed", ms, line: at_text, note: "" })
 }
 
 fn Run.record(mut run: Run, move o: Outcome) needs { RunnerAccess } {
@@ -155,12 +203,20 @@ fn Run.record(mut run: Run, move o: Outcome) needs { RunnerAccess } {
 /// Settles a worker that has ended. One that ended inside a test failed that test, and another worker
 /// takes over the rest; the answer says whether to start it.
 fn Run.lost(mut run: Run, mut w: Worker) -> bool needs { RunnerAccess } {
-    let stuck = match w.now { .None => return false, .Some(t) => Running { index: t.index, title: t.title.clone(), started: t.started } }
+    let stuck = match w.now { .None => return false, .Some(t) => Running { index: t.index, title: t.title.clone(), started: t.started, extra: t.extra } }
     w.now = .None
     let ms = (std.sys.Clock.now() - stuck.started) / 1_000_000
-    let why = if ms > run.options.timeout { "the test did not finish in ${run.options.timeout} ms" } else { "the test stopped its program; its message is above" }
-    run.record(Outcome { index: stuck.index, title: stuck.title, status: "failed", ms, line: "{\"error\":${quoted(why)}}", note: "" })
+    let why = if ms > run.options.timeout + stuck.extra { "the test did not finish in ${run.options.timeout} ms" } else { "the test stopped its program; its message is above" }
+    run.record(Outcome { index: stuck.index, title: stuck.title, status: "failed", ms, line: "{\"error\":${quoted(why)},\"evidence\":${quoted(run.evidence_of(stuck.index))}}", note: "" })
     true
+}
+
+/// What a test that stopped its program had written down by then.
+fn Run.evidence_of(run: Run, index: u64) -> str needs { std.sys.Fs } {
+    match run.options.evidence {
+        .Some(root) => { let path = "${root}/${index}/evidence.json"; if std.sys.Fs.exists(path) ?? false { path } else { "" } }
+        .None => ""
+    }
 }
 
 /// The browser's address, starting it for the first test that asks.
@@ -190,7 +246,7 @@ fn Run.stop_browser(mut run: Run) needs { RunnerAccess } {
     run.keep_browser(.None)
 }
 
-fn scratch_folder() -> str needs { RunnerAccess } fails { Fault } {
+fn scratch_folder() -> str needs { Access } fails { Fault } {
     let base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
     try {
         let folder = "${base}/bloodtest-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
@@ -204,9 +260,9 @@ fn start_browser(path: str, folder: str) -> Browser needs { RunnerAccess } fails
     let log = "${folder}/browser.log"
     let cmd = std.sys.command(path)
     let args: Vec<str> = if path.contains("blood-browser") { ["serve", "--cdp", "--port", "0"] } else {
-        ["--headless=new", "--no-sandbox", "--remote-debugging-port=0", "--user-data-dir=${folder}/profile", "--no-first-run",
+        ["--headless=new", "--no-sandbox", "--disable-frame-rate-limit", "--disable-gpu-vsync", "--remote-debugging-port=0", "--user-data-dir=${folder}/profile", "--no-first-run",
          "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
-         "--disable-extensions", "--disable-component-update", "--disable-sync", "--hide-scrollbars", "--mute-audio", "--disable-dev-shm-usage", "about:blank"]
+         "--disable-features=SpareRendererForSitePerProcess,Translate,MediaRouter,OptimizationHints", "--disable-extensions", "--disable-component-update", "--disable-sync", "--hide-scrollbars", "--mute-audio", "--disable-dev-shm-usage", "about:blank"]
     }
     for a in args { std.sys.arg(mut cmd, a) }
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: log.clone() }, own_group: true, reset_sigpipe: true }

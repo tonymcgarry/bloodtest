@@ -1,0 +1,139 @@
+/// Answers that are not simply right or wrong, or not the same each time: scored, repeated, and looked at by slice.
+namespace bloodtest
+
+const NO_SCORE: u64 = 1_000_000
+
+/// The score of one run of one case, from 0 to 100. A slice is a kind of case, such as "ambiguous".
+pub struct Score { pub id: str, pub slice: str, pub value: u64 }
+
+/// What a slice came to. `mean` and `margin` are in hundredths; the true mean is within the margin 95 times in 100.
+struct SliceScore { slice: str, cases: u64, samples: u64, mean: u64, margin: u64, lowest: u64, unsteady: u64 }
+
+/// Scores every case `repeats` times. A case is a row with an `id` and, where it matters, a `slice`; `rate` runs it and
+/// gives it from 0 to 100.
+pub fn Page.score(mut p: Page, cases: Vec<DataRow>, repeats: u64, rate: (mut Page, DataRow) -> u64) -> Vec<Score> needs { Access } {
+    let out: Vec<Score> = []
+    if !p.ok() { return out }
+    let started = std.perf.now_ns()
+    if cases.len() == 0 || repeats == 0 { p.fail("there are no cases to score"); return out }
+    for case in cases {
+        let slice = case.get("slice")
+        for _i in 0..repeats {
+            let value = std.num.min(rate(mut p, case), 100)
+            if !p.ok() { return out }
+            out.push(Score { id: case.get("id"), slice: if slice.is_empty() { "all" } else { slice.clone() }, value })
+        }
+    }
+    let title = "score ${counted(cases.len(), "case")}, ${counted(repeats, "time")} each"
+    p.saw_scores(title, started, out)
+    let _ = p.settle<()>(title, started, .Ok(()))
+    out
+}
+
+/// A score of 100 or 0, for a case that is right or wrong.
+pub fn right(yes: bool) -> u64 { if yes { 100 } else { 0 } }
+
+/// Fails the test unless every slice's mean is at least `least`. An average over all of them would hide a slice that fails.
+pub fn Page.expect_scores(mut p: Page, scores: Vec<Score>, least: u64) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let found: Vec<Difference> = []
+    for s in by_slice(scores) { if s.mean < least * 100 { found.push(Difference { record: s.slice.clone(), column: "score", wanted: "${least} or more", got: s.said() }) } }
+    p.found("every slice scores ${least} or more", started, found)
+}
+
+/// Fails the test when a slice scores more than `by` below a baseline: rows of `slice` and `score`, kept from a version
+/// that was good enough. A slice that is only in the baseline is a difference too, as different cases cannot be compared.
+pub fn Page.expect_no_worse(mut p: Page, scores: Vec<Score>, baseline: Vec<DataRow>, by: u64) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    if baseline.len() == 0 { p.fail("there is no baseline to compare with"); return }
+    let now = by_slice(scores)
+    let found: Vec<Difference> = []
+    for row in baseline {
+        let slice = row.get("slice")
+        let was = match millionths(row.get("score")) { .Some(n) => if n < 0 { 0u64 } else { (n / 10_000).to_u64() }, .None => { p.fail("the baseline's score for ${slice} is not a number"); return } }
+        let here = false
+        for s in now {
+            if s.slice != slice { continue }
+            here = true
+            if s.mean + by * 100 < was { found.push(Difference { record: slice.clone(), column: "score", wanted: "${hundredths(was)} less ${by} at most", got: s.said() }) }
+        }
+        if !here { found.push(Difference { record: slice, column: "", wanted: "there", got: "has no scores now" }) }
+    }
+    p.found("no slice is more than ${by} below the baseline", started, found)
+}
+
+/// Asks a judge how well an answer meets a rubric, from 0 to 100. `BLOODTEST_JUDGE` holds the judge's program and its
+/// arguments as a JSON list. It gets a JSON object with `rubric`, `question` and `answer` as its last argument, and prints
+/// `{"score": 80, "why": "…"}`. Hold the judge itself to people's labels first, with `expect_judge`.
+pub fn Page.judge(mut p: Page, rubric: str, question: str, answer: str) -> u64 needs { Access } {
+    if !p.ok() { return 0 }
+    let args = list_from(std.sys.Env.var("BLOODTEST_JUDGE") ?? "")
+    if args.is_empty() { p.fail("there is no judge: BLOODTEST_JUDGE names its program"); return 0 }
+    args.push("{\"rubric\":${quoted(rubric)},\"question\":${quoted(question)},\"answer\":${quoted(answer)}}")
+    let ran = p.run_ok(args)
+    if !p.ok() { return 0 }
+    let score = std.text.parse_u64(json_at(ran.out, "score") ?? "") ?? NO_SCORE
+    if score == NO_SCORE { p.fail("the judge gave no score: ${last_lines(ran.out, 3)}"); return 0 }
+    std.num.min(score, 100)
+}
+
+/// Fails the test unless the judge agrees with people on at least `least` percent of these rows: `question`, `answer` and
+/// `label`, which is "good" or "bad". From 50 the judge says good.
+pub fn Page.expect_judge(mut p: Page, rubric: str, labelled: Vec<DataRow>, least: u64) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    if labelled.len() == 0 { p.fail("there are no labelled answers to hold the judge to"); return }
+    let found: Vec<Difference> = []
+    for row in labelled {
+        let says = if p.judge(rubric, row.get("question"), row.get("answer")) >= 50 { "good" } else { "bad" }
+        if !p.ok() { return }
+        if says != row.get("label") { found.push(Difference { record: row.get("answer"), column: "", wanted: row.get("label"), got: "is ${says} to the judge" }) }
+    }
+    let title = "the judge agrees with people on ${least}% or more of ${counted(labelled.len(), "answer")}"
+    if (labelled.len() - found.len()) * 100 >= least * labelled.len() { let _ = p.settle<()>(title, started, .Ok(())); return }
+    p.found(title, started, found)
+}
+
+fn SliceScore.said(s: SliceScore) -> str { "${hundredths(s.mean)} (±${hundredths(s.margin)}, ${counted(s.samples, "sample")})" }
+
+fn hundredths(n: u64) -> str { "${n / 100}.${n % 100 / 10}" }
+
+fn by_slice(scores: Vec<Score>) -> Vec<SliceScore> {
+    let out: Vec<SliceScore> = []
+    for first in scores {
+        if out.any({ s => s.slice == first.slice }) { continue }
+        let values: Vec<u64> = []
+        let ids: Vec<str> = []
+        let mixed: Vec<str> = []
+        let last = ""
+        let last_value = 0u64
+        for s in scores {
+            if s.slice != first.slice { continue }
+            values.push(s.value)
+            if !ids.contains(s.id) { ids.push(s.id.clone()) }
+            if s.id == last && s.value != last_value && !mixed.contains(s.id) { mixed.push(s.id.clone()) }
+            last = s.id.clone()
+            last_value = s.value
+        }
+        let sum = 0u64
+        let lowest = 100u64
+        for v in values { sum += v; lowest = std.num.min(lowest, v) }
+        let mean = sum.to_f64() / values.len().to_f64()
+        let spread = 0.0
+        for v in values { spread += (v.to_f64() - mean) * (v.to_f64() - mean) }
+        // Samples that are all the same say little when they are few: up to 3 in n can still be different.
+        let margin = if values.len() < 2 { 100.0 } else if spread == 0.0 { 300.0 / values.len().to_f64() } else { 1.96 * std.f64.sqrt(spread / (values.len() - 1).to_f64() / values.len().to_f64()) }
+        out.push(SliceScore { slice: first.slice.clone(), cases: ids.len(), samples: values.len(), mean: (mean * 100.0 + 0.5).to_u64(), margin: (std.num.min(margin, 100.0) * 100.0 + 0.5).to_u64(), lowest, unsteady: mixed.len() })
+    }
+    out
+}
+
+/// Writes scores down as evidence: a row for each slice.
+fn Page.saw_scores(mut p: Page, title: str, started: u64, scores: Vec<Score>) {
+    if !p.record.on() { return }
+    let rows: Vec<str> = []
+    for s in by_slice(scores) { rows.push("{\"slice\":${quoted(s.slice)},\"score\":\"${hundredths(s.mean)}\",\"±\":\"${hundredths(s.margin)}\",\"cases\":${s.cases},\"samples\":${s.samples},\"lowest\":${s.lowest},\"cases that vary\":${s.unsteady}}") }
+    p.record.call("scores", masked(title, p.setup.secrets), (std.perf.now_ns() - started) / 1_000_000, "{}", "{\"status\":0,\"body\":${quoted(masked("[${std.text.join(rows, ",")}]", p.setup.secrets))},\"errors\":\"\"}")
+}

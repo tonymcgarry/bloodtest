@@ -1,0 +1,114 @@
+/// How many tests run at once: more while the machine has room, fewer while it is overloaded.
+///
+/// A worker asks before it claims its next test, so easing off never cuts a running test short. Linux says
+/// how busy it is under `/proc`; where it does not, as on macOS, the run keeps one worker for each core.
+namespace bloodtest
+
+/// How often the machine is looked at.
+const BALANCE_NS: u64 = 100_000_000
+
+/// What one worker is taken to need, with the browser page it drives.
+const WORKER_KB: u64 = 150_000
+
+/// How the machine is doing. Shares are in thousandths.
+@derive(Copy, Eq, Show)
+struct Room { idle: u64, queued: u64, free: u64, spare_kb: u64 }
+
+/// The processor's clock when it was last looked at.
+@derive(Copy)
+struct Ticks { total: u64, idle: u64, running: u64 }
+
+/// How many workers may claim tests, given how many could until now.
+///
+/// It grows by the share of the processor that stands idle, as far as memory allows, and holds in between so
+/// that it settles. A full processor alone is no reason to ease off: that is what a fast run looks like.
+/// Programs queueing for it are, down to half the cores so that a run on a shared machine still gets on, and
+/// memory running out is, down to one test.
+fn balanced(now: u64, cores: u64, room: Room) -> u64 {
+    if room.free < 80 { return std.num.max(1, now / 2) }
+    if room.idle < 50 && room.queued > cores * 2 { return std.num.max(std.num.min(now, std.num.max(1, cores / 2)), now - std.num.max(1, now / 4)) }
+    if room.free < 150 || room.idle < 300 { return now }
+    let more = std.num.max(1, now * room.idle * 2 / 1000)
+    std.num.min(std.num.min(now + more, now + room.spare_kb / WORKER_KB), cores * 8)
+}
+
+/// How long a step up that did not help is left alone before it is tried again: later tests may differ.
+const RETRY_NS: u64 = 3_000_000_000
+
+/// How tests go with the number of workers there is now, and how they went before the last step up.
+struct Pace { since: u64, done: u64, spent_ms: u64, before: Option<(u64, u64)>, not_before: u64 }
+
+/// Counts a finished test, unless it began before the number of workers last changed.
+fn Pace.count(mut pace: Pace, started: u64, ms: u64) {
+    if started >= pace.since { pace.done += 1; pace.spent_ms += ms }
+}
+
+/// Whether going from the first number of workers to the second gave a tenth more tests in the same time,
+/// from what a test took on average with each.
+fn worth_it(before: (u64, u64), after: (u64, u64)) -> bool { after.0 * before.1 * 10 > before.0 * after.1 * 11 }
+
+/// How many workers to go on with, given what the machine has room for. A step up waits until the last one
+/// has shown itself, and is taken back when it only made every test slower: one browser serves so many pages.
+fn Pace.step(mut pace: Pace, now: u64, wanted: u64, at: u64) -> u64 {
+    if wanted < now { pace = Pace { since: at, done: 0, spent_ms: 0, before: .None, not_before: 0 }; return wanted }
+    if pace.done < now { return now }
+    let average = std.num.max(1, pace.spent_ms / pace.done)
+    if pace.before is .Some(before) && !worth_it(before, (now, average)) {
+        pace = Pace { since: at, done: 0, spent_ms: 0, before: .None, not_before: at + RETRY_NS }
+        return before.0
+    }
+    if wanted == now || at < pace.not_before { return now }
+    pace = Pace { since: at, done: 0, spent_ms: 0, before: .Some((now, average)), not_before: 0 }
+    wanted
+}
+
+/// The processor's clock, from the text of `/proc/stat`.
+fn ticks_in(stat: str) -> Option<Ticks> {
+    let total: u64 = 0
+    let idle: u64 = 0
+    let running: u64 = 0
+    for line in std.text.lines(stat) {
+        let words = std.text.split_whitespace(line)
+        if words.len() > 5 && words[0] == "cpu" {
+            // Guest time is counted in user time already, so the first eight numbers are all of it.
+            for i in 1..std.num.min(words.len(), 9) { total += std.text.parse_u64(words[i]) ?? 0 }
+            idle = (std.text.parse_u64(words[4]) ?? 0) + (std.text.parse_u64(words[5]) ?? 0)
+        }
+        if words.len() == 2 && words[0] == "procs_running" { running = std.text.parse_u64(words[1]) ?? 0 }
+    }
+    if total == 0 { .None } else { .Some(Ticks { total, idle, running }) }
+}
+
+/// Memory in all and memory free to use, in kB, from the text of `/proc/meminfo`.
+fn memory_in(meminfo: str) -> Option<(u64, u64)> {
+    let all: u64 = 0
+    let free: u64 = 0
+    for line in std.text.lines(meminfo) {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 2 { continue }
+        if words[0] == "MemTotal:" { all = std.text.parse_u64(words[1]) ?? 0 }
+        if words[0] == "MemAvailable:" { free = std.text.parse_u64(words[1]) ?? 0 }
+    }
+    if all == 0 { .None } else { .Some((all, free)) }
+}
+
+/// The room between two looks at the processor, and the memory now.
+fn room_between(before: Ticks, after: Ticks, memory: (u64, u64)) -> Room {
+    let passed = std.num.max(1, after.total - std.num.min(after.total, before.total))
+    let rested = after.idle - std.num.min(after.idle, before.idle)
+    let (all, free) = memory
+    // Below 150 thousandths free it stops growing, so only what lies above that is spare.
+    let kept = all * 150 / 1000
+    Room { idle: std.num.min(1000, rested * 1000 / passed), queued: after.running, free: free * 1000 / all, spare_kb: if free > kept { free - kept } else { 0 } }
+}
+
+fn read_ticks() -> Option<Ticks> needs { std.sys.Fs } { ticks_in(read_or_empty("/proc/stat")) }
+
+/// Memory of the machine, or of the container where that is given less.
+fn read_memory() -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let (all, free) = match memory_in(read_or_empty("/proc/meminfo")) { .Some(m) => m, .None => return .None }
+    let limit = (std.text.parse_u64(read_or_empty("/sys/fs/cgroup/memory.max").trim()) ?? 0) / 1024
+    let used = (std.text.parse_u64(read_or_empty("/sys/fs/cgroup/memory.current").trim()) ?? 0) / 1024
+    if limit == 0 || limit >= all { return .Some((all, free)) }
+    .Some((limit, std.num.min(free, if limit > used { limit - used } else { 0 })))
+}

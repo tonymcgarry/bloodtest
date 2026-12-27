@@ -6,10 +6,10 @@
 namespace bloodtest
 
 /// What `main` provides to a suite.
-pub bundle Host = { std.sys.Host, http.DnsLookup }
+pub bundle Host = { std.sys.Host, std.tasks.PoolTasks, CrowdOfThreads, http.DnsLookup }
 
 /// What the runner itself needs, beside what tests may use.
-pub bundle RunnerAccess = { Access, std.sys.Process }
+pub bundle RunnerAccess = { Access }
 
 @derive(cli.Command)
 struct Options {
@@ -23,8 +23,10 @@ struct Options {
     base_url: str,
     @cli.Command(help: "Run only tests whose title holds this text", default: "")
     grep: str,
-    @cli.Command(help: "Tests at once", default: "4")
+    @cli.Command(help: "Tests at once: as many as the machine has room for when 0", default: "0")
     workers: u64,
+    @cli.Command(help: "Run one part of the suite, such as 2/3, to split it across machines", default: "")
+    shard: str,
     @cli.Command(help: "Milliseconds a test may take", default: "30000")
     timeout: u64,
     @cli.Command(long: "action-timeout", help: "Milliseconds an action may wait", default: "10000")
@@ -39,12 +41,20 @@ struct Options {
     report: Option<str>,
     @cli.Command(help: "Write a screenshot of each failure to this folder", value_name: "DIR")
     shots: Option<str>,
+    @cli.Command(help: "Folder for what every test leaves: pictures of each step, and its calls with their answers")
+    evidence: Option<str>,
     @cli.Command(help: "Print each step as a JSON line while the suite runs")
     live: bool,
     @cli.Command(help: "Used by the runner: the folder where tests are claimed", default: "")
     claims: str,
     @cli.Command(help: "Used by the runner: the numbers of the only tests to run", default: "")
     only: str,
+    @cli.Command(help: "Used by the runner: which worker this is", default: "0")
+    number: u64,
+    @cli.Command(long: "stand-in", help: "Used by a test: the folder of a system to stand in for", default: "")
+    stand_in: str,
+    @cli.Command(long: "stand-in-port", help: "Used by a test: the port to listen on, any when 0", default: "0")
+    stand_in_port: u64,
 }
 
 /// The tests of a program, as a worker walks through them.
@@ -52,13 +62,21 @@ pub linear struct Suite {
     options: Options,
     page: Page,
     seen: u64,
+    picked: u64,
 }
 
 /// Runs a suite and returns the program's exit code: 0 when every test passed, 1 when one failed, 2
 /// when the suite could not run.
 pub fn run(body: (mut Suite) -> ()) -> u8 needs { RunnerAccess } {
     let options = try { cli.parse<Options>(std.os.args())? } catch { usage => return cli.report(usage) }
-    if options.claims.is_empty() { return run_all(options) }
+    if !options.stand_in.is_empty() { return serve_stand_in(options.stand_in, options.stand_in_port.to_u16()) }
+    if options.claims.is_empty() {
+        if !options.shard.is_empty() && shard_of(options.shard) is .None {
+            std.sys.Stdio.eprintln("--shard takes a part and a number of parts, such as 2/3")
+            return 2
+        }
+        return run_all(options)
+    }
     let setup = Setup {
         base: options.base_url.clone(),
         timeout_ms: options.action_timeout,
@@ -67,8 +85,11 @@ pub fn run(body: (mut Suite) -> ()) -> u8 needs { RunnerAccess } {
         width: options.width,
         height: options.height,
         live: options.live,
+        evidence: match options.evidence { .Some(folder) => folder.clone(), .None => "" },
+        claims: options.claims.clone(),
+        secrets: list_from(std.sys.Env.var("BLOODTEST_SECRETS") ?? ""),
     }
-    let suite = Suite { options, page: Page.new(setup), seen: 0 }
+    let suite = Suite { options, page: Page.new(setup), seen: 0, picked: 0 }
     body(mut suite)
     let Suite { page, .. } = suite
     page.close()
@@ -87,6 +108,13 @@ fn headers_from(json: str) -> Vec<(str, str)> {
     out
 }
 
+/// The strings of a JSON list.
+fn list_from(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    while json_item(json, "${out.len()}") is .Some(item) { out.push(json_plain(item)) }
+    out
+}
+
 /// States a test. Its body gets a page nothing else has touched.
 pub fn Suite.test(mut s: Suite, title: str, body: (mut Page) -> ()) needs { Access } {
     if !s.mine(title) { return }
@@ -94,10 +122,12 @@ pub fn Suite.test(mut s: Suite, title: str, body: (mut Page) -> ()) needs { Acce
     say_worker("{\"kind\":\"begin\",\"index\":${index},\"title\":${quoted(title)}}")
     let started = std.perf.now_ns()
     s.page.begin(title, std.sys.Clock.now() + s.options.timeout * 1_000_000)
+    s.page.record.begin(s.page.setup.evidence, index)
     body(mut s.page)
     let ms = (std.perf.now_ns() - started) / 1_000_000
     let shot = if s.page.fault is .Some(_) { s.page.shoot(s.options.shots, index) } else { "" }
-    say_worker("{\"kind\":\"end\",\"index\":${index},\"title\":${quoted(title)},\"ms\":${ms}${s.page.result_json()},\"shot\":${quoted(shot)}}")
+    let evidence = s.page.finish_evidence()
+    say_worker("{\"kind\":\"end\",\"index\":${index},\"title\":${quoted(title)},\"ms\":${ms}${s.page.result_json()},\"shot\":${quoted(shot)},\"evidence\":${quoted(evidence)}}")
     s.page.end()
 }
 
@@ -113,11 +143,32 @@ fn Suite.mine(mut s: Suite, title: str) -> bool needs { Access } {
     let index = s.seen
     s.seen += 1
     if !s.options.grep.is_empty() && !title.contains(s.options.grep) { return false }
+    if shard_of(s.options.shard) is .Some(part) {
+        // Counted over the tests that are picked, so a grep leaves every part with its share.
+        s.picked += 1
+        if s.picked % part.1 != part.0 % part.1 { return false }
+    }
     if !s.options.only.is_empty() && !",${s.options.only},".contains(",${index},") { return false }
+    s.wait_for_room()
     try {
         std.sys.Fs.create_dir_mode("${s.options.claims}/${index}", 448)?
         true
     } catch { std.sys.IoError { .. } => false }
+}
+
+/// Waits while the runner wants fewer workers than this one's number.
+fn Suite.wait_for_room(s: Suite) needs { Access } {
+    while (std.text.parse_u64(read_or_empty("${s.options.claims}/allowed")) ?? ANY_NUMBER) <= s.options.number {
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// The part and the number of parts in "2/3", or nothing when it is not that.
+fn shard_of(text: str) -> Option<(u64, u64)> {
+    let at = text.find("/") ?? return .None
+    let part = std.text.parse_u64(text[0..at]) ?? 0
+    let parts = std.text.parse_u64(text[at + 1..]) ?? 0
+    if part == 0 || part > parts { .None } else { .Some((part, parts)) }
 }
 
 /// A line for the runner.
@@ -132,7 +183,7 @@ fn Page.new(move setup: Setup) -> Page {
     Page {
         link: Link { conn: .None, last_id: 0 },
         setup, session: "", context: "", title: "", fault: .None, failed_step: "",
-        page_errors: [], canned: [], steps: [], until: 0,
+        page_errors: [], canned: [], steps: [], until: 0, most_rate: MOST_RATE, last_ms: 0, standing: [], serving: [], services_started: 0, wearing: [], conditions: [], agent: "", language: "", record: Record.none(), documents: 0,
     }
 }
 
@@ -140,11 +191,16 @@ fn Page.new(move setup: Setup) -> Page {
 fn Page.begin(mut p: Page, title: str, until: u64) {
     p.title = title.clone()
     p.until = until
+    p.most_rate = MOST_RATE
     p.fault = .None
     p.failed_step = ""
     p.page_errors.clear()
     p.canned.clear()
     p.steps.clear()
+    p.wearing.clear()
+    p.conditions.clear()
+    p.agent = ""
+    p.language = ""
 }
 
 /// Throws the test's browser context away. Nothing waits for it, as the next test has its own.
@@ -157,7 +213,16 @@ fn Page.end(mut p: Page) needs { Access } {
 }
 
 fn Page.close(move p: Page) needs { Access } {
-    let Page { link, .. } = p
+    let Page { link, standing, serving, .. } = p
+    for s in move serving {
+        let Serving { program, .. } = s
+        let Started { child, .. } = program
+        child.abort()
+    }
+    for s in move standing {
+        let Standing { child, .. } = s
+        child.abort()
+    }
     link.close()
 }
 
@@ -170,7 +235,7 @@ fn Page.shoot(mut p: Page, folder: Option<str>, index: u64) -> str needs { Acces
             let path = "${dir}/${index}.png"
             try {
                 std.sys.Fs.make_dir_all(dir)?
-                p.capture(path)?
+                p.capture(path, "\"format\":\"png\"")?
                 path
             } catch {
                 Fault { message, .. } => { std.sys.Stdio.eprintln("no screenshot: ${message}"); "" }

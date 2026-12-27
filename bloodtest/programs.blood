@@ -1,0 +1,154 @@
+/// Programs a test runs: another language's tests, a job, a database client, a deployment script.
+namespace bloodtest
+
+/// What the name of a running program's claim starts with; its process number follows.
+const CLAIMED: str = "program-"
+
+/// Ends the programs that outlived the test that started them.
+fn end_claimed(claims: str) needs { Access } {
+    for entry in try { std.sys.Fs.list(claims)? } catch { std.sys.IoError { .. } => [] } {
+        if !entry.name.starts_with(CLAIMED) { continue }
+        let pid = std.text.parse_u64(entry.name[CLAIMED.len()..]) ?? continue
+        let _ = try { std.sys.Process.kill(pid, 9)?; true } catch { _ => false }
+    }
+}
+
+/// How often a running program is looked at.
+const LOOK_NS: u64 = 5_000_000
+
+/// What a program did. `code` is its exit code, or 128 and the signal that ended it.
+pub struct Ran { pub code: u64, pub out: str, pub err: str }
+
+/// The value at a dotted path of the JSON the program printed, empty when there is none.
+pub fn Ran.field(r: Ran, path: str) -> str { json_at(r.out, path) ?? "" }
+
+/// Runs a program and its arguments, for as long as the test has left. No shell reads them, so nothing
+/// in them has a special meaning. Any exit code is an answer; only a program that does not start or
+/// does not end fails the test.
+pub fn Page.run(mut p: Page, args: Vec<str>) -> Ran needs { Access } { p.run_in("", args) }
+
+/// The same, started in `folder`.
+pub fn Page.run_in(mut p: Page, folder: str, args: Vec<str>) -> Ran needs { Access } {
+    let nothing = Ran { code: 0, out: "", err: "" }
+    if !p.ok() { return nothing }
+    let started = std.perf.now_ns()
+    let until = p.until
+    let claims = p.setup.claims.clone()
+    let result: Result<Ran, Fault> = try { .Ok(launch(claims, folder, args, until)?) } catch { f => .Err(f) }
+    if result is .Ok(ran) { p.saw_run("program", std.text.join(args, " "), started, ran) }
+    p.settle<Ran>("run ${std.text.join(args, " ")}", started, result) ?? nothing
+}
+
+/// Runs a program that has to succeed: any exit code but 0 fails the test, with what it said last.
+pub fn Page.run_ok(mut p: Page, args: Vec<str>) -> Ran needs { Access } {
+    let ran = p.run(args)
+    if p.ok() && ran.code != 0 {
+        let said = last_lines(if ran.err.is_empty() { ran.out } else { ran.err }, 8)
+        p.fail("${args[0]} ended with ${ran.code}: ${said}")
+    }
+    ran
+}
+
+/// Writes a program the test ran down as evidence.
+fn Page.saw_run(mut p: Page, kind: str, command: str, started: u64, ran: Ran) {
+    if !p.record.on() { return }
+    let secrets = p.setup.secrets.clone()
+    let said = "{\"status\":${ran.code},\"body\":${quoted(clipped(masked(ran.out, secrets)))},\"errors\":${quoted(clipped(masked(ran.err, secrets)))}}"
+    p.record.call(kind, clipped(masked(command, secrets)), (std.perf.now_ns() - started) / 1_000_000, "{}", said)
+}
+
+/// A program that is running. What it prints goes to files in `notes`, so one that prints a lot is never held up by its reader.
+struct Started { child: std.sys.IoChild, name: str, notes: str, claim: str }
+
+/// It is claimed by name among the run's own files, so the runner can end it if the test's program is gone before it.
+fn start(claims: str, folder: str, args: Vec<str>) -> Started needs { Access } fails { Fault } {
+    if args.is_empty() { fail Fault.new("no program was named") }
+    let name = args[0].clone()
+    let notes = scratch_folder()?
+    let cmd = std.sys.command(name)
+    cmd.cwd = folder.clone()
+    for i in 1..args.len() { std.sys.arg(mut cmd, args[i]) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: "${notes}/out" }, stderr: .File { path: "${notes}/err" }, own_group: true, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let claim = "${claims}/${CLAIMED}${child.pid()}"
+        let _ = try { std.sys.write_text(claim, "")?; true } catch { _ => false }
+        Started { child, name, notes: notes.clone(), claim }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            clear_away(notes)
+            fail Fault.new("${args[0]} could not start: ${kind}")
+        }
+    }
+}
+
+/// Waits for a program to end, until `until` at most.
+fn finish(move s: Started, until: u64) -> Ran needs { Access } fails { Fault } {
+    let Started { child, name, notes, claim } = s
+    defer {
+        clear_away(notes)
+        let _ = try { std.sys.Fs.remove(claim)?; true } catch { _ => false }
+    }
+    let exit: Option<std.sys.Exit> = .None
+    while exit is .None {
+        exit = try { child.wait_within(LOOK_NS)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None
+            std.sys.IoError { .. } => .Some(.Unknown)
+        }
+        if exit is .None && std.sys.Clock.now() >= until {
+            child.abort()
+            fail Fault.new("${name} did not end in the time the test had: ${last_lines(read_or_empty("${notes}/err"), 4)}")
+        }
+    }
+    // Its own children go with it, or a server it left behind would outlive the test.
+    child.abort()
+    let code: u64 = match exit { .Some(.Code { code }) => code.to_u64(), .Some(.Signal { number }) => 128 + number.to_u64(), _ => 255 }
+    Ran { code, out: read_or_empty("${notes}/out"), err: read_or_empty("${notes}/err") }
+}
+
+fn clear_away(folder: str) needs { std.sys.Fs } { let _ = try { std.sys.Fs.remove_tree(folder)?; true } catch { _ => false } }
+
+fn launch(claims: str, folder: str, args: Vec<str>, until: u64) -> Ran needs { Access } fails { Fault } {
+    let one = start(claims, folder, args)?
+    finish(move one, until)?
+}
+
+/// Runs programs side by side: all are started before the first is waited for. One that does not start or does not
+/// end fails the test once the others are done.
+fn launch_all(claims: str, programs: Vec<Vec<str>>, until: u64) -> Vec<Ran> needs { Access } fails { Fault } {
+    let started: Vec<Started> = []
+    let wrong: Option<Fault> = .None
+    for args in programs { try { started.push(start(claims, "", args)?) } catch { f => { if wrong is .None { wrong = .Some(f) } } } }
+    let out: Vec<Ran> = []
+    for one in move started { try { out.push(finish(move one, until)?) } catch { f => { if wrong is .None { wrong = .Some(f) } } } }
+    if wrong is .Some(f) { fail f.clone() }
+    out
+}
+
+/// Runs programs at the same time and gives what each did, in their order.
+pub fn Page.run_together(mut p: Page, programs: Vec<Vec<str>>) -> Vec<Ran> needs { Access } { p.together("program", "run", programs) }
+
+fn Page.together(mut p: Page, kind: str, verb: str, programs: Vec<Vec<str>>) -> Vec<Ran> needs { Access } {
+    if !p.ok() { return [] }
+    let started = std.perf.now_ns()
+    let until = p.until
+    let claims = p.setup.claims.clone()
+    let result: Result<Vec<Ran>, Fault> = try { .Ok(launch_all(claims, programs, until)?) } catch { f => .Err(f) }
+    if result is .Ok(all) {
+        for i in 0..all.len() { p.saw_run(kind, if kind == "db" { programs[i][programs[i].len() - 1].clone() } else { std.text.join(programs[i], " ") }, started, all[i]) }
+    }
+    p.settle<Vec<Ran>>("${verb} ${programs.len()} at the same time", started, result) ?? []
+}
+
+fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    try { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } catch { _ => "" }
+}
+
+/// The last `n` lines of a text, on one line.
+fn last_lines(text: str, n: u64) -> str {
+    let lines = std.text.lines(text.trim())
+    let from = if lines.len() > n { lines.len() - n } else { 0 }
+    let kept: Vec<str> = []
+    for i in from..lines.len() { kept.push(lines[i].trim().clone()) }
+    std.text.join(kept, " / ")
+}

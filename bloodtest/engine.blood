@@ -90,6 +90,12 @@ const ENGINE: str = r#"(() => {
     return text || squash(el.title || el.getAttribute("placeholder"));
   };
   const textOf = (el) => (el.tagName === "INPUT" && ["button", "submit", "reset"].includes(el.type) ? el.value : el.textContent);
+  // The text of an element that is not in one of its children, and a short name for the element.
+  const words = (el) => squash([...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.data).join(" "));
+  const where = (el) => {
+    const name = nameOf(el) || words(el), id = el.id ? `#${el.id}` : "", last = !name && !id && el.className && typeof el.className === "string" ? `.${el.className.trim().split(/\s+/)[0]}` : "";
+    return `<${el.tagName.toLowerCase()}${id}${last}>${name ? ` ${JSON.stringify(name.slice(0, 40))}` : ""}`;
+  };
   const NOT_TEXT = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "HEAD", "TITLE", "TEMPLATE"]);
   const byText = (root, m) => {
     const hits = [...(root.nodeType === 1 ? [root] : []), ...every(root)].filter((el) => !NOT_TEXT.has(el.tagName.toUpperCase()) && fits(textOf(el), m));
@@ -220,6 +226,53 @@ const ENGINE: str = r#"(() => {
     }
     throw new Error(`unknown operation ${s.op}`);
   };
+  // Not every browser tells a page that a test took its network away, or gave it back.
+  let net = "";
+  addEventListener("offline", () => { net = "offline"; });
+  // Blood Browser says so just before the network is there, and what a page sends at once would fail. So it hears it a moment later.
+  addEventListener("online", (e) => {
+    if (!e.isTrusted) { net = "online"; return; }
+    e.stopImmediatePropagation();
+    setTimeout(() => dispatchEvent(new Event("online")), 5);
+  });
+  const network = async (event) => {
+    for (let i = 0; i < 10 && net !== event; i++) await wait(5);
+    if (net !== event && (event === "offline" || net === "offline")) dispatchEvent(new Event(event));
+    return "";
+  };
+  // Before a picture is taken: whatever holds a secret is painted over, and put back afterwards.
+  const SECRET = /passw|passphrase|secret|token|api[-_]?key|credential|card[-_ ]?num|\b(pin|pwd|otp|cvv|cvc)\b|one-time-code|cc-number|cc-csc/i;
+  let coveredNow = [];
+  const cover = (secrets) => {
+    const hide = (el, props) => {
+      coveredNow.push([el, el.getAttribute("style")]);
+      for (const [k, v] of Object.entries(props)) el.style.setProperty(k, v, "important");
+    };
+    const ink = { transition: "none", color: "transparent", "-webkit-text-fill-color": "transparent", "background-color": "rgb(51,51,51)", "background-image": "none" };
+    const told = (text) => secrets.some((x) => x.length > 3 && String(text ?? "").includes(x));
+    const look = (root) => {
+      for (const el of root.querySelectorAll("*")) {
+        if (el.shadowRoot) look(el.shadowRoot);
+        const tag = el.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA") {
+          if (el.type === "password" || SECRET.test(`${el.name} ${el.id} ${el.autocomplete}`) || told(el.value)) hide(el, ink);
+        } else if (tag === "IFRAME") {
+          // A frame from another site cannot be looked into, so it is covered whole.
+          let inside = null;
+          try { inside = el.contentDocument; } catch { /* another site */ }
+          if (inside) look(inside); else hide(el, { filter: "brightness(0)", transition: "none" });
+        } else if (secrets.length && tag !== "SCRIPT" && tag !== "STYLE") {
+          if ([...el.childNodes].some((n) => n.nodeType === 3 && told(n.data))) hide(el, ink);
+        }
+      }
+    };
+    look(document);
+    return String(coveredNow.length);
+  };
+  const uncover = () => {
+    for (const [el, style] of coveredNow.splice(0).reverse()) { if (style === null) { el.setAttribute("style", ""); el.removeAttribute("style"); } else el.setAttribute("style", style); }
+    return "";
+  };
   const run = async (s) => {
     const end = performance.now() + s.ms;
     let last = { why: "it was not tried" };
@@ -231,5 +284,5 @@ const ENGINE: str = r#"(() => {
       await wait(Math.min(pause, left));
     }
   };
-  Object.defineProperty(globalThis, "__bloodtest", { value: { run }, enumerable: false });
+  Object.defineProperty(globalThis, "__bloodtest", { value: { run, cover, uncover, shown, ariaHidden, roleOf, nameOf, words, where, network }, enumerable: false });
 })()"#

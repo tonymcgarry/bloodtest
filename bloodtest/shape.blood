@@ -1,0 +1,51 @@
+/// Whether an answer still has what its readers rely on, whatever its values are.
+namespace bloodtest
+
+/// Fails the test unless `got` has every field of `example`, each of the same kind. More fields are fine, as readers
+/// leave out what they do not know; a list has to be a list of such things as the example's first. The example is what a
+/// consumer was tested with, or an answer the last version gave.
+pub fn Page.expect_shape(mut p: Page, got: str, example: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let found: Vec<Difference> = []
+    misshapen(example, got, "", mut found)
+    p.found("expect the shape a reader relies on", started, found)
+}
+
+/// The kind of a JSON text, from how it starts.
+fn kind_of(json: str) -> str {
+    let text = json.trim()
+    if text.is_empty() { return "nothing" }
+    match std.bytes.of_str(text)[0] {
+        123 => "an object", 91 => "a list", 34 => "text", 116 | 102 => "true or false", 110 => "null", 45 => "a number",
+        b => if b >= 48 && b <= 57 { "a number" } else { "not JSON" }
+    }
+}
+
+fn misshapen(example: str, got: str, path: str, mut found: Vec<Difference>) {
+    let wanted = kind_of(example)
+    let there = kind_of(got)
+    if wanted == "null" { return }
+    if wanted != there {
+        found.push(Difference { record: if path.is_empty() { "the answer" } else { path.clone() }, column: "", wanted, got: if there == "nothing" { "missing" } else { "is ${there}, not ${wanted}" } })
+        return
+    }
+    if wanted == "an object" {
+        for name in field_names(example) { misshapen(json_part(example, name) ?? "", json_part(got, name) ?? "", if path.is_empty() { name.clone() } else { "${path}.${name}" }, mut found) }
+    }
+    if wanted == "a list" && json_item(example, "0") is .Some(first) {
+        let i = 0u64
+        while json_item(got, "${i}") is .Some(item) {
+            misshapen(first, item, if path.is_empty() { "${i}" } else { "${path}.${i}" }, mut found)
+            i += 1
+        }
+    }
+}
+
+/// The names of a JSON object's fields.
+fn field_names(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = std.json.Cursor.new(std.bytes.of_str(json))
+    try { while at.next_field()? is .Some(field) { out.push(std.text.from_utf8_lossy(field.key_raw)) } } catch { std.json.Bad { .. } => {} }
+    out
+}

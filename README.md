@@ -69,13 +69,15 @@ blood build suites.payees.main --dev -o payees
 | `--ws URL` | Use a browser that is already running, by its DevTools WebSocket address |
 | `--base-url URL` | Where paths such as `/payees` start from |
 | `--grep TEXT` | Run only tests whose title holds this text |
-| `--workers N` | Tests at once (4) |
+| `--workers N` | Tests at once. Without it, as many as the machine has room for |
+| `--shard 2/3` | Run one part of the suite, to split it across machines |
 | `--timeout MS` | The longest one test may take (30000) |
 | `--action-timeout MS` | How long an action waits for its element (10000) |
 | `--expect-timeout MS` | How long an expectation waits to hold (5000) |
 | `--width N`, `--height N` | The window (1280 by 720) |
 | `--report PATH` | Write a JSON report in Playwright's format |
 | `--shots DIR` | Write a screenshot of each failure |
+| `--evidence DIR` | Keep what every test did: pictures, and each call with its answer |
 | `--live` | Print each step as a JSON line while the suite runs |
 
 Set `BLOODTEST_HEADERS` to a JSON object to send those headers with every request, from the page and from `page.request`.
@@ -92,6 +94,22 @@ Set `BLOODTEST_HEADERS` to a JSON object to send those headers with every reques
 
 **The first failure ends the test's work.** Later actions do nothing, so there is no error handling to write. A loop that waits on the page should also stop when `page.ok()` is false.
 
+## Go further
+
+[`tour.blood`](suites/tour.blood) has a working test for most of these.
+
+- **Call at the same moment:** `page.at_once(40, "POST", "/seat", json)` releases up to 64 requests together, to find what goes wrong when everybody asks at once.
+- **Load a system:** `page.load_at("GET", "/quote", "", [bloodtest.steady(50, 10), bloodtest.ramp(50, 200, 5)])` sends 50 requests a second for 10 seconds, then rises to 200 in 5. `page.load_by_users(…)` counts users instead. `page.expect_within(load, 95, 300)` wants 95% answered within 300 ms. A request that waits for its turn is counted from when it was due. A test may send 500 a second unless it calls `page.allow_rate`. Load only systems that are yours to load.
+- **Compare rows:** `page.expect_same_rows(wanted, got, bloodtest.by_key(["id"]))` names every record that is missing, extra, repeated or different. Rows come from `page.rows(text)`, `page.rows_of_file(path)` or `page.query(sql)`, with the database client that `BLOODTEST_DB` names, such as `["psql", "--csv", "-c"]`. `page.expect_unique`, `page.expect_each`, `page.expect_links` and `page.totals` check them further.
+- **Stand in for a neighbour:** `let bank = page.stand_in("the bank")` starts a small server at `bank.url`. `page.when(bank, "POST", "/charges", [bloodtest.no_answer(), bloodtest.answer(200, "{}").after(500)])` says what it answers in turn, and `page.expect_received(bank, "POST", "/charges", 2)` hands over what it got.
+- **Be several people:** `page.sign_in("ada", "/login", json)` or `bloodtest.person("ada", headers)`, then `page.request_as(ada, …)` or `page.become(ada)`. `page.expect_access(people, [bloodtest.only(["ada"], "GET", "/invoices/1", "")])` tries each request as everybody.
+- **Make up cases:** `page.for_all("the parts add up", 200) { p, gen => … }` with `gen.whole(0, 100)`, `gen.text(20)` and others. A failure is brought down to the smallest case that still fails. The cases are the same on every run; `BLOODTEST_SEED=7` makes others.
+- **Score answers that vary**, such as an AI system's: `page.score(cases, 3) { p, case => … }` runs each case three times, `page.expect_scores(scores, 90)` holds every slice to a score, and `page.expect_no_worse(scores, baseline, 5)` compares with an earlier version. `page.judge(rubric, question, answer)` asks the program in `BLOODTEST_JUDGE`.
+- **Run programs:** `page.run(["npm", "test"])` gives the exit code and output. `page.start([…])` keeps one running until the test ends, with `page.expect_up(url)`, `page.printed`, `page.stop` and `page.kill`. Arguments reach the program as they are, with no shell in between.
+- **Set the conditions:** `page.use_device(bloodtest.phone())`, `page.use_locale("de-DE")`, `page.use_time_zone("Asia/Tokyo")`, `page.prefer([("prefers-color-scheme", "dark")])`, `page.stand_at(52.5, 13.4)`, `page.go_offline()`, `page.go_online()`, `page.slow_network(400, 50)`, `page.set_clock("2026-04-30T12:00:00Z")`, `page.move_clock(60_000)`, `page.leave()`, `page.come_back()` and `page.tap(…)`.
+- **Compare how it looks:** `page.expect_looks_like("pictures/order.png", 0.1)` lets at most that percentage of points differ. Run once with `BLOODTEST_PICTURES=new` to make the pictures, and look at them before you keep them. Each browser and machine needs its own.
+- **Check accessibility:** `page.expect_accessible()` checks names, labels, language, contrast, headings and what the keyboard reaches, each with its WCAG criterion. Rules find only part of what keeps people out, so also try the page with a keyboard and a screen reader. `page.expect_layout_fits()` finds text that is cut off.
+
 Each test has its own cookies and storage. [`page.blood`](bloodtest/page.blood) documents every action, and [`selftest.blood`](suites/selftest.blood) shows most of them in use.
 
 ## Keep suites fast
@@ -103,6 +121,16 @@ A small suite finishes in well under a second, browser start included; [Speed](#
 - **Answer slow third parties yourself** with `answer_requests`.
 - **Wait for what you need**, with an `expect_*` or `wait_until`, never for a length of time.
 - **Run Blood Browser first and Chromium second:** `--browser <Blood Browser> --confirm <Chromium>` repeats only the failures in Chromium. Don't use `--confirm` for tests that must not run twice.
+
+## How many at once
+
+The runner starts with one test for each core and looks at the machine ten times a second. While processor and memory stand idle it runs more, up to eight for each core. When the machine is overloaded it eases off, to half the cores for a busy processor and to a single test when memory runs out. Easing off only delays the next test; one that is running finishes. On macOS the number stays at one for each core.
+
+## Evidence
+
+With `--evidence DIR` every test, passed or failed, leaves a folder: a picture after each step that can change the page, and `evidence.json` with the steps and each API call, page request, query and program with its answer. When a picture comparison fails, it also has the picture that was wanted and the differences in red. A picture takes 2 to 7 ms on four cores.
+
+Fields for passwords, tokens and cards are painted over, and masked in text. Put other secret values in `BLOODTEST_SECRETS`, a JSON list, and they are too. Look at a folder before you share it: a secret under an ordinary name that is not in the list is not recognised.
 
 ## Speed
 
@@ -129,12 +157,10 @@ Chromium is started with `--no-sandbox`, so point suites only at sites you trust
 
 None of this is built yet. In the order planned:
 
-1. **Failure recordings** you can step through, with the page, network and console at each step.
-2. **Watch mode** that reruns only the tests a change affects, aiming for under a second.
-3. **Suggested fixes** when an element can no longer be found.
-4. **Reasons for flaky tests**: what differed between the run that passed and the one that failed.
-5. **Accessibility and speed checks** built in.
-6. **Tests from a recorded session**, written as a suite you can edit.
+1. **Watch mode** that reruns only the tests a change affects, aiming for under a second.
+2. **Suggested fixes** when an element can no longer be found.
+3. **Reasons for flaky tests**: what differed between the run that passed and the one that failed.
+4. **Tests from a recorded session**, written as a suite you can edit.
 
 ## Work on bloodtest
 
@@ -146,4 +172,4 @@ blood check && blood test
 node test/selftest.mjs /path/to/chromium
 ```
 
-The second needs Node 20 or newer. It runs `suites/selftest.blood` in each browser you name and checks the report, including the tests that are meant to fail.
+The second needs Node 20 or newer. It runs `suites/selftest.blood` and `suites/tour.blood` in each browser you name and checks the report, including the tests that are meant to fail.

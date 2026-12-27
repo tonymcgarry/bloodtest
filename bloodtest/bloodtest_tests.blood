@@ -63,3 +63,262 @@ test "the report keeps failures, skips and what the second browser said" {
     assert json_at(report, "suites.0.specs.2.tests.0.status") == .Some("skipped")
     assert json_at(report, "stats.unexpected") == .Some("1")
 }
+
+test "a run grows into an idle machine and holds once it is well used" {
+    let idle = Room { idle: 900, queued: 1, free: 800, spare_kb: 10_000_000 }
+    assert balanced(4, 4, idle) == 11
+    assert balanced(30, 4, idle) == 32
+    assert balanced(1, 4, Room { idle: 350, ..idle }) == 2
+    assert balanced(8, 4, Room { idle: 250, ..idle }) == 8
+    // A full processor with nobody waiting for it is a run going at full speed.
+    assert balanced(8, 4, Room { idle: 0, queued: 6, ..idle }) == 8
+}
+
+test "a run eases off while programs queue for the processor or memory runs out" {
+    let busy = Room { idle: 0, queued: 20, free: 800, spare_kb: 10_000_000 }
+    assert balanced(8, 4, busy) == 6
+    assert balanced(3, 4, busy) == 2
+    assert balanced(2, 4, busy) == 2
+    assert balanced(1, 4, busy) == 1
+    let full = Room { idle: 900, queued: 1, free: 50, spare_kb: 0 }
+    assert balanced(8, 4, full) == 4
+    assert balanced(1, 4, full) == 1
+    // Room on the processor does not help when memory is short.
+    assert balanced(8, 4, Room { free: 120, ..full }) == 8
+    assert balanced(8, 4, Room { idle: 900, queued: 1, free: 200, spare_kb: 300_000 }) == 10
+}
+
+test "the machine's figures are read from what Linux says" {
+    let before = ticks_in("cpu  100 0 100 800 0 0 0 0 50 0\ncpu0 1 2 3 4 5\nprocs_running 3\n") ?? Ticks { total: 0, idle: 0, running: 0 }
+    let after = ticks_in("cpu  400 0 200 1300 100 0 0 0 50 0\nprocs_running 9\n") ?? Ticks { total: 0, idle: 0, running: 0 }
+    let memory = memory_in("MemTotal:  1000000 kB\nMemFree: 1 kB\nMemAvailable:  400000 kB\n") ?? (1, 0)
+    let room = room_between(before, after, memory)
+    assert room == Room { idle: 600, queued: 9, free: 400, spare_kb: 250_000 }
+    assert ticks_in("") is .None
+    assert memory_in("") is .None
+}
+
+test "a part of a run is written as 2/3" {
+    assert shard_of("2/3") == .Some((2, 3))
+    for wrong in ["", "2", "0/3", "4/3", "a/b", "/"] { assert shard_of(wrong) == .None }
+}
+
+test "a step up is kept when it gives more tests in the same time, and taken back when it does not" {
+    let fresh = Pace { since: 0, done: 0, spent_ms: 0, before: .None, not_before: 0 }
+    let pace = Pace { done: 4, spent_ms: 1_200, ..fresh }
+    assert pace.step(4, 11, 100) == 11
+    // Nothing is decided on tests that began before the change.
+    pace.count(50, 300)
+    assert pace.step(11, 32, 200) == 11
+    for _i in 0..11 { pace.count(150, 300) }
+    assert pace.step(11, 32, 300) == 32
+    for _i in 0..32 { pace.count(350, 900) }
+    assert pace.step(32, 32, 400) == 11
+    // Left alone for a while, then tried again.
+    for _i in 0..11 { pace.count(450, 300) }
+    assert pace.step(11, 32, 500) == 11
+    assert pace.step(11, 32, 500 + RETRY_NS) == 32
+    // Easing off waits for nothing.
+    assert pace.step(32, 16, 600 + RETRY_NS) == 16
+}
+
+test "secrets are masked in JSON, forms and addresses, and by value" {
+    let none: Vec<str> = []
+    assert masked("{\"user\":\"ada\",\"password\":\"hunter2\"}", none) == "{\"user\":\"ada\",\"password\":\"••••\"}"
+    assert masked("{\"card\": {\"cardNumber\" : \"4111\", \"cvv\": 123, \"month\": 4}}", none) == "{\"card\": {\"cardNumber\" : \"••••\", \"cvv\": \"••••\", \"month\": 4}}"
+    // A quote inside the value does not end it.
+    assert masked("{\"token\":\"a\\\"b\",\"id\":7}", none) == "{\"token\":\"••••\",\"id\":7}"
+    assert masked("{\"tokens\":[{\"access_token\":\"x\",\"kind\":\"k\"}]}", none) == "{\"tokens\":[{\"access_token\":\"••••\",\"kind\":\"k\"}]}"
+    assert masked("/pay?api_key=abc&amount=5", none) == "/pay?api_key=••••&amount=5"
+    assert masked("user=ada&password=p", none) == "user=ada&password=••••"
+    assert masked("sent hunter2 to ada", ["hunter2", "a"]) == "sent •••• to ada"
+    // Names that only look alike are left, and so is text that is not JSON at all.
+    assert masked("{\"passenger\":\"Ada\",\"spinning\":true,\"x\":\"\"}", none) == "{\"passenger\":\"Ada\",\"spinning\":true,\"x\":\"\"}"
+    for odd in ["", "\"", "{\"password\":", "{\"password\":\"open", "=", "\"password\""] { let _ = masked(odd, none) }
+}
+
+test "a call repeated with the same answer is written down once, with how often" {
+    let r = Record { folder: "/tmp/x", ..Record.none() }
+    for _i in 0..3 { r.call("api", "GET /a", 1, "{}", "{\"status\":404}") }
+    r.call("api", "GET /a", 1, "{}", "{\"status\":200}")
+    assert r.calls.len() == 2
+    assert r.calls[0].times == 3
+}
+
+test "rows are read from what psql, sqlite3 and mysql print" {
+    let csv = rows_in("id,name\n1,\"Hopper, Grace\"\n2,\"say \"\"hi\"\"\nand bye\"\n3,\n")?
+    assert csv.len() == 3
+    assert csv[0].get("name") == "Hopper, Grace"
+    assert csv[1].get("name") == "say \"hi\"\nand bye"
+    assert csv[2].get("name") == ""
+    let json = rows_in("[{\"id\":1,\"name\":\"Ada\"},{\"id\":2,\"name\":null}]\n")?
+    assert json.len() == 2
+    assert json[0].get("id") == "1"
+    assert json[1].get("name") == ""
+    let tabs = rows_in("id\tname\n7\tAda, first\n")?
+    assert tabs[0].get("name") == "Ada, first"
+    assert tabs[0].get("nothing") == ""
+    let none = rows_in("")?
+    assert none.len() == 0
+}
+
+test "a load's requests are due where the area under its level says" {
+    assert times_of([steady(4, 2)]) == [0, 250_000, 500_000, 750_000, 1_000_000, 1_250_000, 1_500_000, 1_750_000]
+    let up = times_of([ramp(0, 100, 2)])
+    assert up.len() == 100
+    // A rise from nothing sends a quarter of them in its first half.
+    let early = 0u64
+    for t in up { if t < 1_000_000 { early += 1 } }
+    assert early == 25
+    let down = times_of([ramp(100, 0, 2)])
+    let first = 0u64
+    for t in down { if t < 1_000_000 { first += 1 } }
+    assert first == 75
+    assert times_of([steady(10, 1), steady(10, 1)])[10] == 1_000_000
+    assert times_of([steady(0, 3)]).len() == 0
+    assert level_at([ramp(0, 10, 10), steady(3, 1)], 5_000_000) == 5
+    assert level_at([ramp(0, 10, 10), steady(3, 1)], 10_500_000) == 3
+    assert level_at([steady(3, 1)], 1_000_000) == 0
+}
+
+test "percentiles, failures and stages of a load" {
+    let samples: Vec<Sample> = []
+    for i in 0..100 { samples.push(Sample { at: i * 20_000, took: (i + 1) * 1_000, status: if i == 99 { 503 } else { 200 }, why: "" }) }
+    let load = Load { stages: [steady(50, 1), steady(50, 1)], samples, seconds: 2 }
+    assert load.within(50) == 50
+    assert load.within(95) == 95
+    assert load.within(100) == 100
+    assert load.failed() == 1
+    assert load.answered(200) == 99
+    assert load.stage(0).within(100) == 50
+    assert load.stage(1).sent() == 50
+    assert load.stage(1).failed() == 1
+    assert load.stage(2).sent() == 0
+}
+
+test "callers that could send faster keep to the ceiling, and a quiet start earns no more" {
+    let next = std.sync.Atomic.new<u64>(0)
+    assert turn_from(next, 0, 2_000) == 0
+    assert turn_from(next, 0, 2_000) == 2_000
+    assert turn_from(next, 1_000_000, 2_000) == 1_000_000
+    assert turn_from(next, 1_000_000, 2_000) == 1_002_000
+    assert turn_from(next, 1_000_000, 2_000) == 1_004_000
+}
+
+fn table(text: str) -> Vec<DataRow> { rows_in(text) ?? [] }
+
+fn said_of(wanted: str, got: str, m: Matching) -> str {
+    let out: Vec<str> = []
+    for d in compared(table(wanted), table(got), m) ?? [] { out.push(d.said()) }
+    std.text.join(out, "; ")
+}
+
+test "rows are matched by key, and every difference is named" {
+    let id = by_key(["id"])
+    assert said_of("id,name\n1,Ada\n2,Bo", "name,id\nBo,2\nAda,1", id) == ""
+    // The same number of rows hides one that is missing and one that is there twice.
+    assert said_of("id,name\n1,Ada\n2,Bo", "id,name\n1,Ada\n1,Ada", id) == "1 repeated; 2 missing"
+    assert said_of("id,name\n1,Ada", "id,name\n1,ada\n3,Cy", id) == "1 name wanted Ada, got ada; 3 extra"
+    assert said_of("id,name\n1,Ada", "id\n1", id) == "1 name wanted Ada, got (no such column)"
+    assert said_of("a,b,n\n1,2,x", "a,b,n\n1,2,y", by_key(["a", "b"])) == "1 / 2 n wanted x, got y"
+    assert said_of("id,at,n\n1,noon,x", "id,at,n\n1,one,x", Matching { key: ["id"], ignore: ["at"] }) == ""
+    let money = Matching { key: ["id"], within: [("amount", "0.01")] }
+    assert said_of("id,amount\n1,12.50\n2,0.3", "id,amount\n1,12.51\n2,0.30000000000000004", money) == ""
+    assert said_of("id,amount\n1,12.50", "id,amount\n1,12.52", money) == "1 amount wanted 12.50, got 12.52"
+    assert said_of("id,amount\n1,12.5", "id,amount\n1,12.50", Matching { key: ["id"], within: [("amount", "0")] }) == ""
+}
+
+test "numbers are exact, and what is not a number is not guessed at" {
+    assert millionths("12.5") == .Some(12_500_000)
+    assert millionths("-0.000001") == .Some(-1)
+    assert millionths("1.9999999") == .Some(2_000_000)
+    for odd in ["", "-", ".", "1e3", "1,000", "12.5.1", "abc", "99999999999999999999", "9999999999999999"] { assert millionths(odd) == .None }
+    assert number_text(1_234_500_000) == "1234.50"
+    assert number_text(-1) == "-0.000001"
+    assert number_text(0) == "0.00"
+}
+
+fn shape_said(example: str, got: str) -> str {
+    let found: Vec<Difference> = []
+    misshapen(example, got, "", mut found)
+    let out: Vec<str> = []
+    for d in found { out.push(d.said()) }
+    std.text.join(out, "; ")
+}
+
+test "an answer keeps its shape when it only gains fields" {
+    let example = "{\"id\":7,\"status\":\"sent\",\"lines\":[{\"sku\":\"A\"}],\"note\":null}"
+    assert shape_said(example, "{\"status\":\"\",\"id\":8,\"new\":1,\"lines\":[{\"sku\":\"B\",\"n\":2}]}") == ""
+    assert shape_said(example, "{\"id\":7,\"status\":\"sent\",\"lines\":[]}") == ""
+    assert shape_said(example, "{\"id\":\"7\",\"state\":\"sent\",\"lines\":[{\"sku\":\"A\"},{}]}") == "id is text, not a number; status missing; lines.1.sku missing"
+    assert shape_said(example, "<html>") == "the answer is not JSON, not an object"
+    assert shape_said("[1]", "") == "the answer missing"
+}
+
+test "a stand-in hears a request only once it is whole" {
+    let hear = std.bytes.Bytes.new()
+    hear.push_str("POST /charges?x=1 HTTP/1.1\r\nHost: a\r\nIdempotency-Key: k 1\r\nContent-Length: 4\r\n\r\nab")
+    assert asked(hear) is .None
+    hear.push_str("cd")
+    let whole = asked(hear) ?? Asked { method: "", path: "", headers: "", body: "" }
+    assert whole.method == "POST"
+    assert whole.path == "/charges?x=1"
+    assert whole.body == "abcd"
+    assert json_text(whole.headers, "idempotency-key") == .Some("k 1")
+    assert unchunked("3\r\nabc\r\nA;x=1\r\n0123456789\r\n0\r\n\r\n") == .Some("abc0123456789")
+    assert unchunked("3\r\nab") == .None
+    assert goes_with("POST /charges", "POST", "/charges?x=1")
+    assert !goes_with("POST /charges", "GET", "/charges")
+    assert !goes_with("POST /charges", "POST", "/charges/1")
+    assert goes_with("GET /orders/*", "GET", "/orders/7")
+    assert goes_with("GET /events?after=0", "GET", "/events?after=0")
+    assert !goes_with("GET /events?after=0", "GET", "/events?after=2")
+}
+
+test "a person's headers take the place of the run's, whatever their case" {
+    let both = merged([("authorization", "run"), ("X-Run", "1")], [("Authorization", "Bearer ada")])
+    assert json(both) == "{\"X-Run\":\"1\",\"Authorization\":\"Bearer ada\"}"
+    assert escaped("+44 7/é~") == "%2b44%207%2f%c3%a9~"
+}
+
+test "a generated case is the same for the same seed, keeps to its limits and shrinks to the simplest" {
+    let a = Gen.new(seed_of("x"), .None)
+    let b = Gen.new(seed_of("x"), .None)
+    let low = 100i64
+    let high = -100i64
+    for _i in 0..400 {
+        let n = a.whole(-5, 7)
+        assert n == b.whole(-5, 7)
+        low = std.num.min(low, n)
+        high = std.num.max(high, n)
+    }
+    assert low == -5
+    assert high == 7
+    let text = a.text(12)
+    assert text == b.text(12)
+    let nothing: Vec<u64> = []
+    let simplest = Gen.new(1, .Some(nothing))
+    assert simplest.whole(3, 9) == 3
+    assert simplest.whole(-9, 9) == 0
+    assert simplest.whole(-9, -3) == -3
+    assert simplest.text(9) == ""
+    assert !simplest.flag()
+    assert !simplest.more()
+    for less in simpler_than([5, 0, 3]) { assert is_simpler(less, [5, 0, 3]) }
+    assert seed_of("a 1") != seed_of("a 2")
+}
+
+test "scores are looked at by slice, with how sure they are" {
+    let scores: Vec<Score> = []
+    for v in [100u64, 100, 0, 100] { scores.push(Score { id: "a", slice: "clear", value: v }) }
+    scores.push(Score { id: "b", slice: "odd", value: 40 })
+    let slices = by_slice(scores)
+    assert slices.len() == 2
+    assert slices[0].said() == "75.0 (±49.0, 4 samples)"
+    assert slices[0].unsteady == 1
+    assert slices[0].lowest == 0
+    assert slices[1].said() == "40.0 (±100.0, 1 sample)"
+    let same: Vec<Score> = []
+    for _i in 0..20 { same.push(Score { id: "c", slice: "all", value: 100 }) }
+    assert by_slice(same)[0].said() == "100.0 (±15.0, 20 samples)"
+}

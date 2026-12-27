@@ -1,0 +1,167 @@
+/// Checks of the page as a whole: that it looks as it did, that nothing on it is cut off, and what can be told by rule
+/// about whether everyone can use it.
+namespace bloodtest
+
+/// The difference in a colour that nobody sees and that browsers do not always paint the same.
+const SAME_COLOUR: u8 = 16
+
+const STILL: str = "(async () => { const css = '*,*::before,*::after{animation:none!important;transition:none!important;caret-color:transparent!important;scroll-behavior:auto!important}'; if (!document.getElementById('__bloodtest-still')) { const s = document.createElement('style'); s.id = '__bloodtest-still'; s.textContent = css; document.documentElement.append(s); } await document.fonts?.ready; await Promise.all([...document.images].map((i) => i.decode?.().catch(() => 0))); return ''; })()"
+
+/// Fails the test when the page does not look like the picture at `path`, once it has stopped moving. At most `percent`
+/// of its points may differ. `BLOODTEST_PICTURES=new` writes the pictures instead, for a person to look at and agree to:
+/// each browser, window and machine paints a little differently, so each needs its own.
+pub fn Page.expect_looks_like(mut p: Page, path: str, percent: f64) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try {
+        p.open()?
+        let _ = p.evaluate(STILL, 15_000)?
+        let now = p.picture_of("\"format\":\"png\"")?
+        let steady = false
+        for _i in 0..20 {
+            std.sys.Clock.sleep(std.time.millis(40))
+            let next = p.picture_of("\"format\":\"png\"")?
+            steady = next == now
+            now = next
+            if steady { break }
+        }
+        let _ = p.evaluate("document.getElementById('__bloodtest-still')?.remove()", 5_000)?
+        if !steady { fail Fault.new("the page does not stop moving, so it cannot be compared") }
+        if std.sys.Env.var("BLOODTEST_PICTURES") is .Some("new") {
+            save_picture(path, now)?
+        } else {
+            p.compare_picture(path, now, percent)?
+        }
+        .Ok(())
+    } catch { f => .Err(f) }
+    let _ = p.settle<()>("expect it to look like ${file_name(path)}", started, result)
+}
+
+fn Page.compare_picture(mut p: Page, path: str, now: str, percent: f64) needs { Access } fails { Fault } {
+    let kept = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail Fault.new("there is no picture ${path} to compare with; BLOODTEST_PICTURES=new makes one to look at") }
+    try {
+        let want = image.decode(kept, image.Caps.default())?
+        let got = image.decode(std.enc.base64_decode_vec(std.bytes.of_str(now), std.enc.Base64.Standard)?, image.Caps.default())?
+        if want.w != got.w || want.h != got.h { fail Fault.new("the picture is ${want.w} by ${want.h}, and the page ${got.w} by ${got.h}") }
+        let report = image.diff(want, got, image.DiffOptions.within(SAME_COLOUR))?
+        let share = report.mismatched.to_f64() * 100.0 / report.total_pixels().to_f64()
+        if share <= percent { return }
+        // What differs in red on the page in grey, beside what was wanted, as evidence.
+        let marked = image.Image { w: got.w, h: got.h, pixels: got.pixels.clone() }
+        let at = 0u64
+        while at < marked.pixels.len() {
+            let far = false
+            for c in 0u64..3 { if std.num.max(want.pixels[at + c], got.pixels[at + c]) - std.num.min(want.pixels[at + c], got.pixels[at + c]) > SAME_COLOUR { far = true } }
+            let grey = 170 + ((got.pixels[at].to_u64() + got.pixels[at + 1].to_u64() + got.pixels[at + 2].to_u64()) / 9).to_u8()
+            marked.pixels[at] = if far { 220 } else { grey }
+            marked.pixels[at + 1] = if far { 0 } else { grey }
+            marked.pixels[at + 2] = if far { 0 } else { grey }
+            marked.pixels[at + 3] = 255
+            at += 4
+        }
+        p.keep_picture("the picture it should look like", kept)
+        p.keep_picture("where it differs, in red", image.png_encode(marked)?)
+        let place = match report.dirty { .Some(r) => ", from ${r.x}, ${r.y} to ${r.x + r.w}, ${r.y + r.h}", .None => "" }
+        fail Fault.new("${(share * 100.0).to_u64() / 100}.${(share * 100.0).to_u64() % 100 / 10}% of the points differ${place}")
+    } catch {
+        image.Error.Malformed => fail Fault.new("${path} is not a picture that can be read")
+        image.Error.Unsupported => fail Fault.new("${path} is a kind of picture that cannot be read")
+        image.Error.PixelLimit { .. } => fail Fault.new("the picture is too large to compare")
+        std.Malformed { .. } => fail Fault.new("the browser sent a screenshot that is not base64")
+        f => fail f
+    }
+}
+
+const LAYOUT: str = r#"(() => {
+  const found = [], wide = document.documentElement.clientWidth, where = __bloodtest.where;
+  if (document.documentElement.scrollWidth > wide + 1) found.push(["page", `scrolls sideways: ${document.documentElement.scrollWidth} wide in a window of ${wide}`]);
+  for (const el of document.body.querySelectorAll("*")) {
+    if (!__bloodtest.shown(el) || !__bloodtest.words(el)) continue;
+    const css = getComputedStyle(el), hides = (o) => o === "hidden" || o === "clip", box = el.getBoundingClientRect();
+    if ((hides(css.overflowX) && el.scrollWidth > el.clientWidth + 1) || (hides(css.overflowY) && el.scrollHeight > el.clientHeight + 1)) found.push([where(el), `is cut off: ${JSON.stringify(__bloodtest.words(el).slice(0, 60))}`]);
+    else if (css.overflowX === "visible" && css.display !== "inline" && el.scrollWidth > el.clientWidth + 1 && el.clientWidth) found.push([where(el), `runs out of its box: ${JSON.stringify(__bloodtest.words(el).slice(0, 60))}`]);
+    else if (box.right > wide + 1 && document.documentElement.scrollWidth <= wide + 1) found.push([where(el), "is partly outside the window"]);
+  }
+  return JSON.stringify(found);
+})()"#
+
+/// Fails the test when text on the page is cut off or runs out of its box, or the page scrolls sideways. This is what a
+/// long translation or a small window breaks first.
+pub fn Page.expect_layout_fits(mut p: Page) needs { Access } { p.found_on_page("the layout fits", LAYOUT) }
+
+/// The rules, each with the success criterion of WCAG 2.2 it belongs to.
+const RULES: str = r##"(() => {
+  const found = [], { where, shown, words, nameOf, roleOf, ariaHidden } = __bloodtest;
+  const say = (el, what) => found.push([typeof el === "string" ? el : where(el), what]);
+  if (!document.documentElement.lang.trim()) say("page", "names no language (3.1.1)");
+  if (!document.title.trim()) say("page", "has no title (2.4.2)");
+  const view = document.querySelector("meta[name=viewport]")?.content ?? "";
+  if (/user-scalable\s*=\s*(no|0)|maximum-scale\s*=\s*(0|1)(\.\d+)?\s*(,|$)/i.test(view)) say("page", "cannot be zoomed (1.4.4)");
+  const all = [...document.querySelectorAll("*")], seen = all.filter((el) => shown(el) && !ariaHidden(el)), ids = new Map();
+  for (const el of all) if (el.id) ids.set(el.id, (ids.get(el.id) ?? 0) + 1);
+  const colour = (text) => { const n = (text.match(/[\d.]+/g) ?? []).map(Number); return text.startsWith("rgb") && n.length >= 3 ? [n[0], n[1], n[2], n[3] ?? 1] : null; };
+  const over = (a, b) => [0, 1, 2].map((i) => a[i] * a[3] + b[i] * (1 - a[3])).concat(1);
+  const light = (c) => { const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  // What is behind an element, or null when it is a picture or see-through in a way that cannot be worked out.
+  const behind = (el) => {
+    const layers = [];
+    for (let e = el; e; e = e.parentElement) {
+      const css = getComputedStyle(e), c = colour(css.backgroundColor);
+      if (css.backgroundImage !== "none" || Number(css.opacity) < 1 || !c) return null;
+      layers.push(c);
+      if (c[3] === 1) break;
+    }
+    return layers.reverse().reduce((under, c) => over(c, under), [255, 255, 255, 1]);
+  };
+  const FIELDS = new Set(["textbox", "searchbox", "combobox", "listbox", "checkbox", "radio", "slider", "spinbutton", "switch"]), PRESSED = new Set(["button", "link", "menuitem", "tab"]);
+  let level = 0;
+  for (const el of seen) {
+    const role = roleOf(el), tag = el.tagName.toUpperCase();
+    if ((tag === "IMG" || role === "img") && !nameOf(el) && el.getAttribute("alt") !== "") say(el, "is a picture without words for it (1.1.1)");
+    if (FIELDS.has(role) && !(el.labels?.length || el.getAttribute("aria-label")?.trim() || el.getAttribute("aria-labelledby") || el.title) ) say(el, "is a field without a label (3.3.2)");
+    else if (PRESSED.has(role) && !nameOf(el)) say(el, `is a ${role} without a name (4.1.2)`);
+    if (tag === "IFRAME" && !el.title) say(el, "is a frame without a title (4.1.2)");
+    if ((PRESSED.has(role) || FIELDS.has(role)) && el.tabIndex < 0 && !el.disabled && !el.closest("[role=tablist],[role=menu],[role=menubar],[role=toolbar],[role=radiogroup],[role=listbox]")) say(el, `is a ${role} the keyboard cannot reach (2.1.1)`);
+    if (el.hasAttribute("onclick") && !role && el.tabIndex < 0) say(el, "can be clicked but not reached with the keyboard (2.1.1)");
+    if (el.tabIndex > 0) say(el, "goes before its turn with the keyboard (2.4.3)");
+    if (role === "heading") {
+      const next = Number(el.getAttribute("aria-level") ?? tag[1]);
+      if (level && next > level + 1) say(el, `is a heading of level ${next} after one of level ${level} (1.3.1)`);
+      level = next;
+    }
+    for (const attr of ["aria-labelledby", "aria-describedby", "aria-controls"]) for (const id of (el.getAttribute(attr) ?? "").split(/\s+/).filter(Boolean)) {
+      if (attr !== "aria-controls" && !ids.has(id)) say(el, `names ${id} in ${attr}, which is not there (1.3.1)`);
+      else if (ids.get(id) > 1) say(el, `names ${id} in ${attr}, which is there ${ids.get(id)} times (1.3.1)`);
+    }
+    if (/[\p{L}\p{N}]/u.test(words(el)) && !el.closest("[disabled],[aria-disabled=true]")) {
+      const css = getComputedStyle(el), ink = colour(css.color), paper = behind(el);
+      if (ink && paper) {
+        const [a, b] = [light(over(ink, paper)), light(paper)].sort((x, y) => y - x), ratio = (a + 0.05) / (b + 0.05), size = parseFloat(css.fontSize), least = size >= 24 || (size >= 18.66 && Number(css.fontWeight) >= 700) ? 3 : 4.5;
+        if (ratio < least) say(el, `has a contrast of ${(Math.floor(ratio * 100) / 100).toFixed(2)}, less than ${least} (1.4.3)`);
+      }
+    }
+  }
+  for (const el of all) if (el.getAttribute("aria-hidden") === "true" && [el, ...el.querySelectorAll("a[href],button,input,select,textarea,[tabindex]")].some((e) => shown(e) && e.tabIndex >= 0 && !e.disabled)) say(el, "is hidden from a screen reader but holds something the keyboard reaches (4.1.2)");
+  return JSON.stringify(found);
+})()"##
+
+/// Fails the test when the page breaks a rule of WCAG 2.2 that a program can check: names, labels, languages, contrast,
+/// headings, and what the keyboard reaches. Rules find only part of what keeps people out, so a person still has to try
+/// the page with a keyboard and a screen reader.
+pub fn Page.expect_accessible(mut p: Page) needs { Access } { p.found_on_page("everyone can use the page, as far as rules can tell", RULES) }
+
+fn Page.found_on_page(mut p: Page, title: str, script: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let found: Result<str, Fault> = try { p.open()?; .Ok(p.evaluate("(${ENGINE},${script})", 15_000)?) } catch { f => .Err(f) }
+    match found {
+        .Err(fault) => { let _ = p.settle<()>(title, started, .Err(fault)) }
+        .Ok(text) => {
+            let out: Vec<Difference> = []
+            for pair in std.json.decode<Vec<Vec<str>>>(text) ?? [] { out.push(Difference { record: pair[0].clone(), column: "", wanted: "", got: pair[1].clone() }) }
+            p.found(title, started, out)
+        }
+    }
+}
+
+fn file_name(path: str) -> str { let parts = path.split("/"); parts[parts.len() - 1].clone() }

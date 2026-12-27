@@ -4,7 +4,7 @@
 namespace bloodtest
 
 /// The services a test body may use.
-pub bundle Access = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.HostLookup }
+pub bundle Access = { std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, Crowd, http.HostLookup }
 
 /// Why a step failed, with what was wanted and what was there where the step compares.
 @derive(Eq, Show)
@@ -21,6 +21,10 @@ struct Setup {
     width: u64,
     height: u64,
     live: bool,
+    evidence: str,
+    /// The run's own folder, which goes when it ends.
+    claims: str,
+    secrets: Vec<str>,
 }
 
 /// A canned answer for requests whose address holds `part`.
@@ -39,7 +43,23 @@ pub linear struct Page {
     canned: Vec<Canned>,
     steps: Vec<str>,
     until: u64,
+    /// The most requests a second a load may send.
+    most_rate: u64,
+    last_ms: u64,
+    standing: Vec<Standing>,
+    serving: Vec<Serving>,
+    services_started: u64,
+    /// The headers of the person who uses the page.
+    wearing: Vec<(str, str)>,
+    conditions: Vec<Condition>,
+    agent: str,
+    language: str,
+    record: Record,
+    // Counts the documents the page has shown, and what a picture waits on when it changes.
+    documents: u64,
 }
+
+const MOVED_ON: str = "the page went on to another while its picture was taken"
 
 const LEFT_BUTTON: str = "\"button\":\"left\",\"clickCount\""
 
@@ -62,12 +82,17 @@ pub fn Page.equal<T: Eq + Show>(mut p: Page, got: T, want: T, what: str) needs {
     let _ = p.settle<()>(what, std.perf.now_ns(), .Err(fault))
 }
 
+/// How many milliseconds the last step took, such as a query over a year of orders.
+pub fn Page.last_ms(p: Page) -> u64 { p.last_ms }
+
 /// Records how a step went and hands its value on. The first fault is the test's.
 fn Page.settle<T>(mut p: Page, step: str, started: u64, move result: Result<T, Fault>) -> Option<T> needs { Access } {
     let ms = (std.perf.now_ns() - started) / 1_000_000
+    p.last_ms = ms
     match move result {
         .Ok(value) => {
             p.note(step, ms, .None)
+            if p.fault is .None && changes_page(step) { p.picture(step, false, false) }
             .Some(value)
         }
         .Err(fault) => {
@@ -75,6 +100,7 @@ fn Page.settle<T>(mut p: Page, step: str, started: u64, move result: Result<T, F
             if p.fault is .None {
                 p.failed_step = step.clone()
                 p.fault = .Some(fault)
+                p.picture(step, true, true)
             }
             .None
         }
@@ -170,13 +196,23 @@ fn Page.send(mut p: Page, method: str, params: str, ms: u64) -> str needs { Acce
     p.answer(id, method, ms)?
 }
 
-fn Page.answer(mut p: Page, id: u64, method: str, ms: u64) -> str needs { Access } fails { Fault } {
+fn Page.answer(mut p: Page, id: u64, method: str, ms: u64) -> str needs { Access } fails { Fault } { p.answer_from(id, method, ms, .None)? }
+
+/// The same, given up as soon as the page shows another document than `document`: a browser drops the
+/// picture it was taking of the last one without a word.
+fn Page.answer_from(mut p: Page, id: u64, method: str, ms: u64, document: Option<u64>) -> str needs { Access } fails { Fault } {
     let deadline = http.read_deadline(std.sys.Clock.now(), ms)
     while true {
         match p.link.next(method, deadline)? {
-            .Answer { id: got, result } => { if got == id { return result } }
+            .Answer { id: got, result } => {
+                if got == id { return result }
+                p.record.heard_body(got, result)
+            }
             .Refused { id: got, message } => { if got == id { fail Fault.new("${method}: ${message}") } }
-            .Event { method: name, params, session } => { if session == p.session { p.heard(name, params)? } }
+            .Event { method: name, params, session } => {
+                if session == p.session { p.heard(name, params)? }
+                if document is .Some(shown) && shown != p.documents { fail Fault.new(MOVED_ON) }
+            }
         }
     }
     fail Fault.new("${method}: no answer")
@@ -191,6 +227,8 @@ fn Page.heard(mut p: Page, name: str, params: str) needs { Access } fails { Faul
         let thrown = json_part(inside, "exception") ?? "{}"
         p.page_errors.push(json_text(thrown, "description") ?? (json_text(inside, "text") ?? details))
     }
+    if name == "Page.frameNavigated" && json_part(json_part(params, "frame") ?? "{}", "parentId") is .None { p.documents += 1 }
+    if p.record.on() && name.starts_with("Network.") { p.heard_network(name, params)? }
     if name == "Page.javascriptDialogOpening" { let _ = p.link.post(p.session, "Page.handleJavaScriptDialog", "{\"accept\":false}")? }
     if name == "Fetch.requestPaused" {
         let id = quoted(json_text(at, "requestId") ?? "")
@@ -218,15 +256,19 @@ fn Page.open(mut p: Page) needs { Access } fails { Fault } {
     let _ = p.link.post(p.session, "Page.enable", "{}")?
     let _ = p.link.post(p.session, "Runtime.enable", "{}")?
     let _ = p.link.post(p.session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quoted(ENGINE)}}")?
-    let _ = p.send("Emulation.setDeviceMetricsOverride", "{\"width\":${p.setup.width},\"height\":${p.setup.height},\"deviceScaleFactor\":1,\"mobile\":false}", 5_000)?
-    if p.setup.headers.len() > 0 {
-        let sent = "{"
-        for i in 0..p.setup.headers.len() {
-            if i > 0 { sent.push(",") }
-            sent.push("${quoted(p.setup.headers[i].0)}:${quoted(p.setup.headers[i].1)}")
+    p.apply(window(p.setup.width, p.setup.height, 1.0, false))?
+    for c in p.conditions { p.apply(c)? }
+    let headers: Vec<(str, str)> = []
+    for h in merged(p.setup.headers, p.wearing) { if h.0.lower() != "cookie" { headers.push(h.clone()) } }
+    if headers.len() + p.wearing.len() > 0 || p.record.on() { let _ = p.link.post(p.session, "Network.enable", "{}")? }
+    if headers.len() > 0 { let _ = p.send("Network.setExtraHTTPHeaders", "{\"headers\":${json(headers)}}", 5_000)? }
+    // A cookie belongs to its site, where a header would go to every one.
+    for h in p.wearing {
+        if h.0.lower() != "cookie" { continue }
+        for cookie in h.1.split("; ") {
+            let at = cookie.find("=") ?? continue
+            let _ = p.send("Network.setCookie", "{\"name\":${quoted(cookie[0..at])},\"value\":${quoted(cookie[at + 1..])},\"url\":${quoted(p.setup.base)}}", 5_000)?
         }
-        let _ = p.link.post(p.session, "Network.enable", "{}")?
-        let _ = p.send("Network.setExtraHTTPHeaders", "{\"headers\":${sent}}}", 5_000)?
     }
 }
 
@@ -288,18 +330,6 @@ pub fn Page.js_on(mut p: Page, at: Locator, function: str) -> str needs { Access
 /// Waits until a JavaScript expression, or function, gives something true.
 pub fn Page.wait_until(mut p: Page, expression: str) needs { Access } {
     let _ = p.ask("wait until ${expression}", "\"op\":\"until\",\"key\":${quoted(expression)}", p.setup.timeout_ms)
-}
-
-/// Resizes the window.
-pub fn Page.resize(mut p: Page, width: u64, height: u64) needs { Access } {
-    if !p.ok() { return }
-    let started = std.perf.now_ns()
-    let result: Result<(), Fault> = try {
-        p.open()?
-        let _ = p.send("Emulation.setDeviceMetricsOverride", "{\"width\":${width},\"height\":${height},\"deviceScaleFactor\":1,\"mobile\":false}", 5_000)?
-        .Ok(())
-    } catch { f => .Err(f) }
-    let _ = p.settle<()>("resize to ${width} by ${height}", started, result)
 }
 
 /// Answers requests whose address holds `part` with `body`, in place of the network.
@@ -557,13 +587,42 @@ pub fn Page.expect_no_errors(mut p: Page) needs { Access } {
 pub fn Page.screenshot(mut p: Page, path: str) needs { Access } {
     if !p.ok() { return }
     let started = std.perf.now_ns()
-    let result: Result<(), Fault> = try { p.capture(path)?; .Ok(()) } catch { f => .Err(f) }
+    let result: Result<(), Fault> = try { p.capture(path, "\"format\":\"png\"")?; .Ok(()) } catch { f => .Err(f) }
     let _ = p.settle<()>("screenshot ${path}", started, result)
 }
 
-fn Page.capture(mut p: Page, path: str) needs { Access } fails { Fault } {
-    let answer = p.send("Page.captureScreenshot", "{\"format\":\"png\"}", 15_000)?
-    let data = json_text(answer, "data") ?? ""
+/// Takes a picture with whatever holds a secret covered. The cover is on before the browser is asked for the
+/// picture and comes off once it has it, as the browser paints in its own time. One that is on its way to the next page is taken once it is there.
+fn Page.capture(mut p: Page, path: str, format: str) needs { Access } fails { Fault } {
+    let data = p.picture_of(format)?
+    save_picture(path, data)?
+}
+
+/// A picture of the page in base64.
+fn Page.picture_of(mut p: Page, format: str) -> str needs { Access } fails { Fault } {
+    let last = Fault.new(MOVED_ON)
+    for _i in 0..5 {
+        let shown = p.documents
+        let taken: Result<str, Fault> = try {
+            let covered = p.evaluate("(${ENGINE},__bloodtest.cover(${std.json.encode(p.setup.secrets)}))", 15_000)?
+            let shot = p.link.post(p.session, "Page.captureScreenshot", "{${format}}")?
+            let answer = p.answer_from(shot, "Page.captureScreenshot", 15_000, .Some(shown))?
+            if covered != "0" { let _ = p.evaluate("__bloodtest.uncover()", 15_000)? }
+            .Ok(answer)
+        } catch { f => .Err(f) }
+        match taken {
+            .Ok(answer) => return json_text(answer, "data") ?? ""
+            .Err(fault) => {
+                if fault.message != MOVED_ON && !gone(fault.message) { fail fault }
+                last = fault
+                let _ = p.engine("\"op\":\"ready\"", 5_000)?
+            }
+        }
+    }
+    fail last
+}
+
+fn save_picture(path: str, data: str) needs { Access } fails { Fault } {
     try {
         std.sys.Fs.write(path, std.enc.base64_decode_vec(std.bytes.of_str(data), std.enc.Base64.Standard)?)?
     } catch {

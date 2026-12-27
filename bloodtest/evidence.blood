@@ -1,0 +1,178 @@
+/// What a test leaves to be looked at afterwards, whether it passed or failed: a picture after every step,
+/// played one after another as a recording, and each call it made with its answer.
+///
+/// Every test gets a folder of its own under the run's, with its pictures and an `evidence.json` that lists
+/// them. Secrets stay out: password, token and card fields are covered while a picture is taken, and the same
+/// names are masked in calls, with every value `BLOODTEST_SECRETS` lists.
+namespace bloodtest
+
+/// Pictures kept of one test. A longer one keeps its first steps and its last picture.
+const MOST_PICTURES: u64 = 80
+
+/// Calls kept of one test. The same call with the same answer, over and over, counts once.
+const MOST_CALLS: u64 = 200
+
+/// The most of a body that is kept.
+const MOST_BODY: u64 = 20_000
+
+/// A call as it is written down.
+struct Seen { key: str, line: str, times: u64 }
+
+/// A call the page itself is making.
+struct Wire { id: str, at: u64, method: str, url: str, headers: str, body: str, status: u64, answered: str, body_from: u64, done: bool, ms: u64 }
+
+/// The evidence of the test that is running. Nothing is kept while `folder` is empty.
+struct Record { folder: str, began: u64, pictures: Vec<str>, files: u64, newest: str, calls: Vec<Seen>, wires: Vec<Wire> }
+
+fn Record.none() -> Record { Record { folder: "", began: 0, pictures: [], files: 0, newest: "", calls: [], wires: [] } }
+
+fn Record.on(r: Record) -> bool { !r.folder.is_empty() }
+
+fn Record.at(r: Record) -> u64 { (std.perf.now_ns() - r.began) / 1_000_000 }
+
+/// Starts the evidence of a test in an empty folder.
+fn Record.begin(mut r: Record, root: str, index: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    r = Record { began: std.perf.now_ns(), ..Record.none() }
+    if root.is_empty() { return }
+    let folder = "${root}/${index}"
+    try {
+        // A second browser repeats a test in the same place, and its evidence is the one that counts.
+        if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
+        std.sys.Fs.make_dir_all(folder)?
+        r.folder = folder
+    } catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("no evidence in ${folder}: ${kind}") }
+}
+
+/// Writes a call down. `request` and `answer` are JSON objects.
+fn Record.call(mut r: Record, kind: str, title: str, ms: u64, request: str, answer: str) {
+    let at = r.at()
+    r.call_at(kind, title, if at > ms { at - ms } else { 0 }, ms, request, answer)
+}
+
+fn Record.call_at(mut r: Record, kind: str, title: str, at: u64, ms: u64, request: str, answer: str) {
+    if !r.on() { return }
+    let key = "${kind}${title}${request}${answer}"
+    if r.calls.len() > 0 && r.calls[r.calls.len() - 1].key == key {
+        r.calls[r.calls.len() - 1].times += 1
+        return
+    }
+    if r.calls.len() >= MOST_CALLS { return }
+    let line = "\"kind\":\"${kind}\",\"title\":${quoted(title)},\"at\":${at},\"ms\":${ms},\"request\":${request},\"answer\":${answer}"
+    r.calls.push(Seen { key, line, times: 1 })
+}
+
+/// Takes a picture of the page as `step` left it. One that shows nothing new points at the file before it.
+fn Page.picture(mut p: Page, step: str, failed: bool, last: bool) needs { Access } {
+    if !p.record.on() || p.session.is_empty() || (p.record.pictures.len() >= MOST_PICTURES && !last) { return }
+    let at = p.record.at()
+    try {
+        let data = p.picture_of("\"format\":\"jpeg\",\"quality\":70")?
+        if data != p.record.newest {
+            p.record.files += 1
+            save_picture("${p.record.folder}/${p.record.files}.jpg", data)?
+            p.record.newest = data
+        }
+        p.record.pictures.push("{\"file\":\"${p.record.files}.jpg\",\"at\":${at},\"step\":${quoted(without(step, p.setup.secrets))},\"failed\":${failed}}")
+    } catch { Fault { message, .. } => std.sys.Stdio.eprintln("no picture of ${step}: ${message}") }
+    // Kept up to date, so a test that stops its program still leaves what it did.
+    let _ = p.write_evidence("stopped")
+}
+
+/// Keeps a picture the test has in hand, such as the one a page should look like.
+fn Page.keep_picture(mut p: Page, step: str, png: Vec<u8>) needs { Access } {
+    if !p.record.on() { return }
+    p.record.files += 1
+    try { std.sys.Fs.write("${p.record.folder}/${p.record.files}.png", png)? } catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("no picture of ${step}: ${kind}"); return } }
+    // The next picture of the page itself needs a file of its own again.
+    p.record.newest = ""
+    p.record.pictures.push("{\"file\":\"${p.record.files}.png\",\"at\":${p.record.at()},\"step\":${quoted(step)},\"failed\":true}")
+}
+
+/// Whether a step may have changed what the page shows, so that a picture of it says something new.
+fn changes_page(step: str) -> bool {
+    for start in ["expect ", "evaluate", "wait until ", "GET ", "HEAD ", "POST ", "PUT ", "PATCH ", "DELETE ", "run ", "query ", "answer requests", "screenshot ", "read ", "load ", "compare ", "each ", "stand in for ", "the layout ", "everyone ", "for all: ", "score ", "every slice ", "no slice ", "the judge ", "start ", "stop ", "kill ", "wait for "] {
+        if step.starts_with(start) { return false }
+    }
+    true
+}
+
+/// Finishes the evidence and returns the path of its list, empty when none is kept.
+fn Page.finish_evidence(mut p: Page) -> str needs { Access } {
+    p.end_services()
+    p.end_stand_ins()
+    if !p.record.on() { return "" }
+    if !p.session.is_empty() {
+        if p.fault is .None { p.picture("the end of the test", false, true) }
+        // Bodies the browser still owes come in before the answer to this.
+        try { let _ = p.send("Runtime.evaluate", "{\"expression\":\"0\"}", 2_000)? } catch { Fault { .. } => {} }
+        p.write_wires()
+    }
+    p.write_evidence(if p.fault is .None { "passed" } else { "failed" })
+}
+
+fn Page.write_evidence(p: Page, status: str) -> str needs { Access } {
+    let calls: Vec<str> = []
+    for c in p.record.calls { calls.push("{${c.line},\"times\":${c.times}}") }
+    let path = "${p.record.folder}/evidence.json"
+    let text = "{\"title\":${quoted(p.title)},\"status\":\"${status}\",\"ms\":${p.record.at()},\"pictures\":[${std.text.join(p.record.pictures.clone(), ",")}],\"calls\":[${std.text.join(calls, ",")}],\"steps\":[${without(std.text.join(p.steps.clone(), ","), p.setup.secrets)}]}"
+    try { std.sys.write_text(path, text)?; path } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("the evidence could not be written to ${path}: ${kind}"); "" }
+    }
+}
+
+/// Follows a call the page makes, from the browser's network events.
+fn Page.heard_network(mut p: Page, name: str, params: str) needs { Access } fails { Fault } {
+    let id = json_text(params, "requestId") ?? ""
+    if name == "Network.requestWillBeSent" {
+        let kind = json_text(params, "type") ?? ""
+        if kind != "XHR" && kind != "Fetch" { return }
+        if p.record.wires.len() >= MOST_CALLS { return }
+        let request = json_part(params, "request") ?? "{}"
+        p.record.wires.push(Wire {
+            id, at: p.record.at(), method: json_text(request, "method") ?? "", url: json_text(request, "url") ?? "",
+            headers: json_part(request, "headers") ?? "{}", body: json_text(request, "postData") ?? "",
+            status: 0, answered: "{}", body_from: 0, done: false, ms: 0,
+        })
+        return
+    }
+    for i in 0..p.record.wires.len() {
+        if p.record.wires[i].id != id || p.record.wires[i].done { continue }
+        if name == "Network.responseReceived" {
+            let response = json_part(params, "response") ?? "{}"
+            p.record.wires[i].status = std.text.parse_u64(json_part(response, "status") ?? "0") ?? 0
+            p.record.wires[i].answered = json_part(response, "headers") ?? "{}"
+        }
+        if name == "Network.loadingFinished" || name == "Network.loadingFailed" {
+            p.record.wires[i].done = true
+            p.record.wires[i].ms = p.record.at() - p.record.wires[i].at
+            if name == "Network.loadingFinished" {
+                p.record.wires[i].body_from = p.link.post(p.session, "Network.getResponseBody", "{\"requestId\":${quoted(id)}}")?
+            }
+        }
+    }
+}
+
+/// Takes in the body of an answer, when that is what a message from the browser holds.
+fn Record.heard_body(mut r: Record, id: u64, result: str) {
+    for w in mut r.wires {
+        if w.body_from != id || id == 0 { continue }
+        w.answered = "{\"headers\":${w.answered},\"body\":${quoted(clipped(if (json_part(result, "base64Encoded") ?? "") == "true" { "(not text)" } else { json_text(result, "body") ?? "" }))}}"
+        w.body_from = 0
+    }
+}
+
+fn Page.write_wires(mut p: Page) needs { Access } {
+    let secrets = p.setup.secrets.clone()
+    for w in p.record.wires.clone() {
+        let headers = json_part(w.answered, "headers") ?? w.answered
+        let request = "{\"method\":${quoted(w.method)},\"url\":${quoted(masked(w.url, secrets))},\"headers\":${masked(w.headers, secrets)},\"body\":${quoted(clipped(masked(w.body, secrets)))}}"
+        let answer = "{\"status\":${w.status},\"headers\":${masked(headers, secrets)},\"body\":${quoted(masked(json_text(w.answered, "body") ?? "", secrets))}}"
+        p.record.calls.push(Seen { key: "", line: "\"kind\":\"page\",\"title\":${quoted(masked("${w.method} ${w.url}", secrets))},\"at\":${w.at},\"ms\":${w.ms},\"request\":${request},\"answer\":${answer}", times: 1 })
+    }
+}
+/// As much of a body as is kept.
+fn clipped(text: str) -> str {
+    if text.len() <= MOST_BODY { return text.clone() }
+    let end = std.text.floor_char_boundary(text, MOST_BODY)
+    "${text[0..end]}… (${text.len()} bytes in all)"
+}

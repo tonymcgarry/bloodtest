@@ -1,0 +1,269 @@
+/// Many requests at the same time: released together, at a rate, or by a number of users.
+namespace bloodtest
+
+/// A call to make many times.
+struct Call { relay: str, method: str, url: str, body: str, headers: Vec<(str, str)>, limit_ms: u64 }
+
+/// Makes calls on many threads. A service of its own, so that nothing else in a test runs on one.
+service Crowd {
+    fn at_once(call: Call, count: u64) -> Vec<Reply>
+
+    /// Makes a call at each of the times of `plan`, or, with `users`, over and over by as many callers as its stages say.
+    fn load(call: Call, plan: LoadPlan) -> Vec<Sample>
+
+    /// How many threads the machine runs at the same time.
+    fn cores() -> u64
+}
+
+layer CrowdOfThreads: Crowd needs { std.tasks.Tasks, Calling } {
+    fn cores() -> u64 { std.tasks.Tasks.width() }
+
+    fn at_once(call: Call, count: u64) -> Vec<Reply> {
+        // Every thread is up and waiting before the first call goes out.
+        let go = std.sys.Clock.now() + 20_000_000 + count * 200_000
+        std.tasks.for_n_bounded<Reply>(count, count) { _i =>
+            let now = std.sys.Clock.now()
+            if now < go { std.sys.Clock.sleep(std.time.nanos(go - now)) }
+            try { exchange(call.relay, call.method, call.url, call.body, call.headers, call.limit_ms)? } catch { Fault { .. } => Reply { status: 0, body: "" } }
+        }
+    }
+
+    fn load(call: Call, plan: LoadPlan) -> Vec<Sample> {
+        let next = std.sync.Atomic.new<u64>(0)
+        let go = std.sys.Clock.now() + 30_000_000
+        let callers = if plan.users { most_of(plan.stages) } else { MOST_AT_ONCE }
+        let each = std.tasks.for_n_bounded<Vec<Sample>>(callers, callers) { number => calls_of(number, call, plan, go, next) }
+        let all: Vec<Sample> = []
+        for one in each { for s in one { all.push(s.clone()) } }
+        all
+    }
+}
+
+/// Takes the next free moment from `due` on, and leaves the one `gap` later to whoever asks next. Moments nobody took are gone,
+/// so a quiet start never lets more through later.
+fn turn_from(next: std.sync.Atomic<u64>, due: u64, gap: u64) -> u64 {
+    let seen = next.load(.Relaxed)
+    loop {
+        let turn = std.num.max(seen, due)
+        let (now, taken) = next.compare_exchange(seen, turn + gap, .Relaxed, .Relaxed)
+        if taken { return turn }
+        seen = now
+    }
+}
+
+/// The calls one caller of a load makes: the next that is due, or as a user one after another.
+fn calls_of(number: u64, call: Call, plan: LoadPlan, go: u64, next: std.sync.Atomic<u64>) -> Vec<Sample> needs { Calling } {
+    let samples: Vec<Sample> = []
+    // One client for each caller, so its connection stays open as a real client's does.
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        loop {
+            let due = 0u64
+            if plan.users {
+                let now = std.sys.Clock.now()
+                due = if now > go { (now - go) / 1_000 } else { 0 }
+                if due >= length_of(plan.stages) { break }
+                if now < go || level_at(plan.stages, due) <= number {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    continue
+                }
+                let turn = turn_from(next, due, 1_000_000 / plan.most_rate)
+                if turn > due {
+                    std.sys.Clock.sleep(std.time.nanos((turn - due) * 1_000))
+                    due = turn
+                }
+            } else {
+                let i = next.fetch_add(1, .Relaxed)
+                if i >= plan.times.len() { break }
+                due = plan.times[i]
+                let now = std.sys.Clock.now()
+                if now < go + due * 1_000 { std.sys.Clock.sleep(std.time.nanos(go + due * 1_000 - now)) }
+            }
+            let why = ""
+            let status = try { send(call.relay, call.method, call.url, call.body, call.headers, call.limit_ms)?.status } catch { Fault { message, .. } => { why = message; 0u16 } }
+            // Counted from when it was due: a system that keeps callers waiting makes the next ones late too.
+            samples.push(Sample { at: due, took: (std.sys.Clock.now() - go) / 1_000 - due, status, why })
+        }
+    }
+    samples
+}
+
+/// The most calls Blood's threads hold open at once. More would go out in waves.
+const MOST_AT_ONCE: u64 = 64
+
+/// Sends `count` requests, 64 at most, released at the same moment, and gives every answer. One that got none has status 0.
+pub fn Page.at_once(mut p: Page, count: u64, method: str, path: str, body: str) -> Vec<Reply> needs { Access } {
+    if !p.ok() || count == 0 { return [] }
+    if count > MOST_AT_ONCE { p.fail("${count} requests cannot be released at the same moment: ${MOST_AT_ONCE} is the most"); return [] }
+    let started = std.perf.now_ns()
+    let url = p.address(path)
+    let relay = relay_address()
+    let headers = p.setup.headers.clone()
+    let answers = Crowd.at_once(Call { relay, method: method.clone(), url: url.clone(), body: body.clone(), headers, limit_ms: p.setup.timeout_ms }, count)
+    for reply in answers { p.saw_call("${method} ${path}, one of ${count} at once", started, p.setup.headers.clone(), method, url, body, reply) }
+    let _ = p.settle<()>("${count} at once: ${method} ${path}", started, .Ok(()))
+    answers
+}
+
+/// The most requests a second a load may send, unless the test allows more with `Page.allow_rate`.
+const MOST_RATE: u64 = 500
+
+/// A stretch of a load that goes evenly from one level to another: requests a second, or users.
+pub struct Stage { pub from: u64, pub to: u64, pub seconds: u64 }
+
+/// The same level throughout.
+pub fn steady(level: u64, seconds: u64) -> Stage { Stage { from: level, to: level, seconds } }
+
+/// A level that rises or falls evenly.
+pub fn ramp(from: u64, to: u64, seconds: u64) -> Stage { Stage { from, to, seconds } }
+
+/// When requests are due, in microseconds from the start, or the stages users follow, `most_rate` a second between them.
+struct LoadPlan { users: bool, stages: Vec<Stage>, times: Vec<u64>, most_rate: u64 }
+
+/// One request of a load, in microseconds: when it was due, and how long after that its answer was there.
+struct Sample { at: u64, took: u64, status: u16, why: str }
+
+fn length_of(stages: Vec<Stage>) -> u64 {
+    let sum = 0u64
+    for s in stages { sum += s.seconds * 1_000_000 }
+    sum
+}
+
+fn most_of(stages: Vec<Stage>) -> u64 {
+    let most = 0u64
+    for s in stages { most = std.num.max(most, std.num.max(s.from, s.to)) }
+    most
+}
+
+/// The level of the stage that `at` falls in, rounded to the nearest whole one.
+fn level_at(stages: Vec<Stage>, at: u64) -> u64 {
+    let left = at
+    for s in stages {
+        let long = s.seconds * 1_000_000
+        if left < long { return ((s.from * (long - left) + s.to * left) * 2 + long) / (long * 2) }
+        left -= long
+    }
+    0
+}
+
+/// When each request of a load is due, in microseconds. Request `k` of a stage is due once the area under its level reaches `k`.
+fn times_of(stages: Vec<Stage>) -> Vec<u64> {
+    let times: Vec<u64> = []
+    let start = 0u64
+    for s in stages {
+        let from = s.from.to_f64()
+        let bend = (s.to.to_f64() - from) / (2.0 * s.seconds.to_f64())
+        for k in 0..(s.from + s.to) * s.seconds / 2 {
+            let due = if s.from == s.to { k.to_f64() / from } else { (std.f64.sqrt(std.num.max(0.0, from * from + 4.0 * bend * k.to_f64())) - from) / (2.0 * bend) }
+            times.push(start + (due * 1_000_000.0).to_u64())
+        }
+        start += s.seconds * 1_000_000
+    }
+    times
+}
+
+/// What a load was answered, as a whole or in one stage.
+pub struct Load { stages: Vec<Stage>, samples: Vec<Sample>, seconds: u64 }
+
+pub fn Load.sent(l: Load) -> u64 { l.samples.len() }
+
+/// Requests that got no answer, or one from 500 up.
+pub fn Load.failed(l: Load) -> u64 {
+    let n = 0u64
+    for s in l.samples { if s.status == 0 || s.status >= 500 { n += 1 } }
+    n
+}
+
+/// Answers with this status, such as the 429 of a system that turns requests away.
+pub fn Load.answered(l: Load, status: u16) -> u64 {
+    let n = 0u64
+    for s in l.samples { if s.status == status { n += 1 } }
+    n
+}
+
+/// Whole answers a second that were not failures.
+pub fn Load.per_second(l: Load) -> u64 { if l.seconds == 0 { 0 } else { (l.sent() - l.failed()) / l.seconds } }
+
+/// The milliseconds within which `percent` of the requests were answered, counted from when each was due.
+pub fn Load.within(l: Load, percent: u64) -> u64 {
+    if l.samples.len() == 0 { return 0 }
+    let took: Vec<u64> = []
+    for s in l.samples { took.push(s.took) }
+    took.sort()
+    let rank = (took.len() * std.num.min(percent, 100) + 99) / 100
+    (took[std.num.max(rank, 1) - 1] + 999) / 1_000
+}
+
+/// The answers to the requests of one stage, counted from 0: before, during and after a peak, for one.
+pub fn Load.stage(l: Load, n: u64) -> Load {
+    let start = 0u64
+    for i in 0..std.num.min(n, l.stages.len()) { start += l.stages[i].seconds * 1_000_000 }
+    let samples: Vec<Sample> = []
+    if n >= l.stages.len() { return Load { stages: [], samples, seconds: 0 } }
+    let one = l.stages[n].clone()
+    for s in l.samples { if s.at >= start && s.at < start + one.seconds * 1_000_000 { samples.push(s.clone()) } }
+    Load { seconds: one.seconds, stages: [one], samples }
+}
+
+/// Lets a load of this test send up to `per_second` requests a second, above the usual 500. Only for a system that is yours to load.
+pub fn Page.allow_rate(mut p: Page, per_second: u64) { p.most_rate = per_second }
+
+/// Sends requests at a rate, whatever the system makes of them: `[bloodtest.steady(50, 10), bloodtest.ramp(50, 200, 5)]`
+/// is 50 a second for 10 seconds, then up to 200 in 5. At most 64 wait for an answer at the same time, and one that has
+/// to wait for its turn is counted from when it was due.
+pub fn Page.load_at(mut p: Page, method: str, path: str, body: str, stages: Vec<Stage>) -> Load needs { Access } {
+    p.load_with(false, method, path, body, stages)
+}
+
+/// Lets a number of users, 64 at most, each send a request as soon as their last one is answered,
+/// up to the same 500 a second between them.
+pub fn Page.load_by_users(mut p: Page, method: str, path: str, body: str, stages: Vec<Stage>) -> Load needs { Access } {
+    p.load_with(true, method, path, body, stages)
+}
+
+fn Page.load_with(mut p: Page, users: bool, method: str, path: str, body: str, stages: Vec<Stage>) -> Load needs { Access } {
+    let seconds = length_of(stages) / 1_000_000
+    let none = Load { stages: [], samples: [], seconds: 0 }
+    if !p.ok() || seconds == 0 { return none }
+    let most = most_of(stages)
+    let unit = if users { "users" } else { "a second" }
+    if users && most > MOST_AT_ONCE { p.fail("${most} users are more than one program can be: ${MOST_AT_ONCE} is the most"); return none }
+    if !users && most > p.most_rate { p.fail("${most} requests a second are more than this test may send: ${p.most_rate}. A test that means to calls allow_rate"); return none }
+    // The load's own time does not count against the test's.
+    p.until += seconds * 1_000_000_000
+    say_worker("{\"kind\":\"longer\",\"ms\":${seconds * 1_000}}")
+    let started = std.perf.now_ns()
+    let call = Call { relay: relay_address(), method: method.clone(), url: p.address(path), body: body.clone(), headers: p.setup.headers.clone(), limit_ms: p.setup.timeout_ms }
+    let samples = Crowd.load(call, LoadPlan { users, stages: stages.clone(), times: if users { [] } else { times_of(stages) }, most_rate: std.num.max(p.most_rate, 1) })
+    let load = Load { stages: stages.clone(), samples, seconds }
+    p.saw_load("load ${method} ${path}, up to ${most} ${unit}", started, load)
+    let _ = p.settle<()>("load ${method} ${path}", started, .Ok(()))
+    load
+}
+
+/// Fails the test unless `percent` of the requests were answered within `ms`.
+pub fn Page.expect_within(mut p: Page, load: Load, percent: u64, ms: u64) needs { Access } {
+    let took = load.within(percent)
+    p.check(load.sent() > 0 && took <= ms, "${percent}% of ${load.sent()} requests were answered within ${took} ms, wanted ${ms}")
+}
+
+/// Fails the test when more requests than this failed: no answer, or one from 500 up.
+pub fn Page.expect_failures_under(mut p: Page, load: Load, most: u64) needs { Access } {
+    let failed = load.failed()
+    let first = ""
+    for s in load.samples { if first.is_empty() && (s.status == 0 || s.status >= 500) { first = if s.status == 0 { s.why.clone() } else { "status ${s.status}" } } }
+    p.check(load.sent() > 0 && failed <= most, "${failed} of ${load.sent()} requests failed, wanted ${most} at most: ${first}")
+}
+
+/// Writes a load down as evidence: a row for each of its stages.
+fn Page.saw_load(mut p: Page, title: str, started: u64, load: Load) {
+    if !p.record.on() { return }
+    let rows: Vec<str> = []
+    for i in 0..load.stages.len() {
+        let at = load.stage(i)
+        let level = load.stages[i].clone()
+        let said = if level.from == level.to { "${level.to}" } else { "${level.from} to ${level.to}" }
+        rows.push("{\"level\":\"${said}\",\"seconds\":${level.seconds},\"sent\":${at.sent()},\"failed\":${at.failed()},\"turned away\":${at.answered(429)},\"answers a second\":${at.per_second()},\"half within ms\":${at.within(50)},\"95% within ms\":${at.within(95)},\"99% within ms\":${at.within(99)},\"slowest ms\":${at.within(100)}}")
+    }
+    let answer = "{\"status\":0,\"body\":${quoted("[${std.text.join(rows, ",")}]")},\"errors\":\"\"}"
+    p.record.call("load", masked(title, p.setup.secrets), (std.perf.now_ns() - started) / 1_000_000, "{}", answer)
+}

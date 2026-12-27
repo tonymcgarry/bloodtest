@@ -1,0 +1,224 @@
+/// The conditions a page is used in: the device, the language, the time and place, the network, and what the person has
+/// allowed. Each holds until the test ends or sets it again, also for the next person who uses the page.
+namespace bloodtest
+
+/// A device's window, and whether it is one that is touched. `agent` is what its browser calls itself, empty for the browser's own.
+pub struct Device { pub name: str, pub width: u64, pub height: u64, pub scale: f64, pub touch: bool, pub agent: str }
+
+const PHONE_AGENT: str = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36"
+
+pub fn phone() -> Device { Device { name: "a phone", width: 390, height: 844, scale: 3.0, touch: true, agent: "${PHONE_AGENT}" } }
+
+pub fn tablet() -> Device { Device { name: "a tablet", width: 820, height: 1180, scale: 2.0, touch: true, agent: "${PHONE_AGENT}" } }
+
+/// A command that every page of the test gets before it shows anything.
+struct Condition { key: str, method: str, params: str }
+
+/// Sets one condition, now and for every page the test opens later.
+fn Page.under(mut p: Page, step: str, set: Vec<Condition>) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try {
+        let open = !p.session.is_empty()
+        for one in set {
+            p.conditions = p.conditions.filter({ c => c.key != one.key })
+            p.conditions.push(one.clone())
+            if open { p.apply(one)? }
+        }
+        p.open()?
+        .Ok(())
+    } catch { f => .Err(f) }
+    let _ = p.settle<()>(step, started, result)
+}
+
+fn Page.apply(mut p: Page, c: Condition) needs { Access } fails { Fault } {
+    let _ = p.send(c.method, if c.method.starts_with("Browser.") { "{\"browserContextId\":${quoted(p.context)},${c.params}}" } else { "{${c.params}}" }, 5_000)?
+}
+
+fn window(width: u64, height: u64, scale: f64, touch: bool) -> Condition {
+    Condition { key: "window", method: "Emulation.setDeviceMetricsOverride", params: "\"width\":${width},\"height\":${height},\"deviceScaleFactor\":${scale},\"mobile\":${touch}" }
+}
+
+/// Resizes the window.
+pub fn Page.resize(mut p: Page, width: u64, height: u64) needs { Access } { p.under("resize to ${width} by ${height}", [window(width, height, 1.0, false)]) }
+
+/// Shows the page as on this device: `page.use_device(bloodtest.phone())`. It is still this browser and not the device's
+/// own, so what a real one does differently has to be tried there.
+pub fn Page.use_device(mut p: Page, device: Device) needs { Access } {
+    p.agent = device.agent.clone()
+    let set: Vec<Condition> = [
+        window(device.width, device.height, device.scale, device.touch),
+        Condition { key: "touch", method: "Emulation.setTouchEmulationEnabled", params: "\"enabled\":${device.touch},\"maxTouchPoints\":${if device.touch { 5u64 } else { 1u64 }}" },
+    ]
+    p.under("use ${device.name}", set)
+    p.introduce()
+}
+
+/// Uses the page in a language and its country's forms, such as "de-DE".
+pub fn Page.use_locale(mut p: Page, locale: str) needs { Access } {
+    p.language = locale.clone()
+    p.under("use ${locale}", [Condition { key: "locale", method: "Emulation.setLocaleOverride", params: "\"locale\":${quoted(locale)}" }])
+    p.introduce()
+}
+
+/// What the browser calls itself and the languages it asks for, which go in one command.
+fn Page.introduce(mut p: Page) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    try {
+        let agent = if p.agent.is_empty() { json_text(p.send("Browser.getVersion", "{}", 5_000)?, "userAgent") ?? "" } else { p.agent.clone() }
+        let languages = if p.language.is_empty() { "" } else { ",\"acceptLanguage\":${quoted(p.language)}" }
+        let one = Condition { key: "agent", method: "Emulation.setUserAgentOverride", params: "\"userAgent\":${quoted(agent)}${languages}" }
+        p.conditions = p.conditions.filter({ c => c.key != "agent" })
+        p.conditions.push(one.clone())
+        p.apply(one)?
+    } catch { f => { let _ = p.settle<()>("introduce the browser", started, .Err(f)) } }
+}
+
+/// Uses the page in a time zone, such as "Asia/Tokyo".
+pub fn Page.use_time_zone(mut p: Page, zone: str) needs { Access } {
+    p.under("use the time zone ${zone}", [Condition { key: "zone", method: "Emulation.setTimezoneOverride", params: "\"timezoneId\":${quoted(zone)}" }])
+}
+
+/// What the person prefers, as style sheets ask for it: `[("prefers-color-scheme", "dark")]`.
+pub fn Page.prefer(mut p: Page, features: Vec<(str, str)>) needs { Access } {
+    let out: Vec<str> = []
+    let said: Vec<str> = []
+    for f in features {
+        out.push("{\"name\":${quoted(f.0)},\"value\":${quoted(f.1)}}")
+        said.push("${f.0} ${f.1}")
+    }
+    p.under("use ${std.text.join(said, ", ")}", [Condition { key: "media", method: "Emulation.setEmulatedMedia", params: "\"features\":[${std.text.join(out, ",")}]" }])
+}
+
+/// Is at this place, and lets the page know it.
+pub fn Page.stand_at(mut p: Page, latitude: f64, longitude: f64) needs { Access } {
+    p.allow(["geolocation"])
+    p.under("stand at ${latitude}, ${longitude}", [Condition { key: "place", method: "Emulation.setGeolocationOverride", params: "\"latitude\":${latitude},\"longitude\":${longitude},\"accuracy\":10" }])
+}
+
+/// Allows the page these and nothing else, such as "geolocation", "notifications" or "clipboardReadWrite".
+pub fn Page.allow(mut p: Page, permissions: Vec<str>) needs { Access } {
+    let out: Vec<str> = []
+    for one in permissions { out.push(quoted(one)) }
+    p.under("allow ${std.text.join(permissions, ", ")}", [Condition { key: "allowed", method: "Browser.grantPermissions", params: "\"permissions\":[${std.text.join(out, ",")}]" }])
+}
+
+fn network(offline: bool, latency_ms: u64, bytes: i64) -> Condition {
+    Condition { key: "network", method: "Network.emulateNetworkConditions", params: "\"offline\":${offline},\"latency\":${latency_ms},\"downloadThroughput\":${bytes},\"uploadThroughput\":${bytes}" }
+}
+
+fn listening() -> Condition { Condition { key: "listening", method: "Network.enable", params: "" } }
+
+/// Takes the page's network away. `page.request` is the test's own and still gets through.
+pub fn Page.go_offline(mut p: Page) needs { Access } {
+    p.under("go offline", [listening(), network(true, 0, -1)])
+    p.tell_page("__bloodtest.network('offline')")
+}
+
+/// Gives the page its network back, after `go_offline` or `slow_network`.
+pub fn Page.go_online(mut p: Page) needs { Access } {
+    p.under("go online", [listening(), network(false, 0, -1)])
+    p.tell_page("__bloodtest.network('online')")
+}
+
+/// Runs a script in the page as part of the step before it.
+fn Page.tell_page(mut p: Page, script: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    try { let _ = p.evaluate("(${ENGINE},${script})", 5_000)? } catch { f => { let _ = p.settle<()>("tell the page", started, .Err(f)) } }
+}
+
+/// Gives the page a slow network: every answer waits this long, and this many kilobytes come through a second.
+pub fn Page.slow_network(mut p: Page, latency_ms: u64, kilobytes: u64) needs { Access } {
+    p.under("slow the network to ${kilobytes} KB a second, ${latency_ms} ms away", [listening(), network(false, latency_ms, (kilobytes * 1_000).to_i64())])
+}
+
+/// The page's clock. It stands where the test puts it. The page's timers go on in real time, and moving the clock on
+/// sets off those that come due.
+const CLOCK: str = r#"((at) => {
+  const g = globalThis;
+  if (g.__bloodtest_clock) { g.__bloodtest_clock.now = at; return; }
+  const clock = { now: at, timers: new Map() }, Real = g.Date, set = g.setTimeout, clear = g.clearTimeout, since = () => performance.now();
+  Object.defineProperty(g, "__bloodtest_clock", { value: clock, enumerable: false });
+  const now = () => clock.now;
+  g.Date = new Proxy(Real, {
+    construct: (t, args, as) => Reflect.construct(t, args.length ? args : [clock.now], as),
+    apply: () => new Real(clock.now).toString(),
+    get: (t, key) => (key === "now" ? now : Reflect.get(t, key)),
+  });
+  Real.prototype.constructor = g.Date;
+  const start = (id, fn, ms, args, every) => {
+    const go = () => {
+      if (every) clock.timers.get(id).due += ms; else clock.timers.delete(id);
+      if (every) arm();
+      if (typeof fn === "function") fn(...args); else (0, eval)(String(fn));
+    };
+    const arm = () => { const t = clock.timers.get(id); clear.call(g, t.real); t.real = set.call(g, go, Math.max(0, t.due - since())); };
+    clock.timers.set(id, { due: since() + ms, go, arm, real: 0 });
+    arm();
+    return id;
+  };
+  let last = 1e6;
+  const delay = (ms) => Math.max(0, Number(ms) || 0);
+  g.setTimeout = (fn, ms, ...args) => start(++last, fn, delay(ms), args, false);
+  g.setInterval = (fn, ms, ...args) => start(++last, fn, Math.max(1, delay(ms)), args, true);
+  g.clearTimeout = g.clearInterval = (id) => { const t = clock.timers.get(id); if (t) { clear.call(g, t.real); clock.timers.delete(id); } else clear.call(g, id); };
+  clock.move = async (ms) => {
+    const from = clock.now, start = since();
+    for (let left = 10000; left; left--) {
+      const next = [...clock.timers.values()].filter((t) => t.due <= start + ms).sort((a, b) => a.due - b.due)[0];
+      if (!next) break;
+      clock.now = Math.max(clock.now, from + Math.round(next.due - start));
+      clear.call(g, next.real);
+      next.go();
+      await null;
+    }
+    clock.now = from + ms;
+    for (const t of clock.timers.values()) { t.due -= ms; t.arm(); }
+  };
+})"#
+
+/// Sets the page's clock, such as "2026-03-29T00:59:00Z", where it stands until `move_clock`. It is the page's clock
+/// alone: a server has its own.
+pub fn Page.set_clock(mut p: Page, moment: str) needs { Access } {
+    let source = "${CLOCK}(Date.parse(${quoted(moment)}))"
+    p.under("set the clock to ${moment}", [Condition { key: "clock", method: "Page.addScriptToEvaluateOnNewDocument", params: "\"source\":${quoted(source)}" }])
+    p.tell_page(source)
+}
+
+/// Moves the clock of `set_clock` on, and sets off the page's timers that come due.
+pub fn Page.move_clock(mut p: Page, ms: u64) needs { Access } {
+    p.quietly("move the clock on ${ms} ms", "globalThis.__bloodtest_clock?.move ? __bloodtest_clock.move(${ms}).then(() => '') : (() => { throw new Error('the clock has not been set: page.set_clock comes first') })()")
+}
+
+/// Puts the page in the background, as when the person goes to another app.
+pub fn Page.leave(mut p: Page) needs { Access } { p.quietly("leave the page for another app", seen(false)) }
+
+/// Comes back to the page after `leave`.
+pub fn Page.come_back(mut p: Page) needs { Access } { p.quietly("come back to the page", seen(true)) }
+
+fn seen(yes: bool) -> str {
+    "(() => { for (const [k, v] of [[\"hidden\", ${!yes}], [\"visibilityState\", ${if yes { "\"visible\"" } else { "\"hidden\"" }}]]) Object.defineProperty(document, k, { value: v, configurable: true }); document.dispatchEvent(new Event(\"visibilitychange\", { bubbles: true })); globalThis.dispatchEvent(new Event(${if yes { "\"focus\"" } else { "\"blur\"" }})); return \"\"; })()"
+}
+
+/// Runs a script in the page as a step of its own name.
+fn Page.quietly(mut p: Page, step: str, script: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try { p.open()?; let _ = p.evaluate(script, 10_000)?; .Ok(()) } catch { f => .Err(f) }
+    let _ = p.settle<()>(step, started, result)
+}
+
+/// Taps an element with a finger, once it is visible, still, enabled and not covered.
+pub fn Page.tap(mut p: Page, at: Locator) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try {
+        let point = p.point(at)?
+        let _ = p.send("Input.dispatchTouchEvent", "{\"type\":\"touchStart\",\"touchPoints\":[{${point.0}}]}", 5_000)?
+        let _ = p.send("Input.dispatchTouchEvent", "{\"type\":\"touchEnd\",\"touchPoints\":[]}", 5_000)?
+        .Ok(())
+    } catch { f => .Err(f) }
+    let _ = p.settle<()>("tap ${at}", started, result)
+}

@@ -1,0 +1,175 @@
+/// Cases a test makes up itself: many of them, the same ones every time, and the one that fails made as small as it gets.
+namespace bloodtest
+
+/// The most runs spent on making a failing case smaller.
+const MOST_SHRINKS: u64 = 400
+
+/// Where a case's values come from. Every value is a choice among so many, and a case is the list of its choices: a
+/// smaller case is a shorter list, or one with lower choices. So what is made from `gen` can always be made smaller,
+/// whatever it is.
+pub struct Gen { seed: u64, replay: Option<Vec<u64>>, made: Vec<u64>, said: Vec<str> }
+
+fn Gen.new(seed: u64, replay: Option<Vec<u64>>) -> Gen { Gen { seed, replay: replay.clone(), made: [], said: [] } }
+
+/// A choice from 0 to `most`. The limits come up more often than their share, as that is where faults are.
+fn Gen.choice(mut g: Gen, most: u64) -> u64 {
+    let at = g.made.len()
+    let one = match g.replay {
+        .Some(kept) => if at < kept.len() { std.num.min(kept[at], most) } else { 0 }
+        .None => {
+            let r = g.random()
+            if r % 16 == 0 { 0 } else if r % 16 == 1 { most } else if most == 0xffff_ffff_ffff_ffff { g.random() } else { g.random() % (most + 1) }
+        }
+    }
+    g.made.push(one)
+    one
+}
+
+/// The next number of a xorshift generator.
+fn Gen.random(mut g: Gen) -> u64 {
+    g.seed = g.seed ^ (g.seed << 13)
+    g.seed = g.seed ^ (g.seed >> 7)
+    g.seed = g.seed ^ (g.seed << 17)
+    g.seed >> 3
+}
+
+/// A whole number from `from` to `to`, both included. Failing cases get the one nearest to 0.
+pub fn Gen.whole(mut g: Gen, from: i64, to: i64) -> i64 {
+    let c = g.choice((to - from).to_u64()).to_i64()
+    let n = if from >= 0 { from + c } else if to <= 0 { to - c } else if c <= to { c } else { to - c }
+    g.said.push("${n}")
+    n
+}
+
+/// True or false.
+pub fn Gen.flag(mut g: Gen) -> bool {
+    let yes = g.choice(1) == 1
+    g.said.push(if yes { "true" } else { "false" })
+    yes
+}
+
+/// One of these.
+pub fn Gen.pick(mut g: Gen, from: Vec<str>) -> str {
+    let one = from[g.choice(from.len() - 1)].clone()
+    g.said.push(quoted(one))
+    one
+}
+
+/// Whether a list gets another item: `while items.len() < 20 && gen.more() { … }`.
+pub fn Gen.more(mut g: Gen) -> bool { g.choice(7) > 0 }
+
+/// A text of up to `most` characters, with the ones that trip programs up: quotes, spaces, signs, accents, other scripts.
+pub fn Gen.text(mut g: Gen, most: u64) -> str {
+    let signs: Vec<str> = ["a", "b", "z", "A", "Z", "0", "9", " ", "-", "_", ".", ",", ";", ":", "/", "\\", "'", "\"", "<", ">", "&", "%", "+", "=", "#", "?", "(", ")", "\n", "\t", "é", "ß", "İ", "漢", "ع", "😀", "\u{301}", "\u{200b}"]
+    let out = ""
+    let n = 0u64
+    while n < most && g.choice(7) > 0 {
+        out.push(signs[g.choice(signs.len() - 1)])
+        n += 1
+    }
+    g.said.push(quoted(out))
+    out
+}
+
+/// Runs `body` on `cases` generated cases, and fails the test if one of them does. The message gives the smallest case
+/// found that fails, and its values. The cases are the same on every run; `BLOODTEST_SEED` makes others.
+pub fn Page.for_all(mut p: Page, what: str, cases: u64, body: (mut Page, mut Gen) -> ()) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let extra = std.text.parse_u64(std.sys.Env.var("BLOODTEST_SEED") ?? "0") ?? 0
+    // What a hundred cases do is not looked at one by one, so only the smallest that fails is written down.
+    let folder = p.record.folder.clone()
+    let live = p.setup.live
+    let steps = p.steps.clone()
+    p.record.folder = ""
+    p.setup.live = false
+    let failing: Option<Vec<u64>> = .None
+    let done = 0u64
+    while done < cases && failing is .None && std.sys.Clock.now() < p.until {
+        let g = Gen.new(seed_of("${what} ${done} ${extra}"), .None)
+        body(mut p, mut g)
+        done += 1
+        if p.fault is .Some(_) { failing = .Some(g.made.clone()) }
+        p.fault = .None
+    }
+    let smallest: Vec<u64> = []
+    if failing is .Some(first) {
+        smallest = first.clone()
+        let tries = 0u64
+        let smaller = true
+        while smaller && tries < MOST_SHRINKS {
+            smaller = false
+            for candidate in simpler_than(smallest) {
+                if tries >= MOST_SHRINKS || std.sys.Clock.now() >= p.until { break }
+                tries += 1
+                let g = Gen.new(1, .Some(candidate.clone()))
+                body(mut p, mut g)
+                let fails = p.fault is .Some(_)
+                p.fault = .None
+                if fails && is_simpler(g.made, smallest) {
+                    smallest = g.made.clone()
+                    smaller = true
+                    break
+                }
+            }
+        }
+    }
+    p.record.folder = folder
+    p.setup.live = live
+    p.steps = steps
+    let title = "for all: ${what}"
+    if failing is .None {
+        let result: Result<(), Fault> = if done == cases { .Ok(()) } else { .Err(Fault.new("only ${done} of ${cases} cases ran in the time the test had")) }
+        let _ = p.settle<()>("${title}, ${counted(done, "case")}", started, result)
+        return
+    }
+    let g = Gen.new(1, .Some(smallest))
+    body(mut p, mut g)
+    let why = match p.fault { .Some(f) => f.clone(), .None => Fault.new("a case failed, but not when it was run again: the system does not always do the same") }
+    p.fault = .None
+    let _ = p.settle<()>(title, started, .Err(Fault { message: "case ${done} failed; the smallest that does is (${std.text.join(g.said, ", ")}): ${why.message}", ..why }))
+}
+
+/// Simpler lists of choices to try, the ones that leave out most first.
+fn simpler_than(made: Vec<u64>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let size = made.len()
+    while size > 0 {
+        let from = 0u64
+        while from + size <= made.len() {
+            let less: Vec<u64> = []
+            for i in 0..made.len() { if i < from || i >= from + size { less.push(made[i]) } }
+            out.push(less)
+            from += size
+        }
+        size = size / 2
+    }
+    for i in 0..made.len() {
+        let n = made[i]
+        let last = n
+        for lower in [0u64, n / 2, n - n / 4, n - n / 16, if n > 0 { n - 1 } else { 0 }] {
+            if lower >= n || lower == last { continue }
+            last = lower
+            let less = made.clone()
+            less[i] = lower
+            out.push(less)
+        }
+    }
+    out
+}
+
+/// Whether one case is simpler than another: shorter, or as long with a lower choice where they first differ.
+fn is_simpler(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return a.len() < b.len() }
+    for i in 0..a.len() { if a[i] != b[i] { return a[i] < b[i] } }
+    false
+}
+
+/// A seed from a text, never 0, which the generator could not leave.
+fn seed_of(text: str) -> u64 {
+    let h = 5381u64
+    for b in std.bytes.of_str(text) { h = (h % 0x7fff_ffff_ffff) * 33 + b.to_u64() }
+    let g = Gen.new(h + 1, .None)
+    for _i in 0..4 { let _ = g.random() }
+    g.seed
+}

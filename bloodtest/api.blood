@@ -5,49 +5,88 @@
 /// HTTPS address is refused.
 namespace bloodtest
 
-/// What an API call answered. A call that failed has status 0 and an empty body.
-pub struct Reply { pub status: u16, pub body: str }
+/// What a call needs, and nothing more, so that many can be made at the same time.
+bundle Calling = { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+
+/// What an API call answered. `kind` is its content type. A call that failed has status 0 and an empty body.
+pub struct Reply { pub status: u16, pub body: str, pub kind: str = "", headers: Vec<(str, str)> = [] }
+
+/// A header of the answer, whatever its case, empty when there is none.
+pub fn Reply.header(r: Reply, name: str) -> str {
+    for h in r.headers { if h.0 == name.lower() { return h.1.clone() } }
+    ""
+}
 
 /// The value at a dotted path of the answer's JSON, empty when there is none.
 pub fn Reply.field(r: Reply, path: str) -> str { json_at(r.body, path) ?? "" }
 
+/// Fails the test when an answer has another status, and says what it was.
+pub fn Page.expect_status(mut p: Page, reply: Reply, status: u16) needs { Access } {
+    if reply.status == status { return }
+    p.fail("wanted status ${status}, got ${reply.status}: ${reply.body[0..std.text.floor_char_boundary(reply.body, std.num.min(reply.body.len(), 200))]}")
+}
+
 /// Sends a request with the run's headers. `body` is JSON text, or empty for none. Any status is an
-/// answer; only a request that gets none fails the test.
+/// answer, one that sends the caller elsewhere included; only a request that gets none fails the test.
 pub fn Page.request(mut p: Page, method: str, path: str, body: str) -> Reply needs { Access } {
+    p.asked("${method} ${path}", p.setup.headers.clone(), method, path, body)
+}
+
+fn Page.asked(mut p: Page, step: str, headers: Vec<(str, str)>, method: str, path: str, body: str) -> Reply needs { Access } {
     if !p.ok() { return Reply { status: 0, body: "" } }
     let started = std.perf.now_ns()
     let url = p.address(path)
-    let headers = p.setup.headers.clone()
     let limit = p.setup.timeout_ms
+    let relay = relay_address()
     let result: Result<Reply, Fault> = try {
-        .Ok(exchange(method, url, body, headers, limit)?)
+        .Ok(exchange(relay, method, url, body, headers, limit)?)
     } catch { f => .Err(f) }
-    p.settle<Reply>("${method} ${path}", started, result) ?? Reply { status: 0, body: "" }
+    if result is .Ok(reply) { p.saw_call(step, started, headers, method, url, body, reply) }
+    p.settle<Reply>(step, started, result) ?? Reply { status: 0, body: "" }
 }
 
-fn exchange(method: str, url: str, body: str, headers: Vec<(str, str)>, limit_ms: u64) -> Reply needs { Access } fails { Fault } {
+/// Writes a call the test made down as evidence.
+fn Page.saw_call(mut p: Page, title: str, started: u64, headers: Vec<(str, str)>, method: str, url: str, body: str, reply: Reply) {
+    if !p.record.on() { return }
+    let secrets = p.setup.secrets.clone()
+    let request = "{\"method\":${quoted(method)},\"url\":${quoted(masked(url, secrets))},\"headers\":${masked(json(headers), secrets)},\"body\":${quoted(clipped(masked(body, secrets)))}}"
+    let answer = "{\"status\":${reply.status},\"headers\":{\"content-type\":${quoted(reply.kind)}},\"body\":${quoted(clipped(masked(reply.body, secrets)))}}"
+    p.record.call("api", masked(title, secrets), (std.perf.now_ns() - started) / 1_000_000, request, answer)
+}
+
+/// The relay that makes calls for this run, empty when there is none.
+fn relay_address() -> str needs { Access } { std.sys.Env.var("BLOODTEST_RELAY") ?? "" }
+
+/// Makes one call on a connection of its own.
+fn exchange(relay: str, method: str, url: str, body: str, headers: Vec<(str, str)>, limit_ms: u64) -> Reply needs { Calling } fails { Fault } {
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        send(relay, method, url, body, headers, limit_ms)?
+    }
+}
+
+/// Makes one call with the client it is given, which keeps its connections open between calls.
+fn send(relay: str, method: str, url: str, body: str, headers: Vec<(str, str)>, limit_ms: u64) -> Reply needs { http.Client } fails { Fault } {
     let verb: http.Method = match method {
         "GET" => .Get, "POST" => .Post, "PUT" => .Put, "PATCH" => .Patch, "DELETE" => .Delete, "HEAD" => .Head,
         _ => fail Fault.new("there is no request method ${method}")
     }
-    let relay = std.sys.Env.var("BLOODTEST_RELAY") ?? ""
     if relay.is_empty() && !url.starts_with("http://") { fail Fault.new("${method} ${url}: only http addresses can be called without a relay") }
-    let to = if relay.is_empty() { url.clone() } else { relay }
+    let to = if relay.is_empty() { url.clone() } else { relay.clone() }
     let sent = headers.clone()
     if to != url { sent.push(("x-bloodtest-url", url.clone())) }
     let options = http.RequestOptions { headers: sent, timeout: .Some(http.ClientTimeout { total_ms: limit_ms }) }
-    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        try {
-            let request = http.ClientRequest.new(verb, to)
-            if !body.is_empty() { request = request.with_json_body(body) }
-            let answer = http.Client.execute(request.with_options(options)?)?
-            if to != url && answer.header("x-bloodtest-error") is .Some(why) { fail Fault.new("${method} ${url} got no answer: ${why}") }
-            Reply { status: answer.status, body: std.text.from_utf8_lossy(answer.bytes()) }
-        } catch {
-            Fault { message, .. } => fail Fault.new(message)
-            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail Fault.new("${method} ${url}: a header is not valid")
-            http.ClientError.Request { kind, .. } => fail Fault.new("${method} ${url} got no answer: ${kind}")
-            http.ClientError.Response { kind, .. } => fail Fault.new("${method} ${url} got no whole answer: ${kind}")
-        }
+    try {
+        let request = http.ClientRequest.new(verb, to)
+        if !body.is_empty() { request = request.with_json_body(body) }
+        let answer = http.Client.execute(request.with_options(options)?)?
+        if to != url && answer.header("x-bloodtest-error") is .Some(why) { fail Fault.new("${method} ${url} got no answer: ${why}") }
+        let got: Vec<(str, str)> = []
+        for h in answer.headers.entries() { got.push((h.name.lower(), std.text.from_utf8_lossy(h.value))) }
+        Reply { status: answer.status, headers: got, body: std.text.from_utf8_lossy(answer.bytes()), kind: answer.header("content-type") ?? "" }
+    } catch {
+        Fault { message, .. } => fail Fault.new(message)
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail Fault.new("${method} ${url}: a header is not valid")
+        http.ClientError.Request { kind, .. } => fail Fault.new("${method} ${url} got no answer: ${kind}")
+        http.ClientError.Response { kind, .. } => fail Fault.new("${method} ${url} got no whole answer: ${kind}")
     }
 }

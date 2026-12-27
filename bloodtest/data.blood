@@ -1,0 +1,249 @@
+/// Rows compared by key, checked against rules and added up.
+namespace bloodtest
+
+/// How two sets of rows are matched. Every column the expected rows have is compared, letter for letter.
+pub struct Matching {
+    /// The columns that together name a record.
+    pub key: Vec<str>,
+    /// Columns compared as numbers, each with the most it may differ: `[("amount", "0.01")]`, or "0" for 12.5 to equal 12.50.
+    pub within: Vec<(str, str)> = [],
+    pub ignore: Vec<str> = [],
+}
+
+/// Records matched by these columns, with every other column the same.
+pub fn by_key(key: Vec<str>) -> Matching { Matching { key: key.clone() } }
+
+/// One thing that differs. `column` is empty when a whole record is missing, extra or repeated.
+struct Difference { record: str, column: str, wanted: str, got: str }
+
+fn Difference.said(d: Difference) -> str {
+    if d.column.is_empty() { "${d.record} ${d.got}" } else { "${d.record} ${d.column} wanted ${d.wanted}, got ${d.got}" }
+}
+
+/// The most differences that are written down, and the most a message names.
+const MOST_DIFFERENCES: u64 = 200
+const MOST_NAMED: u64 = 5
+
+fn DataRow.find(r: DataRow, column: str) -> Option<str> {
+    for c in r.cells { if c.0 == column { return .Some(c.1.clone()) } }
+    .None
+}
+
+/// What names a row: its key's values. A row without one of the columns cannot be matched.
+fn DataRow.key(r: DataRow, key: Vec<str>) -> str fails { Fault } {
+    let parts: Vec<str> = []
+    for column in key { parts.push(r.find(column) ?? fail Fault.new("there is no column ${column} to match by")) }
+    std.text.join(parts, KEY_SEPARATOR)
+}
+
+/// Stands between the values of a key, where no value has it.
+const KEY_SEPARATOR: str = "\u{1f}"
+
+fn counted(n: u64, what: str) -> str { "${n} ${what}${if n == 1 { "" } else { "s" }}" }
+
+fn named(key: str) -> str { if key.replace(KEY_SEPARATOR, "").is_empty() { "(no key)" } else { key.replace(KEY_SEPARATOR, " / ") } }
+
+/// A number as millionths, exactly: binary fractions would invent differences in money. Digits beyond the sixth decimal are rounded.
+fn millionths(text: str) -> Option<i64> {
+    let bytes = std.bytes.of_str(text.trim())
+    let below = bytes.len() > 0 && bytes[0] == 45
+    let at: u64 = if below { 1 } else { 0 }
+    let value: i64 = 0
+    let decimals: u64 = 0
+    let point = false
+    let digits: u64 = 0
+    let up = false
+    while at < bytes.len() {
+        let b = bytes[at]
+        at += 1
+        if b == 46 && !point { point = true; continue }
+        if b < 48 || b > 57 { return .None }
+        digits += 1
+        if point && decimals >= 6 {
+            if decimals == 6 { up = b >= 53 }
+            decimals += 1
+            continue
+        }
+        if value > 922_337_203_685_477_579 { return .None }
+        value = value * 10 + (b - 48).to_i64()
+        if point { decimals += 1 }
+    }
+    if digits == 0 { return .None }
+    for _i in std.num.min(decimals, 6)..6 {
+        if value > 922_337_203_685_477_579 { return .None }
+        value *= 10
+    }
+    if up { value += 1 }
+    .Some(if below { 0 - value } else { value })
+}
+
+fn number_text(value: i64) -> str {
+    let size = if value < 0 { 0 - value } else { value }
+    let whole = size / 1_000_000
+    let rest = "${1_000_000 + size % 1_000_000}"[1..].clone()
+    while rest.len() > 2 && rest.ends_with("0") { rest = rest[0..rest.len() - 1].clone() }
+    "${if value < 0 { "-" } else { "" }}${whole}.${rest}"
+}
+
+fn number_in(r: DataRow, column: str, record: str) -> i64 fails { Fault } {
+    let text = r.find(column) ?? fail Fault.new("there is no column ${column}")
+    millionths(text) ?? fail Fault.new("${record} ${column} is not a number: ${quoted(text)}")
+}
+
+/// Where each record is, and the ones that are there more than once.
+struct Indexed { at: std.Map<str, u64>, repeated: Vec<str> }
+
+fn indexed(rows: Vec<DataRow>, key: Vec<str>) -> Indexed fails { Fault } {
+    let at = std.Map.with_capacity<str, u64>(rows.len())
+    let repeated: Vec<str> = []
+    for i in 0..rows.len() {
+        let name = rows[i].key(key)?
+        if at.lookup(name) is .Some(_) { repeated.push(name) } else { at.insert(name, i) }
+    }
+    Indexed { at, repeated }
+}
+
+fn compared(wanted: Vec<DataRow>, got: Vec<DataRow>, m: Matching) -> Vec<Difference> fails { Fault } {
+    let out: Vec<Difference> = []
+    let expected = indexed(wanted, m.key)?
+    let there = indexed(got, m.key)?
+    if expected.repeated.len() > 0 { fail Fault.new("the expected rows have ${named(expected.repeated[0])} more than once, so ${std.text.join(m.key, ", ")} does not name a record") }
+    for name in there.repeated { out.push(Difference { record: named(name), column: "", wanted: "once", got: "repeated" }) }
+    for row in wanted {
+        let name = row.key(m.key)?
+        match there.at.lookup(name) {
+            .None => out.push(Difference { record: named(name), column: "", wanted: "there", got: "missing" })
+            .Some(i) => {
+                for cell in row.cells {
+                    let column = cell.0.clone()
+                    if m.key.contains(column) || m.ignore.contains(column) { continue }
+                    let found = got[i].find(column)
+                    let same = if m.tolerance(column) is .Some(most) && found is .Some(_) {
+                        let gap = number_in(row, column, named(name))? - number_in(got[i], column, named(name))?
+                        let limit = millionths(most) ?? fail Fault.new("${column} may differ by ${most}, which is not a number")
+                        gap <= limit && 0 - gap <= limit
+                    } else { found == .Some(cell.1.clone()) }
+                    if !same { out.push(Difference { record: named(name), column, wanted: cell.1.clone(), got: found ?? "(no such column)" }) }
+                }
+            }
+        }
+    }
+    for row in got {
+        let name = row.key(m.key)?
+        if expected.at.lookup(name) is .None { out.push(Difference { record: named(name), column: "", wanted: "not there", got: "extra" }) }
+    }
+    out
+}
+
+fn Matching.tolerance(m: Matching, column: str) -> Option<str> {
+    for w in m.within { if w.0 == column { return .Some(w.1.clone()) } }
+    .None
+}
+
+/// The rows in a text: a JSON list of objects, or lines of columns under their names, parted by commas or tabs. For an
+/// answer, a program's output, or a small table of expected rows written in the test itself.
+pub fn Page.rows(mut p: Page, text: str) -> Vec<DataRow> needs { Access } {
+    if !p.ok() { return [] }
+    try { rows_in(text)? } catch { Fault { message, .. } => { p.fail(message); [] } }
+}
+
+/// The rows of a CSV, tab separated or JSON file.
+pub fn Page.rows_of_file(mut p: Page, path: str) -> Vec<DataRow> needs { Access } {
+    if !p.ok() { return [] }
+    let text = try { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } catch { std.sys.IoError { kind, .. } => { p.fail("${path} cannot be read: ${kind}"); return [] } }
+    p.rows(text)
+}
+
+/// Fails the test unless the same records are in both, each once, with the same values. The message names the first
+/// differences and the evidence lists them. Nothing expected is a failure: it would pass whatever was there.
+pub fn Page.expect_same_rows(mut p: Page, wanted: Vec<DataRow>, got: Vec<DataRow>, m: Matching) needs { Access } {
+    if !p.ok() { return }
+    if wanted.len() == 0 { p.fail("there are no expected rows to compare with"); return }
+    let started = std.perf.now_ns()
+    let found = try { compared(wanted, got, m)? } catch { Fault { message, .. } => { p.fail(message); return } }
+    p.found("compare ${counted(wanted.len(), "record")} by ${std.text.join(m.key, ", ")}", started, found)
+}
+
+/// Fails the test unless the key's columns are filled in and name each row once.
+pub fn Page.expect_unique(mut p: Page, rows: Vec<DataRow>, key: Vec<str>) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let found: Vec<Difference> = []
+    let columns = std.text.join(key, ", ")
+    try {
+        for name in indexed(rows, key)?.repeated { found.push(Difference { record: named(name), column: "", wanted: "once", got: "repeated" }) }
+        for i in 0..rows.len() {
+            for column in key { if rows[i].get(column).is_empty() { found.push(Difference { record: "row ${i + 1}", column: column.clone(), wanted: "a value", got: "none" }) } }
+        }
+    } catch { Fault { message, .. } => { p.fail(message); return } }
+    p.found("each of ${counted(rows.len(), "row")} has its own ${columns}", started, found)
+}
+
+/// Fails the test unless `rule` holds for every row, and names the rows it does not hold for by `key`.
+pub fn Page.expect_each(mut p: Page, rows: Vec<DataRow>, key: str, what: str, rule: (DataRow) -> bool) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let found: Vec<Difference> = []
+    for row in rows { if !rule(row) { found.push(Difference { record: named(row.get(key)), column: "", wanted: what.clone(), got: "breaks the rule" }) } }
+    p.found("each of ${counted(rows.len(), "row")} ${what}", started, found)
+}
+
+/// Fails the test unless each value of `column` is a parent's `id`.
+pub fn Page.expect_links(mut p: Page, rows: Vec<DataRow>, column: str, parents: Vec<DataRow>, id: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let found: Vec<Difference> = []
+    let known = std.Map.with_capacity<str, u64>(parents.len())
+    for row in parents { known.insert(row.get(id), 1) }
+    for i in 0..rows.len() {
+        let to = rows[i].get(column)
+        if to.is_empty() || known.lookup(to) is .None { found.push(Difference { record: "row ${i + 1}", column: column.clone(), wanted: "an ${id} that exists", got: if to.is_empty() { "none" } else { to.clone() } }) }
+    }
+    p.found("each ${column} of ${counted(rows.len(), "row")} leads somewhere", started, found)
+}
+
+/// A column added up, exactly to a millionth: "1234.50".
+pub fn Page.total(mut p: Page, rows: Vec<DataRow>, column: str) -> str needs { Access } {
+    let sums = p.totals(rows, [], column)
+    if sums.len() == 0 { "0.00" } else { sums[0].get(column) }
+}
+
+/// A column added up for each value of the columns `by`: one row for each, in the order they first appear. An independent
+/// calculation to hold a report against.
+pub fn Page.totals(mut p: Page, rows: Vec<DataRow>, by: Vec<str>, column: str) -> Vec<DataRow> needs { Access } {
+    let out: Vec<DataRow> = []
+    if !p.ok() { return out }
+    let at = std.Map.new<str, u64>()
+    let sums: Vec<i64> = []
+    try {
+        for row in rows {
+            let name = row.key(by)?
+            let more = number_in(row, column, named(name))?
+            if at.lookup(name) is .Some(i) { sums[i] += more; continue }
+            at.insert(name, sums.len())
+            sums.push(more)
+            let cells: Vec<(str, str)> = []
+            for b in by { cells.push((b.clone(), row.get(b))) }
+            out.push(DataRow { cells })
+        }
+    } catch { Fault { message, .. } => { p.fail(message); return [] } }
+    for i in 0..out.len() { out[i].cells.push((column.clone(), number_text(sums[i]))) }
+    out
+}
+
+/// Settles a check of rows, and writes what it found down as evidence.
+fn Page.found(mut p: Page, title: str, started: u64, found: Vec<Difference>) needs { Access } {
+    if p.record.on() {
+        let rows: Vec<str> = []
+        for i in 0..std.num.min(found.len(), MOST_DIFFERENCES) {
+            rows.push("{\"record\":${quoted(found[i].record)},\"column\":${quoted(found[i].column)},\"wanted\":${quoted(found[i].wanted)},\"got\":${quoted(found[i].got)}}")
+        }
+        let answer = "{\"status\":${found.len()},\"body\":${quoted(masked("[${std.text.join(rows, ",")}]", p.setup.secrets))},\"errors\":\"\"}"
+        p.record.call("data", masked(title, p.setup.secrets), (std.perf.now_ns() - started) / 1_000_000, "{}", answer)
+    }
+    if found.len() == 0 { let _ = p.settle<()>(title, started, .Ok(())); return }
+    let said: Vec<str> = []
+    for i in 0..std.num.min(found.len(), MOST_NAMED) { said.push(found[i].said()) }
+    let more = if found.len() > MOST_NAMED { "; and ${found.len() - MOST_NAMED} more" } else { "" }
+    let _ = p.settle<()>(title, started, .Err(Fault.new("${counted(found.len(), "difference")}: ${std.text.join(said, "; ")}${more}")))
+}

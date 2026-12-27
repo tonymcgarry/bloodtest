@@ -18,6 +18,9 @@ fn json_text(text: str, key: str) -> Option<str> {
     try { at.opt_str(key)? } catch { std.json.Bad { .. } => .None }
 }
 
+/// A field's value when it is a whole number, and 0 when it is not.
+fn json_number(text: str, key: str) -> u64 { std.text.parse_u64(json_part(text, key) ?? "0") ?? 0 }
+
 /// A JSON string's own text, and anything else as it is.
 fn json_plain(text: str) -> str { std.json.Cursor.new(std.bytes.of_str(text)).as_str() ?? text.clone() }
 
@@ -38,4 +41,11 @@ pub fn json_at(text: str, path: str) -> Option<str> {
         match next { .Some(found) => { here = found }, .None => return .None }
     }
     .Some(json_plain(here))
+}
+
+/// A JSON object of texts, for a request's body: `[("name", "Ada")]`.
+pub fn json(fields: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for f in fields { out.push("${quoted(f.0)}:${quoted(f.1)}") }
+    "{${std.text.join(out, ",")}}"
 }

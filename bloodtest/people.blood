@@ -1,0 +1,106 @@
+/// Several people in one test, and who may do what.
+namespace bloodtest
+
+/// Somebody who is signed in: a name for messages, and the headers that say who is asking.
+pub struct Person { pub name: str, headers: Vec<(str, str)> }
+
+/// Somebody by the headers they send, such as `[("Authorization", "Bearer ${token}")]`. No headers is somebody who is not signed in.
+pub fn person(name: str, headers: Vec<(str, str)>) -> Person { Person { name: name.clone(), headers: headers.clone() } }
+
+/// Signs in with a request and keeps the cookies its answer sets. An answer from 400 up, or one that sets none, fails the test.
+pub fn Page.sign_in(mut p: Page, name: str, path: str, body: str) -> Person needs { Access } {
+    let reply = p.request("POST", path, body)
+    let cookies: Vec<str> = []
+    for h in reply.headers { if h.0 == "set-cookie" { cookies.push(h.1[0..h.1.find(";") ?? h.1.len()].clone()) } }
+    if reply.status >= 400 { p.fail("${name} could not sign in at ${path}: status ${reply.status}") }
+    if cookies.len() == 0 { p.fail("signing in at ${path} set no cookie for ${name}; use bloodtest.person with a token instead") }
+    person(name, [("Cookie", std.text.join(cookies, "; "))])
+}
+
+/// Sends a request as this person. Their headers take the place of the run's own of the same name.
+pub fn Page.request_as(mut p: Page, who: Person, method: str, path: str, body: str) -> Reply needs { Access } {
+    p.asked("${method} ${path} as ${who.name}", merged(p.setup.headers, who.headers), method, path, body)
+}
+
+/// Makes this person the one who uses the page: it starts empty, in a browser context of its own, as on their machine.
+pub fn Page.become(mut p: Page, who: Person) needs { Access } {
+    if !p.ok() { return }
+    p.end()
+    p.wearing = who.headers.clone()
+    p.note("become ${who.name}", 0, .None)
+}
+
+fn merged(base: Vec<(str, str)>, over: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for b in base { if !over.any({ o => o.0.lower() == b.0.lower() }) { out.push(b.clone()) } }
+    for o in over { out.push(o.clone()) }
+    out
+}
+
+/// A request that only some people may make.
+pub struct Permission { people: Vec<str>, method: str, path: str, body: str, kept: str }
+
+/// Only the people of these names may make this request. Everyone else in the check has to be refused.
+pub fn only(people: Vec<str>, method: str, path: str, body: str) -> Permission {
+    Permission { people: people.clone(), method: method.clone(), path: path.clone(), body: body.clone(), kept: "" }
+}
+
+/// What the request would change: read from this address as the first of those who may, it has to be the same after every refusal.
+pub fn Permission.keeps(r: Permission, path: str) -> Permission { Permission { kept: path.clone(), ..r.clone() } }
+
+/// Tries every request as every person and fails the test unless exactly the people a permission names get through. An
+/// answer below 300 is a yes; 401, 403, 404 or being sent elsewhere is a no; anything else, such as a server error, is neither
+/// and always a difference. Those who may not go first, so what they try finds nothing already done.
+pub fn Page.expect_access(mut p: Page, people: Vec<Person>, permissions: Vec<Permission>) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let found: Vec<Difference> = []
+    for r in permissions {
+        for name in r.people { if !people.any({ who => who.name == name }) { p.fail("${name} may ${r.method} ${r.path}, but is not one of the people checked") } }
+        let reader = people.find({ who => r.people.contains(who.name) })
+        for allowed in [false, true] {
+            for who in people {
+                if r.people.contains(who.name) != allowed { continue }
+                let before = p.kept_state(r, reader)
+                let status = p.request_as(who, r.method, r.path, r.body).status
+                if !p.ok() { return }
+                let got = if status >= 200 && status < 300 { "allowed" } else if status == 401 || status == 403 || status == 404 || status >= 300 && status < 400 { "refused" } else { "status ${status}" }
+                let wanted = if allowed { "allowed" } else { "refused" }
+                let what = "${r.method} ${r.path} as ${who.name}"
+                if got != wanted { found.push(Difference { record: what.clone(), column: "", wanted, got: if got == "allowed" || got == "refused" { "was ${got}" } else { "gave ${got}" } }) }
+                if !allowed && p.kept_state(r, reader) != before { found.push(Difference { record: what, column: "", wanted: "no change", got: "changed ${r.kept}" }) }
+            }
+        }
+    }
+    p.found("${counted(permissions.len(), "action")} by ${people.len()} people", started, found)
+}
+
+fn Page.kept_state(mut p: Page, r: Permission, reader: Option<Person>) -> str needs { Access } {
+    if r.kept.is_empty() { return "" }
+    match reader { .Some(who) => p.request_as(who, "GET", r.kept, "").body, .None => p.request("GET", r.kept, "").body }
+}
+
+/// Fails the test when `value` is in a text: a log, an export, another tenant's list. It is found in any case, and also
+/// escaped for an address or in base64 on its own. The message says where, and not what.
+pub fn Page.expect_no_trace(mut p: Page, text: str, value: str, place: str) needs { Access } {
+    if !p.ok() { return }
+    if value.trim().is_empty() { p.fail("there is no value to look for in ${place}"); return }
+    let started = std.perf.now_ns()
+    let found: Vec<Difference> = []
+    let all = text.lower()
+    let base64 = std.enc.base64_str(std.bytes.of_str(value), .Standard)
+    // The last characters of base64 depend on what follows the value.
+    let ways = [("as it is", value.lower()), ("escaped", escaped(value).lower()), ("in base64", if value.len() >= 6 { base64[0..value.len() / 3 * 4].lower() } else { value.lower() })]
+    for way in ways { if found.len() == 0 && all.contains(way.1) { found.push(Difference { record: place.clone(), column: "", wanted: "hidden", got: "shows the value ${way.0}" }) } }
+    p.found("expect no trace of a value in ${place}", started, found)
+}
+
+/// A text as it is written in an address.
+fn escaped(text: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(text) {
+        let plain = b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45 || b == 46 || b == 95 || b == 126
+        out.push(if plain { std.text.from_utf8_lossy([b]) } else { "%${std.enc.hex_str([b])}" })
+    }
+    out
+}

@@ -1,0 +1,326 @@
+/// Neighbouring systems that a test stands in for: they answer late, twice, wrongly or not at all, as the test says,
+/// and keep what they were sent.
+///
+/// A stand-in is this program started once more, on loopback. It reads what to answer from a file its test writes,
+/// and writes what it was sent to another. It ends with its test, or with the run if the test's program is stopped.
+namespace bloodtest
+
+/// The longest a stand-in runs, whatever happens to those who should end it.
+const LONGEST_NS: u64 = 7_200_000_000_000
+
+/// How often a stand-in looks whether its run is still there.
+const STILL_THERE_NS: u64 = 250_000_000
+
+/// A stand-in as a test holds it. `url` is where it listens.
+pub struct StandIn { pub url: str, folder: str }
+
+/// What a stand-in answers.
+pub struct Answer { status: u16, kind: str, body: str, after_ms: u64, never: bool }
+
+/// An answer with a JSON body.
+pub fn answer(status: u16, body: str) -> Answer { Answer { status, kind: "application/json", body: body.clone(), after_ms: 0, never: false } }
+
+/// The same answer, `ms` later.
+pub fn Answer.after(a: Answer, ms: u64) -> Answer { Answer { after_ms: ms, ..a.clone() } }
+
+/// Takes the request and never answers it.
+pub fn no_answer() -> Answer { Answer { never: true, ..answer(0, "") } }
+
+/// A request a stand-in was sent.
+pub struct Received { pub method: str, pub path: str, pub body: str, headers: str }
+
+/// A header's value, whatever its case, empty when there is none.
+pub fn Received.header(r: Received, name: str) -> str { json_text(r.headers, name.lower()) ?? "" }
+
+/// The value at a dotted path of the request's JSON, empty when there is none.
+pub fn Received.field(r: Received, path: str) -> str { json_at(r.body, path) ?? "" }
+
+/// A stand-in that is running for this test, with what it answers.
+struct Standing { child: std.sys.IoChild, name: str, folder: str, rules: Vec<(str, str)> }
+
+/// Starts a stand-in for a system, on any free port. Tell the system under test its `url`.
+pub fn Page.stand_in(mut p: Page, name: str) -> StandIn needs { Access } { p.stand_in_on(name, 0) }
+
+/// Starts a stand-in on a port the system under test is already set up for.
+pub fn Page.stand_in_on(mut p: Page, name: str, port: u16) -> StandIn needs { Access } {
+    let nothing = StandIn { url: "", folder: "" }
+    if !p.ok() { return nothing }
+    let started = std.perf.now_ns()
+    let until = p.until
+    let folder = "${p.setup.claims}/stand-in-${std.enc.hex_str(std.sys.Random.bytes(8) ?? [])}"
+    let result: Result<StandIn, Fault> = try {
+        let child = start_stand_in(folder, port)?
+        p.standing.push(Standing { child, name: name.clone(), folder: folder.clone(), rules: [] })
+        let at = ""
+        while at.is_empty() {
+            at = read_or_empty("${folder}/port")
+            if at.is_empty() {
+                if std.sys.Clock.now() >= until { fail Fault.new("the stand-in for ${name} did not start in time") }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+        if at == "taken" { fail Fault.new("the stand-in for ${name} cannot listen on port ${port}: something else does") }
+        .Ok(StandIn { url: "http://127.0.0.1:${at}", folder })
+    } catch { f => .Err(f) }
+    p.settle<StandIn>("stand in for ${name}", started, result) ?? nothing
+}
+
+fn start_stand_in(folder: str, port: u16) -> std.sys.IoChild needs { Access } fails { Fault } {
+    try { std.sys.Fs.create_dir_mode(folder, 448)? } catch { std.sys.IoError { kind, .. } => fail Fault.new("no folder for a stand-in: ${kind}") }
+    let cmd = std.sys.command(match std.sys.Env.arg0_bytes() { .Some(name) => std.text.from_utf8_lossy(name), .None => "" })
+    for a in ["--stand-in", folder.clone(), "--stand-in-port", "${port}"] { std.sys.arg(mut cmd, a) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { kind, .. } => fail Fault.new("a stand-in could not start: ${kind}") }
+}
+
+/// Says what a stand-in answers to a method and path: the answers in turn, and the last one from then on. A path that
+/// ends in `*` stands for all that start so, and the query is left out. What nothing is said about is answered 404.
+pub fn Page.when(mut p: Page, s: StandIn, method: str, path: str, answers: Vec<Answer>) needs { Access } {
+    if !p.ok() { return }
+    if answers.len() == 0 { p.fail("${method} ${path} needs an answer"); return }
+    let said: Vec<str> = []
+    for a in answers { said.push("{\"status\":${a.status},\"kind\":${quoted(a.kind)},\"body\":${quoted(a.body)},\"after\":${a.after_ms},\"never\":${if a.never { "1" } else { "0" }}}") }
+    let name = "${method} ${path}"
+    let rule = "{\"on\":${quoted(name)},\"answers\":[${std.text.join(said, ",")}]}"
+    let ready = false
+    for i in 0..p.standing.len() {
+        if p.standing[i].folder != s.folder { continue }
+        let rules: Vec<(str, str)> = []
+        for r in p.standing[i].rules { if r.0 != name { rules.push(r.clone()) } }
+        rules.push((name.clone(), rule.clone()))
+        let lines: Vec<str> = []
+        for r in rules { lines.push(r.1.clone()) }
+        ready = put_whole("${s.folder}/answers", "[${std.text.join(lines, ",")}]")
+        p.standing[i].rules = rules
+    }
+    if !ready { p.fail("what the stand-in answers to ${name} could not be set") }
+}
+
+/// Puts a file in place whole, as another program may read it at any moment.
+fn put_whole(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text("${path}.new", text)?
+        std.sys.Fs.rename("${path}.new", path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// What a stand-in was sent with this method and path so far, in order.
+pub fn Page.received(mut p: Page, s: StandIn, method: str, path: str) -> Vec<Received> needs { Access } {
+    let out: Vec<Received> = []
+    if !p.ok() { return out }
+    for line in whole_lines(read_or_empty("${s.folder}/received")) {
+        let got = Received { method: json_text(line, "method") ?? "", path: json_text(line, "path") ?? "", body: json_text(line, "body") ?? "", headers: json_part(line, "headers") ?? "{}" }
+        if goes_with("${method} ${path}", got.method, got.path) { out.push(got) }
+    }
+    out
+}
+
+/// Waits until a stand-in was sent this `n` times, and fails the test when it is more often. Nobody can say that no
+/// more will come: ask once the system under test has said it is done.
+pub fn Page.expect_received(mut p: Page, s: StandIn, method: str, path: str, n: u64) -> Vec<Received> needs { Access } {
+    if !p.ok() { return [] }
+    let started = std.perf.now_ns()
+    let until = std.sys.Clock.now() + p.setup.expect_ms * 1_000_000
+    let got = p.received(s, method, path)
+    while got.len() < n && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(5))
+        got = p.received(s, method, path)
+    }
+    let title = "expect ${method} ${path} ${counted(n, "time")}"
+    let result: Result<(), Fault> = if got.len() == n { .Ok(()) } else { .Err(Fault { message: "it came ${counted(got.len(), "time")}", expected: .Some("${n}"), actual: .Some("${got.len()}") }) }
+    let _ = p.settle<()>(title, started, result)
+    got
+}
+
+/// Ends the test's stand-ins, once what they were sent is among its evidence.
+fn Page.end_stand_ins(mut p: Page) needs { Access } {
+    let ending: Vec<Standing> = []
+    std.mem.swap(mut ending, mut p.standing)
+    for s in move ending {
+        let Standing { child, name, folder, .. } = s
+        for line in whole_lines(read_or_empty("${folder}/received")) { p.saw_received(name, line) }
+        child.abort()
+        clear_away(folder)
+    }
+}
+
+fn Page.saw_received(mut p: Page, name: str, line: str) {
+    if !p.record.on() { return }
+    let secrets = p.setup.secrets.clone()
+    let url = "${name}${json_text(line, "path") ?? ""}"
+    let request = "{\"method\":${quoted(json_text(line, "method") ?? "")},\"url\":${quoted(masked(url, secrets))},\"headers\":${masked(json_part(line, "headers") ?? "{}", secrets)},\"body\":${quoted(clipped(masked(json_text(line, "body") ?? "", secrets)))}}"
+    let said = "{\"status\":${json_number(line, "status")},\"headers\":{\"content-type\":${quoted(json_text(line, "kind") ?? "")}},\"body\":${quoted(clipped(masked(json_text(line, "answer") ?? "", secrets)))}}"
+    let at = json_number(line, "at")
+    p.record.call_at("stand-in", masked("${json_text(line, "method") ?? ""} ${url}", secrets), if at > p.record.began { (at - p.record.began) / 1_000_000 } else { 0 }, json_number(line, "after"), request, said)
+}
+
+/// The lines of a file that another program may be adding to: only those it has finished.
+fn whole_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.lines(text) { if line.starts_with("{") && line.ends_with("}") { out.push(line.clone()) } }
+    out
+}
+
+/// Whether "POST /charges" or "GET /orders/*" covers a request. The query counts only where the rule has one.
+fn goes_with(rule: str, method: str, path: str) -> bool {
+    let bare = if rule.contains("?") { path.clone() } else { path[0..path.find("?") ?? path.len()].clone() }
+    let got = "${method} ${bare}"
+    if rule.ends_with("*") { got.starts_with(rule[0..rule.len() - 1]) } else { got == rule }
+}
+
+// The stand-in's own side.
+
+/// A request that has come in whole.
+struct Asked { method: str, path: str, headers: str, body: str }
+
+/// A caller on the line: what it has said so far, and the answer it is waiting for from `due` on.
+struct Caller { line: std.os.Fd, said: std.bytes.Bytes, heard: bool, due: u64, never: bool, answer: str }
+
+/// Stands in until its folder is gone, and returns the program's exit code.
+fn serve_stand_in(folder: str, port: u16) -> u8 needs { Access } {
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => {
+        let _ = put_whole("${folder}/port", "taken")
+        return 1
+    } }
+    let at = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        std.sys.Net.local_port(listener)?
+    } catch { std.sys.IoError { .. } => 0u16 }
+    let _ = put_whole("${folder}/port", if at == 0 { "taken" } else { "${at}" })
+    let turns = std.Map.new<str, u64>()
+    let callers: Vec<Caller> = []
+    let ends = std.sys.Clock.now() + LONGEST_NS
+    let look = 0u64
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= look {
+            if now >= ends || !(try { std.sys.Fs.exists(folder)? } catch { std.sys.IoError { .. } => false }) { break }
+            look = now + STILL_THERE_NS
+        }
+        let more = true
+        while more {
+            try {
+                let line = std.sys.Net.accept_nonblocking(listener)?
+                callers.push(Caller { line, said: std.bytes.Bytes.new(), heard: false, due: 0, never: false, answer: "" })
+                std.sys.Net.set_nonblocking(callers[callers.len() - 1].line, true)?
+            } catch { std.sys.IoError { .. } => { more = false } }
+        }
+        let staying: Vec<Caller> = []
+        for one in move callers {
+            let c = one
+            if attend(mut c, mut turns, folder) { staying.push(c) } else {
+                let Caller { line, .. } = c
+                std.sys.Net.close_quiet(line)
+            }
+        }
+        callers = staying
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    for one in move callers {
+        let Caller { line, .. } = one
+        std.sys.Net.close_quiet(line)
+    }
+    std.sys.Net.close_quiet(listener)
+    0
+}
+
+/// Looks after one caller for a moment: takes in what it says, and answers it when that is due. Says whether it stays.
+fn attend(mut c: Caller, mut turns: std.Map<str, u64>, folder: str) -> bool needs { Access } {
+    let gone = try { std.sys.Net.recv_upto(c.line, mut c.said, 65_536)? == 0 } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false
+        std.sys.IoError { .. } => true
+    }
+    if !c.heard && asked(c.said) is .Some(a) {
+        c.heard = true
+        let said = answer_to(a, mut turns, read_or_empty("${folder}/answers"))
+        c.never = said.never
+        c.due = std.sys.Clock.now() + said.after_ms * 1_000_000
+        c.answer = "HTTP/1.1 ${said.status} Stand-in\r\ncontent-type: ${said.kind}\r\ncontent-length: ${said.body.len()}\r\nconnection: close\r\n\r\n${if a.method == "HEAD" { "" } else { said.body }}"
+        add_line("${folder}/received", "{\"at\":${std.perf.now_ns()},\"method\":${quoted(a.method)},\"path\":${quoted(a.path)},\"headers\":${a.headers},\"body\":${quoted(a.body)},\"status\":${said.status},\"kind\":${quoted(said.kind)},\"after\":${said.after_ms},\"answer\":${quoted(said.body)}}")
+    }
+    if gone { return false }
+    if !c.heard || c.never || std.sys.Clock.now() < c.due { return true }
+    try {
+        std.sys.Net.set_nonblocking(c.line, false)?
+        std.sys.Net.send(c.line, std.bytes.of_str(c.answer))?
+    } catch { std.sys.IoError { .. } => {} }
+    false
+}
+
+/// The answer whose turn it is.
+fn answer_to(a: Asked, mut turns: std.Map<str, u64>, rules: str) -> Answer {
+    let i = 0u64
+    while json_item(rules, "${i}") is .Some(rule) {
+        i += 1
+        let on = json_text(rule, "on") ?? ""
+        if !goes_with(on, a.method, a.path) { continue }
+        let turn = turns.lookup(on) ?? 0
+        turns.insert(on, turn + 1)
+        let answers = json_part(rule, "answers") ?? "[]"
+        let last = turn
+        while json_item(answers, "${last}") is .None { if last == 0 { break }; last -= 1 }
+        let said = json_item(answers, "${last}") ?? "{}"
+        return Answer { status: json_number(said, "status").to_u16(), kind: json_text(said, "kind") ?? "", body: json_text(said, "body") ?? "", after_ms: json_number(said, "after"), never: json_number(said, "never") == 1 }
+    }
+    answer(404, "{\"error\":\"the stand-in was not told what to answer to this\"}")
+}
+
+fn add_line(path: str, line: str) needs { Access } {
+    try {
+        let file = std.sys.Fs.open(path, .Append)?
+        defer { let _ = try { std.sys.Fs.close(file)?; true } catch { _ => false } }
+        std.sys.Fs.write_all(file, std.bytes.of_str("${line}\n"))?
+    } catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("a stand-in could not write down what it was sent: ${kind}") }
+}
+
+/// The request in what a caller has said, once it is all there. Its header names are in lower case.
+fn asked(said: std.bytes.Bytes) -> Option<Asked> {
+    let text = std.text.from_utf8_lossy(said)
+    let end = text.find("\r\n\r\n") ?? return .None
+    let lines = std.text.lines(text[0..end])
+    let first = lines[0].split(" ")
+    if first.len() < 2 { return .None }
+    let length = 0u64
+    let chunked = false
+    let headers: Vec<str> = []
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") ?? continue
+        let name = lines[i][0..colon].lower()
+        let value = lines[i][colon + 1..].trim().clone()
+        if name == "content-length" { length = std.text.parse_u64(value) ?? 0 }
+        if name == "transfer-encoding" { chunked = value.contains("chunked") }
+        headers.push("${quoted(name)}:${quoted(value)}")
+    }
+    let rest = text[end + 4..].clone()
+    let body = if chunked { unchunked(rest)? } else {
+        if said.len() < end + 4 + length { return .None }
+        rest
+    }
+    .Some(Asked { method: first[0].clone(), path: first[1].clone(), headers: "{${std.text.join(headers, ",")}}", body })
+}
+
+/// A body that came in chunks, once its last one is there.
+fn unchunked(text: str) -> Option<str> {
+    let out = ""
+    let at = 0u64
+    loop {
+        let line = text[at..].find("\r\n") ?? return .None
+        let size = hex_number(text[at..at + line])
+        at += line + 2
+        if size == 0 { return .Some(out) }
+        if text.len() < at + size + 2 { return .None }
+        out = "${out}${text[at..at + size]}"
+        at += size + 2
+    }
+}
+
+fn hex_number(text: str) -> u64 {
+    let n = 0u64
+    for b in std.bytes.of_str(text.trim()) {
+        let digit = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 { b - 55 } else { return n }
+        if n > 0xffff_ffff { return n }
+        n = n * 16 + digit.to_u64()
+    }
+    n
+}

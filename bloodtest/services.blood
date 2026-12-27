@@ -1,0 +1,137 @@
+/// Programs that keep running while a test goes on: the system under test itself, started, stopped and killed.
+namespace bloodtest
+
+const TERM: i32 = 15
+
+/// A program that is running for this test.
+pub struct Service { number: u64, pub name: str }
+
+/// One of this test's running programs.
+struct Serving { number: u64, command: str, began: u64, program: Started }
+
+/// Starts a program and lets it run until the test stops it or ends. `["env", "PORT=4010", "node", "server.mjs"]` gives it
+/// variables of its own.
+pub fn Page.start(mut p: Page, args: Vec<str>) -> Service needs { Access } {
+    let nothing = Service { number: 0, name: "" }
+    if !p.ok() { return nothing }
+    let started = std.perf.now_ns()
+    let command = std.text.join(args, " ")
+    p.services_started += 1
+    let number = p.services_started
+    let claims = p.setup.claims.clone()
+    let result: Result<Service, Fault> = try {
+        p.serving.push(Serving { number, command: command.clone(), began: started, program: start(claims, "", args)? })
+        .Ok(Service { number, name: command.clone() })
+    } catch { f => .Err(f) }
+    p.settle<Service>("start ${command}", started, result) ?? nothing
+}
+
+/// Asks a program to stop, as a deployment does, and waits until it has. Its exit code says whether it stopped as it should.
+pub fn Page.stop(mut p: Page, s: Service) -> Ran needs { Access } { p.part_with(s, "stop", TERM) }
+
+/// Ends a program at once, as a crash or a power cut does.
+pub fn Page.kill(mut p: Page, s: Service) -> Ran needs { Access } { p.part_with(s, "kill", 9) }
+
+/// Waits for a program to end by itself.
+pub fn Page.wait_for(mut p: Page, s: Service) -> Ran needs { Access } { p.part_with(s, "wait for", 0) }
+
+fn Page.part_with(mut p: Page, s: Service, verb: str, signal: i32) -> Ran needs { Access } {
+    let nothing = Ran { code: 0, out: "", err: "" }
+    if !p.ok() { return nothing }
+    let started = std.perf.now_ns()
+    let until = p.until
+    let title = "${verb} ${s.name}"
+    let all: Vec<Serving> = []
+    std.mem.swap(mut all, mut p.serving)
+    let result: Result<Ran, Fault> = .Err(Fault.new("it was already stopped"))
+    for one in move all {
+        if one.number != s.number { p.serving.push(one); continue }
+        let Serving { command, began, program, .. } = one
+        if signal > 0 { let _ = try { std.sys.Process.kill(program.child.pid().to_u64(), signal)?; true } catch { _ => false } }
+        result = try { .Ok(finish(move program, until)?) } catch { f => .Err(f) }
+        if result is .Ok(ran) { p.saw_run("program", command, began, ran) }
+    }
+    p.settle<Ran>(title, started, result) ?? nothing
+}
+
+/// What a program has printed so far, errors after the rest.
+pub fn Page.printed(p: Page, s: Service) -> str needs { Access } {
+    for one in p.serving { if one.number == s.number { return "${read_or_empty("${one.program.notes}/out")}${read_or_empty("${one.program.notes}/err")}" } }
+    ""
+}
+
+/// Ends what is still running when the test does.
+fn Page.end_services(mut p: Page) needs { Access } {
+    let all: Vec<Serving> = []
+    std.mem.swap(mut all, mut p.serving)
+    for one in move all {
+        let Serving { command, began, program, .. } = one
+        let _ = try { std.sys.Process.kill(program.child.pid().to_u64(), 9)?; true } catch { _ => false }
+        let ran = try { finish(move program, std.sys.Clock.now() + 2_000_000_000)? } catch { Fault { .. } => continue }
+        p.saw_run("program", command, began, Ran { code: 0, ..ran })
+    }
+}
+
+/// A port nobody listens on, for a program this test starts.
+pub fn Page.free_port(mut p: Page) -> u16 needs { Access } {
+    if !p.ok() { return 0 }
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(listener) }
+        std.sys.Net.local_port(listener)?
+    } catch { std.sys.IoError { kind, .. } => { p.fail("no port is free: ${kind}"); 0u16 } }
+}
+
+/// Waits until an address answers with anything below 500: a service has started, or is itself again.
+pub fn Page.expect_up(mut p: Page, path: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let until = std.num.min(p.until, std.sys.Clock.now() + p.setup.timeout_ms * 1_000_000)
+    let relay = relay_address()
+    let url = p.address(path)
+    let headers = p.setup.headers.clone()
+    let last = "no answer"
+    let up = false
+    while !up {
+        let reply = try { exchange(relay, "GET", url, "", headers, 1_000)? } catch { Fault { message, .. } => Reply { status: 0, body: message } }
+        up = reply.status > 0 && reply.status < 500
+        if !up {
+            last = if reply.status == 0 { reply.body } else { "status ${reply.status}" }
+            if std.sys.Clock.now() >= until { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    let result: Result<(), Fault> = if up { .Ok(()) } else { .Err(Fault.new("it did not answer in time: ${last}")) }
+    let _ = p.settle<()>("expect ${path} to be up", started, result)
+}
+
+/// Waits until `seen` says that something is so, for as long as an expectation may take. A look that fails counts as not yet.
+pub fn Page.expect_soon(mut p: Page, what: str, seen: (mut Page) -> bool) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let until = std.sys.Clock.now() + p.setup.expect_ms * 1_000_000
+    let last = ""
+    loop {
+        let there = seen(mut p)
+        if p.ok() && there { break }
+        if p.fault is .Some(f) { last = f.message.clone() }
+        p.fault = .None
+        if std.sys.Clock.now() >= until {
+            let why = if last.is_empty() { "" } else { " (last look: ${last})" }
+            let _ = p.settle<()>("expect ${what}", started, .Err(Fault.new("it did not come within ${p.setup.expect_ms} ms${why}")))
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let _ = p.settle<()>("expect ${what}", started, .Ok(()))
+}
+
+/// An empty folder for this test's files, which goes when the run ends.
+pub fn Page.folder(mut p: Page) -> str needs { Access } {
+    if !p.ok() { return "" }
+    let path = "${p.setup.claims}/files-${std.enc.hex_str(std.sys.Random.bytes(8) ?? [])}"
+    try {
+        std.sys.Fs.create_dir_mode(path, 448)?
+        path
+    } catch { std.sys.IoError { kind, .. } => { p.fail("a folder could not be made: ${kind}"); "" } }
+}

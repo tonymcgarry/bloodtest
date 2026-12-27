@@ -20,7 +20,11 @@ fn spec_json(o: Outcome) -> str {
     let line = o.line.clone()
     let error = match json_text(line, "error") { .Some(why) => ",\"error\":{\"message\":${quoted(why)}}", .None => "" }
     let shot = json_text(line, "shot") ?? ""
-    let attached = if shot.is_empty() { "" } else { "{\"name\":\"screenshot\",\"contentType\":\"image/png\",\"path\":${quoted(shot)}}" }
+    let files: Vec<str> = []
+    if !shot.is_empty() { files.push("{\"name\":\"screenshot\",\"contentType\":\"image/png\",\"path\":${quoted(shot)}}") }
+    let evidence = json_text(line, "evidence") ?? ""
+    if !evidence.is_empty() { files.push("{\"name\":\"evidence\",\"contentType\":\"application/json\",\"path\":${quoted(evidence)}}") }
+    let attached = std.text.join(files, ",")
     let verdict = match o.status { "passed" => "expected", "skipped" => "skipped", _ => "unexpected" }
     let told = if o.note.is_empty() { json_text(line, "reason") ?? "" } else { o.note.clone() }
     let notes = if told.is_empty() { "" } else { "{\"type\":\"${if o.note.is_empty() { "skip" } else { "browser" }}\",\"description\":${quoted(told)}}" }
@@ -29,9 +33,9 @@ fn spec_json(o: Outcome) -> str {
 }
 
 /// Prints how the run went and returns the program's exit code.
-fn summary(outcomes: Vec<Outcome>, faults: Vec<str>, ms: u64) -> u8 needs { std.sys.Stdio } {
+fn summary(outcomes: Vec<Outcome>, faults: Vec<str>, ms: u64, most: u64) -> u8 needs { std.sys.Stdio } {
     for f in faults { std.sys.Stdio.eprintln(f) }
     let failed = tally(outcomes, "failed")
-    std.sys.Stdio.eprintln("${tally(outcomes, "passed")} passed, ${failed} failed, ${tally(outcomes, "skipped")} skipped in ${ms} ms")
+    std.sys.Stdio.eprintln("${tally(outcomes, "passed")} passed, ${failed} failed, ${tally(outcomes, "skipped")} skipped in ${ms} ms, up to ${most} at once")
     if faults.len() > 0 { 2 } else if failed > 0 { 1 } else { 0 }
 }

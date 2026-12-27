@@ -1,0 +1,110 @@
+/// Questions to a database, asked through its own command line client.
+///
+/// `BLOODTEST_DB` holds the client and its arguments as a JSON list, and the statement is added at the end:
+/// `["psql", "--csv", "-c"]`, `["sqlite3", "-json", "shop.db"]` or `["mysql", "--batch", "-e"]`. The client reads
+/// its password where it always does, such as `PGPASSWORD`, so none is ever on a command line.
+namespace bloodtest
+
+/// One row of an answer: its columns by name.
+pub struct DataRow { pub cells: Vec<(str, str)> }
+
+/// The value of a column, empty when there is no such column. A missing value (NULL) is empty too.
+pub fn DataRow.get(r: DataRow, column: str) -> str {
+    for c in r.cells { if c.0 == column { return c.1.clone() } }
+    ""
+}
+
+/// Runs one SQL statement and gives the rows it answers. A statement the database refuses fails the test.
+pub fn Page.query(mut p: Page, sql: str) -> Vec<DataRow> needs { Access } {
+    if !p.ok() { return [] }
+    let started = std.perf.now_ns()
+    let until = p.until
+    let claims = p.setup.claims.clone()
+    let title = "query ${last_lines(sql, 3)}"
+    let args = list_from(std.sys.Env.var("BLOODTEST_DB") ?? "")
+    args.push(sql.clone())
+    let result: Result<Vec<DataRow>, Fault> = try {
+        if args.len() < 2 { fail Fault.new("no database is set up: BLOODTEST_DB names its client") }
+        let ran = launch(claims, "", args, until)?
+        p.saw_run("db", sql, started, ran)
+        if ran.code != 0 { fail Fault.new("the database client ended with ${ran.code}: ${last_lines(if ran.err.is_empty() { ran.out } else { ran.err }, 4)}") }
+        .Ok(rows_in(ran.out)?)
+    } catch { f => .Err(f) }
+    p.settle<Vec<DataRow>>(title, started, result) ?? []
+}
+
+/// Runs statements at the same time, each in a session of its own, and gives what the client made of each: `code` is 0
+/// for one the database took. Two that want the same thing show what the database itself holds to.
+pub fn Page.query_together(mut p: Page, statements: Vec<str>) -> Vec<Ran> needs { Access } {
+    let client = list_from(std.sys.Env.var("BLOODTEST_DB") ?? "")
+    if client.is_empty() {
+        p.fail("no database is set up: BLOODTEST_DB names its client")
+        return []
+    }
+    let programs: Vec<Vec<str>> = []
+    for sql in statements {
+        let args = client.clone()
+        args.push(sql.clone())
+        programs.push(args)
+    }
+    p.together("db", "query", programs)
+}
+
+/// The rows a client printed: a JSON list of objects, or columns under their names, parted by commas or tabs.
+fn rows_in(text: str) -> Vec<DataRow> fails { Fault } {
+    let rows: Vec<DataRow> = []
+    let body = text.trim()
+    if body.is_empty() { return rows }
+    if body.starts_with("[") {
+        let at = std.json.Cursor.new(std.bytes.of_str(body))
+        try {
+            while at.next_elem()? is .Some(item) {
+                let row = item.clone()
+                let cells: Vec<(str, str)> = []
+                while row.next_field()? is .Some(field) {
+                    let raw = std.text.from_utf8_lossy(field.value.raw()?)
+                    cells.push((std.text.from_utf8_lossy(field.key_raw), if raw == "null" { "" } else { json_plain(raw) }))
+                }
+                rows.push(DataRow { cells })
+            }
+        } catch { std.json.Bad { .. } => fail Fault.new("the database client printed JSON that cannot be read") }
+        return rows
+    }
+    let lines = delimited(body, if (body.find("\t") ?? body.len()) < (body.find("\n") ?? body.len()) { 9 } else { 44 })
+    for i in 1..lines.len() {
+        let cells: Vec<(str, str)> = []
+        for c in 0..lines[0].len() { cells.push((lines[0][c].clone(), if c < lines[i].len() { lines[i][c].clone() } else { "" })) }
+        rows.push(DataRow { cells })
+    }
+    rows
+}
+
+/// Text parted into lines of fields. A quoted field may hold the delimiter, line ends and doubled quotes.
+fn delimited(text: str, delimiter: u8) -> Vec<Vec<str>> {
+    let bytes = std.bytes.of_str(text)
+    let lines: Vec<Vec<str>> = []
+    let line: Vec<str> = []
+    let field: Vec<u8> = []
+    let quoted_field = false
+    let at: u64 = 0
+    while at < bytes.len() {
+        let b = bytes[at]
+        at += 1
+        if quoted_field {
+            if b != 34 { field.push(b); continue }
+            if at < bytes.len() && bytes[at] == 34 { field.push(34); at += 1 } else { quoted_field = false }
+            continue
+        }
+        if b == 34 && field.len() == 0 && delimiter == 44 { quoted_field = true; continue }
+        if b == delimiter || b == 10 {
+            line.push(std.text.from_utf8_lossy(field))
+            field.clear()
+            if b == 10 { lines.push(line.clone()); line.clear() }
+            continue
+        }
+        if b != 13 { field.push(b) }
+    }
+    line.push(std.text.from_utf8_lossy(field))
+    lines.push(line)
+    lines
+}

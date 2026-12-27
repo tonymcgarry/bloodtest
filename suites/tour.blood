@@ -1,0 +1,84 @@
+/// A tour of what a test can do beyond a page and a call, run by `test/selftest.mjs` against the page and the shop it serves.
+namespace suites.tour
+
+pub fn main() -> u8 {
+    provide { bloodtest.Host } {
+        bloodtest.run() { t =>
+            t.test("sells a last seat once, however many ask at the same moment") { page =>
+                let sold = 0u64
+                for answer in page.at_once(40, "POST", "/seat", "{}") { if answer.status == 201 { sold += 1 } }
+                page.equal(sold, 1u64, "seats sold")
+            }
+            t.test("answers a steady load in time") { page =>
+                let load = page.load_at("GET", "/api/rate", "", [bloodtest.steady(40, 1)])
+                page.expect_failures_under(load, 1)
+                page.expect_within(load, 95, 300)
+            }
+            t.test("adds up a report from its rows") { page =>
+                let orders = page.rows("id,month,amount\n1,May,10.10\n2,May,0.20\n3,June,5")
+                page.expect_unique(orders, ["id"])
+                page.expect_same_rows(page.rows("month,amount\nJune,5.00\nMay,10.30"), page.totals(orders, ["month"], "amount"), bloodtest.Matching { key: ["month"], within: [("amount", "0")], ignore: [] })
+            }
+            t.test("asks the bank again when it does not answer") { page =>
+                let bank = page.stand_in("the bank")
+                page.when(bank, "POST", "/charges", [bloodtest.answer(503, "{}"), bloodtest.answer(200, "{\"paid\":true}")])
+                page.equal(page.request("POST", "/pay", "{\"bank\":\"${bank.url}\"}").field("paid"), "true", "the payment")
+                let _ = page.expect_received(bank, "POST", "/charges", 2)
+            }
+            t.test("lets only the owner read an invoice") { page =>
+                let people: Vec<bloodtest.Person> = [bloodtest.person("ada", [("x-person", "ada")]), bloodtest.person("ravi", [("x-person", "ravi")])]
+                page.expect_access(people, [bloodtest.only(["ada"], "GET", "/invoices/1", "")])
+            }
+            t.test("splits any amount without losing a cent") { page =>
+                page.for_all("the parts add up", 60) { p, gen =>
+                    let cents = gen.whole(0, 100_000)
+                    p.equal(p.request("GET", "/split/${cents}", "").field("sum"), "${cents}", "the sum of the parts")
+                }
+            }
+            t.test("[fails] a broken rule comes down to the smallest case") { page =>
+                page.for_all("every number is under 700", 200) { p, gen => p.check(gen.whole(0, 5_000) < 700, "it is not") }
+            }
+            t.test("starts a program and stops it") { page =>
+                let clock = page.start(["sh", "-c", "echo ready; exec sleep 60"])
+                page.expect_soon("it to be ready") { p => p.printed(clock).contains("ready") }
+                let _ = page.stop(clock)
+            }
+            t.test("speaks German on a phone in Tokyo, with the clock moved on") { page =>
+                page.use_device(bloodtest.phone())
+                page.use_locale("de-DE")
+                page.use_time_zone("Asia/Tokyo")
+                page.set_clock("2026-05-01T09:00:00Z")
+                page.goto("/conditions")
+                page.expect_exact_text(bloodtest.css("#now"), "1.5.2026, 18:00:00 1.234,5")
+                page.tap(bloodtest.role("button", "Wait"))
+                page.move_clock(60_000)
+                page.expect_exact_text(bloodtest.css("#waited"), "a minute later")
+            }
+            t.test("sends what was written offline once it is online") { page =>
+                page.goto("/conditions")
+                page.go_offline()
+                page.click(bloodtest.role("button", "Send"))
+                page.expect_exact_text(bloodtest.css("#sent"), "waiting")
+                page.go_online()
+                page.expect_exact_text(bloodtest.css("#sent"), "sent")
+            }
+            t.test("can be used by everyone, as far as rules tell") { page =>
+                page.goto("/conditions")
+                page.expect_accessible()
+                page.expect_layout_fits()
+            }
+            t.test("[fails] rules find what keeps people out") { page =>
+                page.goto("/barriers")
+                page.expect_accessible()
+            }
+            t.test("[fails] a picture shows what moved") { page =>
+                page.goto("/conditions?moved")
+                page.expect_looks_like("${std.sys.Env.var("PICTURES") ?? "."}/conditions.png", 0.1)
+            }
+            t.test("looks as it did") { page =>
+                page.goto("/conditions")
+                page.expect_looks_like("${std.sys.Env.var("PICTURES") ?? "."}/conditions.png", 0.0)
+            }
+        }
+    }
+}
