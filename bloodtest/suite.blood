@@ -23,6 +23,12 @@ struct Options {
     base_url: str,
     @cli.Command(help: "Run only tests whose title holds this text", default: "")
     grep: str,
+    @cli.Command(help: "Run only tests affected by changes since the last successful regression run")
+    regression: bool,
+    @cli.Command(help: "Compare with this Git revision instead of the local baseline", value_name: "REF")
+    since: Option<str>,
+    @cli.Command(long: "regression-root", help: "Top level of the Git project being tested", default: ".")
+    regression_root: str,
     @cli.Command(help: "Tests at once: as many as the machine has room for when 0", default: "0")
     workers: u64,
     @cli.Command(help: "Run one part of the suite, such as 2/3, to split it across machines", default: "")
@@ -63,6 +69,8 @@ pub linear struct Suite {
     page: Page,
     seen: u64,
     picked: u64,
+    catalog: Vec<Declaration>,
+    selection: Vec<Choice>,
 }
 
 /// Runs a suite and returns the program's exit code: 0 when every test passed, 1 when one failed, 2
@@ -75,7 +83,13 @@ pub fn run(body: (mut Suite) -> ()) -> u8 needs { RunnerAccess } {
             std.sys.Stdio.eprintln("--shard takes a part and a number of parts, such as 2/3")
             return 2
         }
-        return run_all(options)
+        if !options.regression {
+            if options.since is .Some(_) || options.regression_root != "." {
+                std.sys.Stdio.eprintln("--since and --regression-root require --regression")
+                return 2
+            }
+            return run_all(options, [])
+        }
     }
     let setup = Setup {
         base: options.base_url.clone(),
@@ -85,14 +99,20 @@ pub fn run(body: (mut Suite) -> ()) -> u8 needs { RunnerAccess } {
         width: options.width,
         height: options.height,
         live: options.live,
+        regression: options.regression,
         evidence: match options.evidence { .Some(folder) => folder.clone(), .None => "" },
         claims: options.claims.clone(),
         secrets: list_from(std.sys.Env.var("BLOODTEST_SECRETS") ?? ""),
     }
-    let suite = Suite { options, page: Page.new(setup), seen: 0, picked: 0 }
+    let selection: Vec<Choice> = []
+    if options.regression && !options.claims.is_empty() {
+        selection = std.json.decode<Vec<Choice>>(read_or_empty("${options.claims}/../workers.json")) ?? return 2
+    }
+    let suite = Suite { options, page: Page.new(setup), seen: 0, picked: 0, catalog: [], selection }
     body(mut suite)
-    let Suite { page, .. } = suite
+    let Suite { page, options, catalog, .. } = suite
     page.close()
+    if options.claims.is_empty() { return run_all(options, catalog) }
     0
 }
 
@@ -117,7 +137,12 @@ fn list_from(json: str) -> Vec<str> {
 
 /// States a test. Its body gets a page nothing else has touched.
 pub fn Suite.test(mut s: Suite, title: str, body: (mut Page) -> ()) needs { Access } {
-    if !s.mine(title) { return }
+    s.test_for(title, [], body)
+}
+
+/// States a test and the project files or directories (ending in /) that can affect it.
+pub fn Suite.test_for(mut s: Suite, title: str, paths: Vec<str>, body: (mut Page) -> ()) needs { Access } {
+    if !s.mine(title, paths) { return }
     let index = s.seen - 1
     say_worker("{\"kind\":\"begin\",\"index\":${index},\"title\":${quoted(title)}}")
     let started = std.perf.now_ns()
@@ -127,26 +152,37 @@ pub fn Suite.test(mut s: Suite, title: str, body: (mut Page) -> ()) needs { Acce
     let ms = (std.perf.now_ns() - started) / 1_000_000
     let shot = if s.page.fault is .Some(_) { s.page.shoot(s.options.shots, index) } else { "" }
     let evidence = s.page.finish_evidence()
+    if s.options.regression { s.page.save_resources(index) }
     say_worker("{\"kind\":\"end\",\"index\":${index},\"title\":${quoted(title)},\"ms\":${ms}${s.page.result_json()},\"shot\":${quoted(shot)},\"evidence\":${quoted(evidence)}}")
     s.page.end()
 }
 
 /// States a test that does not run, and why.
 pub fn Suite.skip(mut s: Suite, title: str, reason: str) needs { Access } {
-    if !s.mine(title) { return }
+    if !s.mine(title, [], true) { return }
     say_worker("{\"kind\":\"end\",\"index\":${s.seen - 1},\"title\":${quoted(title)},\"ms\":0,\"status\":\"skipped\",\"reason\":${quoted(reason)}}")
 }
 
 /// Counts a test and claims it, unless it is not picked or another worker has it. Making a folder
 /// either succeeds for one worker or fails, which is all a claim needs.
-fn Suite.mine(mut s: Suite, title: str) -> bool needs { Access } {
+fn Suite.mine(mut s: Suite, title: str, paths: Vec<str>, skipped: bool = false) -> bool needs { Access } {
     let index = s.seen
     s.seen += 1
-    if !s.options.grep.is_empty() && !title.contains(s.options.grep) { return false }
-    if shard_of(s.options.shard) is .Some(part) {
-        // Counted over the tests that are picked, so a grep leaves every part with its share.
-        s.picked += 1
-        if s.picked % part.1 != part.0 % part.1 { return false }
+    if s.options.claims.is_empty() {
+        // Only the regression controller enumerates declarations. It never enters a test body.
+        s.catalog.push(Declaration { title: title.clone(), paths: paths.clone(), skipped })
+        return false
+    }
+    if s.options.regression {
+        // The controller already intersected affected tests with grep and then sharded the result.
+        if index >= s.selection.len() || !s.selection[index].picked || s.selection[index].title != title || s.selection[index].skipped != skipped { return false }
+    } else {
+        if !s.options.grep.is_empty() && !title.contains(s.options.grep) { return false }
+        if shard_of(s.options.shard) is .Some(part) {
+            // Counted over the tests that are picked, so a grep leaves every part with its share.
+            s.picked += 1
+            if s.picked % part.1 != part.0 % part.1 { return false }
+        }
     }
     if !s.options.only.is_empty() && !",${s.options.only},".contains(",${index},") { return false }
     s.wait_for_room()
@@ -183,7 +219,7 @@ fn Page.new(move setup: Setup) -> Page {
     Page {
         link: Link { conn: .None, last_id: 0 },
         setup, session: "", context: "", title: "", fault: .None, failed_step: "",
-        page_errors: [], canned: [], steps: [], until: 0, most_rate: MOST_RATE, last_ms: 0, standing: [], serving: [], services_started: 0, wearing: [], conditions: [], agent: "", language: "", record: Record.none(), documents: 0,
+        page_errors: [], canned: [], steps: [], until: 0, most_rate: MOST_RATE, last_ms: 0, standing: [], serving: [], services_started: 0, wearing: [], conditions: [], agent: "", language: "", record: Record.none(), documents: 0, resources: [],
     }
 }
 
@@ -197,6 +233,7 @@ fn Page.begin(mut p: Page, title: str, until: u64) {
     p.page_errors.clear()
     p.canned.clear()
     p.steps.clear()
+    p.resources.clear()
     p.wearing.clear()
     p.conditions.clear()
     p.agent = ""

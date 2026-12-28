@@ -21,6 +21,7 @@ struct Setup {
     width: u64,
     height: u64,
     live: bool,
+    regression: bool,
     evidence: str,
     /// The run's own folder, which goes when it ends.
     claims: str,
@@ -57,6 +58,7 @@ pub linear struct Page {
     record: Record,
     // Counts the documents the page has shown, and what a picture waits on when it changes.
     documents: u64,
+    resources: Vec<str>,
 }
 
 const MOVED_ON: str = "the page went on to another while its picture was taken"
@@ -229,6 +231,9 @@ fn Page.heard(mut p: Page, name: str, params: str) needs { Access } fails { Faul
         p.page_errors.push(json_text(thrown, "description") ?? (json_text(inside, "text") ?? details))
     }
     if name == "Page.frameNavigated" && json_part(json_part(params, "frame") ?? "{}", "parentId") is .None { p.documents += 1 }
+    if p.setup.regression && name == "Network.requestWillBeSent" {
+        p.observe_resource(json_at(params, "request.url") ?? "")
+    }
     if p.record.on() && name.starts_with("Network.") { p.heard_network(name, params)? }
     if name == "Page.javascriptDialogOpening" { let _ = p.link.post(p.session, "Page.handleJavaScriptDialog", "{\"accept\":false}")? }
     if name == "Fetch.requestPaused" {
@@ -261,7 +266,7 @@ fn Page.open(mut p: Page) needs { Access } fails { Fault } {
     for c in p.conditions { p.apply(c)? }
     let headers: Vec<(str, str)> = []
     for h in merged(p.setup.headers, p.wearing) { if h.0.lower() != "cookie" { headers.push(h.clone()) } }
-    if headers.len() + p.wearing.len() > 0 || p.record.on() { let _ = p.link.post(p.session, "Network.enable", "{}")? }
+    if headers.len() + p.wearing.len() > 0 || p.record.on() || p.setup.regression { let _ = p.link.post(p.session, "Network.enable", "{}")? }
     if headers.len() > 0 { let _ = p.send("Network.setExtraHTTPHeaders", "{\"headers\":${json(headers)}}", 5_000)? }
     // A cookie belongs to its site, where a header would go to every one.
     for h in p.wearing {
@@ -274,10 +279,13 @@ fn Page.open(mut p: Page) needs { Access } fails { Fault } {
 }
 
 /// `path` on the base address, or `path` itself when it is a whole address.
-fn Page.address(p: Page, path: str) -> str {
-    if path.contains("://") || path.starts_with("about:") || path.starts_with("data:") { return path.clone() }
-    let base = if p.setup.base.ends_with("/") { p.setup.base[0..p.setup.base.len() - 1].clone() } else { p.setup.base.clone() }
-    if path.starts_with("/") { "${base}${path}" } else { "${base}/${path}" }
+fn Page.address(mut p: Page, path: str) -> str {
+    let url = if path.contains("://") || path.starts_with("about:") || path.starts_with("data:") { path.clone() } else {
+        let base = if p.setup.base.ends_with("/") { p.setup.base[0..p.setup.base.len() - 1].clone() } else { p.setup.base.clone() }
+        if path.starts_with("/") { "${base}${path}" } else { "${base}/${path}" }
+    }
+    if p.setup.regression { p.observe_resource(url) }
+    url
 }
 
 /// Opens an address, waiting until the document and its scripts have been read.

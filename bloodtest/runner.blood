@@ -31,18 +31,40 @@ struct Run {
     pace: Pace,
 }
 
-fn run_all(options: Options) -> u8 needs { RunnerAccess } {
+fn run_all(options: Options, catalog: Vec<Declaration>) -> u8 needs { RunnerAccess } {
     let started = std.perf.now_ns()
     let folder = try { scratch_folder()? } catch { Fault { message, .. } => { std.sys.Stdio.eprintln(message); return 2 } }
     let run = Run { options: options.clone(), folder: folder.clone(), path: options.browser.clone(), browser: .None, outcomes: [], faults: [], most: 0, pace: Pace { since: 0, done: 0, spent_ms: 0, before: .None, not_before: 0 } }
-    run.pass("first", "")
-    run.stop_browser()
-    if options.confirm is .Some(second) { run.confirm(second) }
+    let plan = ""
+    let choices: Vec<Choice> = []
+    if options.regression {
+        try {
+            plan = prepare_regression(options, folder, catalog)?
+            choices = std.json.decode<Vec<Choice>>(read_or_empty("${folder}/workers.json"))?
+            if choices.len() != catalog.len() { fail Fault.new("incomplete regression selection") }
+        } catch {
+            Fault { message, .. } => run.faults.push(message)
+            std.json.Bad { .. } => run.faults.push("invalid regression selection")
+        }
+    }
+    if run.faults.is_empty() && (!options.regression || choices.any({ c => c.picked })) {
+        run.pass("first", "")
+        run.stop_browser()
+        if options.confirm is .Some(second) { run.confirm(second) }
+    }
     run.outcomes.sort_by { a, b => a.index.cmp(b.index) }
+    if options.regression && run.faults.is_empty() && !selection_complete(choices, run.outcomes) {
+        run.faults.push("the executed tests do not match the regression selection")
+    }
     let ms = (std.perf.now_ns() - started) / 1_000_000
     if options.report is .Some(path) {
-        let report = report_json(run.outcomes, run.faults, ms)
+        let report = report_json(run.outcomes, run.faults, ms, plan)
         try { std.sys.write_text(path, report)? } catch { std.sys.IoError { .. } => run.faults.push("the report could not be written to ${path}") }
+    }
+    if options.regression && options.since is .None && options.grep.is_empty() && options.shard.is_empty() &&
+        run.faults.is_empty() && tally(run.outcomes, "failed") == 0 &&
+        (!run.outcomes.is_empty() || json_part(plan, "changed") != .Some("[]")) {
+        try { let _ = regression_helper(folder, "save")? } catch { Fault { message, .. } => run.faults.push(message) }
     }
     try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { .. } => {} }
     let code = summary(run.outcomes, run.faults, ms, run.most)

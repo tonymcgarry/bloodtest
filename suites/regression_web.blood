@@ -1,0 +1,21 @@
+/// Ordinary tests with no declared file dependencies. See test/regression-web.mjs.
+namespace suites.regression_web
+
+pub fn main() -> u8 {
+    provide { bloodtest.Host } {
+        bloodtest.run() { t =>
+            t.test("payees") { page =>
+                page.goto("/payees.html")
+                page.expect_exact_text(bloodtest.css("h1"), "Payees")
+            }
+            t.test("orders") { page =>
+                page.goto("/orders.html")
+                page.expect_exact_text(bloodtest.css("h1"), "Orders")
+            }
+            t.test("inventory API") { page =>
+                let answer = page.request("GET", "/api/inventory?filter=sample-private-value", "")
+                page.expect_status(answer, 200)
+            }
+        }
+    }
+}

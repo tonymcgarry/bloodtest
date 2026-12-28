@@ -1,13 +1,14 @@
 /// The report, in the JSON format Playwright writes, so tools that read those reports read these.
 namespace bloodtest
 
-fn report_json(outcomes: Vec<Outcome>, faults: Vec<str>, ms: u64) -> str {
+fn report_json(outcomes: Vec<Outcome>, faults: Vec<str>, ms: u64, regression: str = "") -> str {
     let specs: Vec<str> = []
     for o in outcomes { specs.push(spec_json(o)) }
     let errors: Vec<str> = []
     for f in faults { errors.push("{\"message\":${quoted(f)}}") }
     let stats = "{\"expected\":${tally(outcomes, "passed")},\"unexpected\":${tally(outcomes, "failed")},\"skipped\":${tally(outcomes, "skipped")},\"flaky\":0,\"duration\":${ms}}"
-    "{\"config\":{},\"suites\":[{\"title\":\"\",\"specs\":[${std.text.join(specs, ",")}],\"suites\":[]}],\"errors\":[${std.text.join(errors, ",")}],\"stats\":${stats}}\n"
+    let selection = if regression.is_empty() { "" } else { "\"regression\":${regression}," }
+    "{${selection}\"config\":{},\"suites\":[{\"title\":\"\",\"specs\":[${std.text.join(specs, ",")}],\"suites\":[]}],\"errors\":[${std.text.join(errors, ",")}],\"stats\":${stats}}\n"
 }
 
 fn tally(outcomes: Vec<Outcome>, status: str) -> u64 {

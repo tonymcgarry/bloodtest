@@ -68,6 +68,9 @@ blood build suites.payees.main --dev -o payees
 | `--confirm PATH` | A second browser that repeats what failed. Its result counts |
 | `--ws URL` | Use a browser that is already running, by its DevTools WebSocket address |
 | `--base-url URL` | Where paths such as `/payees` start from |
+| `--regression` | Run tests affected by changes since the last successful local regression run |
+| `--since REF` | With regression mode, compare the worktree to this Git revision instead |
+| `--regression-root DIR` | Top level of the Git project under test (defaults to the current directory) |
 | `--grep TEXT` | Run only tests whose title holds this text |
 | `--workers N` | Tests at once. Without it, as many as the machine has room for |
 | `--shard 2/3` | Run one part of the suite, to split it across machines |
@@ -81,6 +84,15 @@ blood build suites.payees.main --dev -o payees
 | `--live` | Print each step as a JSON line while the suite runs |
 
 Set `BLOODTEST_HEADERS` to a JSON object to send those headers with every request, from the page and from `page.request`.
+
+## Run affected tests
+
+```bash
+./payees --browser /path/to/chromium --base-url http://localhost:3000 \
+  --regression --regression-root ../my-app --report report.json
+```
+
+Run this once to learn which files each test uses. Repeat after editing the app. An unchanged workspace starts no test workers. Add `--since origin/main` to compare with a Git revision. The report lists both selected and omitted tests with reasons. See [regression mode](REGRESSION.md) for automatic resource tracking, explicit dependencies and fallback rules.
 
 ## What a test can do
 
@@ -175,9 +187,11 @@ node test/selftest.mjs /path/to/chromium
 
 The second needs Node 20 or newer. It runs `suites/selftest.blood` and `suites/tour.blood` in each browser you name and checks the report, including the tests that are meant to fail.
 
-The [visual outcome tests](VISUAL.md) run offline by default.
+The [visual outcome tests](VISUAL.md) and [regression tests](REGRESSION.md) run offline by default.
 
 ```bash
 node --test test/*.test.mjs
 node test/visual.mjs /path/to/chromium
+node test/regression.mjs
+node test/regression-web.mjs /path/to/chromium
 ```
