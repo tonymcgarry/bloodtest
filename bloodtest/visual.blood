@@ -1,0 +1,86 @@
+/// One screen, interpreted against business intent. The helper derives its checks before it sees the picture.
+namespace bloodtest
+
+/// Checks only the visible part of a requirement. A failed or inconclusive check stops the test.
+/// The ID stays in the report. Only the masked requirement and the covered viewport go to the selected provider.
+pub fn Page.expect_visual(mut p: Page, requirement_id: str, requirement: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let id = masked(requirement_id, p.setup.secrets)
+    let step = "expect visual ${id}"
+    let dir = p.folder()
+    if dir.is_empty() { return }
+    defer clear_away(dir)
+    let visual = try { p.review_viewport(dir, id, requirement, step)? } catch {
+        Fault { message, .. } => "{\"requirementId\":${quoted(id)},\"verdict\":\"inconclusive\",\"reason\":${quoted(message)},\"criteria\":[]}"
+    }
+    let verdict = json_text(visual, "verdict") ?? "inconclusive"
+    let reason = json_text(visual, "reason") ?? "No verdict."
+    let result: Result<(), Fault> = if verdict == "pass" { .Ok(()) } else { .Err(Fault.new("visual ${verdict} — ${reason}")) }
+    let _ = p.settle<()>(step, started, result, visual)
+}
+
+/// Keep prompts, credentials and provider output out of program arguments and recorded API calls.
+fn Page.review_viewport(mut p: Page, dir: str, id: str, requirement: str, step: str) -> str needs { Access } fails { Fault } {
+    if p.session.is_empty() { fail Fault.new("Open a page before checking its visual outcome.") }
+    if id.trim().is_empty() { fail Fault.new("Supply a requirement ID.") }
+    let provider = std.sys.Env.var("BLOODTEST_VISION") ?? ""
+    if provider != "claude" && provider != "codex" && provider != "openrouter" {
+        fail Fault.new("Set BLOODTEST_VISION to claude, codex or openrouter.")
+    }
+    let raw = std.sys.Env.var_non_empty("BLOODTEST_SECRETS") ?? "[]"
+    try { let _ = std.json.decode<Vec<str>>(raw)? } catch {
+        std.json.Bad { .. } => fail Fault.new("BLOODTEST_SECRETS must be a JSON list of strings.")
+    }
+    let document = p.documents
+    let at = p.record.at()
+    let png = "${dir}/viewport.png"
+    try { p.capture(png, "\"format\":\"png\"")? } catch {
+        Fault { .. } => fail Fault.new("Could not take a masked screenshot.")
+    }
+    if p.documents != document { fail Fault.new("The page changed while taking the screenshot.") }
+    let now = std.sys.Clock.now()
+    if now + 1_000_000_000 >= p.until { fail Fault.new("Too little test time left for visual review.") }
+    let ms = (p.until - now) / 1_000_000 - 750
+    let intent = masked(requirement, p.setup.secrets)
+    let file = if p.record.on() { "visual-${p.steps.len()}.png" } else { "" }
+    try {
+        if p.record.on() { let _ = std.sys.Fs.copy_file(png, "${p.record.folder}/${file}")? }
+        std.sys.write_text("${dir}/request.json", "{\"requirementId\":${quoted(id)},\"requirement\":${quoted(intent)},\"snapshot\":${quoted(file)},\"timeoutMs\":${ms}}")?
+    } catch { std.sys.IoError { .. } => fail Fault.new("Could not write the visual check files.") }
+    let helper = std.sys.Env.var_non_empty("BLOODTEST_VISION_HELPER") ?? "tools/visual-outcome.mjs"
+    let ran = try { launch(p.setup.claims, "", ["node", "--", helper, dir.clone()], p.until)? } catch {
+        Fault { .. } => fail Fault.new("The visual helper could not start or timed out.")
+    }
+    if ran.code != 0 { fail Fault.new("Check Node.js and BLOODTEST_VISION_HELPER.") }
+    // Re-encode as one JSON line for both the worker channel and --live.
+    let review = try { std.json.decode_value_bytes(std.bytes.of_str(ran.out), 12)?.encode() } catch {
+        std.json.Bad { .. } => fail Fault.new("Invalid visual helper response.")
+    }
+    let verdict = json_text(review, "verdict") ?? ""
+    if json_text(review, "version") != .Some("visual-v1") || json_text(review, "requirementId") != .Some(id.clone()) ||
+        json_text(review, "provider") != .Some(provider) || (verdict != "pass" && verdict != "fail" && verdict != "inconclusive") ||
+        (verdict == "pass" && !all_visible(review, intent)) {
+        fail Fault.new("Invalid visual verdict or mismatched requirement.")
+    }
+    if p.record.on() {
+        p.record.pictures.push("{\"file\":${quoted(file)},\"at\":${at},\"step\":${quoted(step)},\"failed\":${verdict != "pass"}}")
+    }
+    review
+}
+
+/// A helper cannot turn an empty, partial, contradictory or ungrounded review into a pass.
+@derive(std.Json)
+struct VisualFinding { id: str, source: str, check: str, verdict: str, evidence: str, r#region: str }
+
+fn all_visible(review: str, intent: str) -> bool {
+    if json_part(review, "questions") != .Some("[]") { return false }
+    let checks = std.json.decode<Vec<VisualFinding>>(json_part(review, "criteria") ?? "") ?? return false
+    if checks.is_empty() || checks.len() > 8 { return false }
+    for i in 0..checks.len() {
+        let c = checks[i]
+        if c.id != "C${i + 1}" || c.verdict != "pass" || c.check.trim().is_empty() || c.source.trim().is_empty() ||
+            !intent.contains(c.source) || c.evidence.trim().is_empty() || c.r#region.trim().is_empty() { return false }
+    }
+    true
+}

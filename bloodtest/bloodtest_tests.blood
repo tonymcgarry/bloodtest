@@ -322,3 +322,17 @@ test "scores are looked at by slice, with how sure they are" {
     for _i in 0..20 { same.push(Score { id: "c", slice: "all", value: 100 }) }
     assert by_slice(same)[0].said() == "100.0 (±15.0, 20 samples)"
 }
+
+test "visual approval requires each numbered finding to pass against this requirement" {
+    let intent = "Show the total and currency."
+    let one = r#"{"id":"C1","source":"total","check":"a total","verdict":"pass","evidence":"42","region":"top"}"#
+    let two = r#"{"id":"C2","source":"currency","check":"a currency","verdict":"pass","evidence":"EUR","region":"top"}"#
+    let good = "{\"questions\":[],\"criteria\":[${one},${two}]}"
+    assert all_visible(good, intent)
+    assert !all_visible(good, "Show the total.")
+    assert !all_visible(std.text.replace(good, two, one), intent)
+    assert !all_visible(std.text.replace(good, two, std.text.replace(two, "pass", "fail")), intent)
+    assert !all_visible(std.text.replace(good, "EUR", ""), intent)
+    assert !all_visible(std.text.replace(good, "[]", "[\"Which currency?\"]"), intent)
+    assert !all_visible("{\"questions\":[],\"criteria\":[]}", intent)
+}

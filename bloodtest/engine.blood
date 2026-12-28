@@ -266,7 +266,7 @@ const ENGINE: str = r#"(() => {
         }
       }
     };
-    look(document);
+    try { look(document); } catch (error) { uncover(); throw error; }
     return String(coveredNow.length);
   };
   const uncover = () => {

@@ -107,6 +107,7 @@ Set `BLOODTEST_HEADERS` to a JSON object to send those headers with every reques
 - **Score answers that vary**, such as an AI system's: `page.score(cases, 3) { p, case => … }` runs each case three times, `page.expect_scores(scores, 90)` holds every slice to a score, and `page.expect_no_worse(scores, baseline, 5)` compares with an earlier version. `page.judge(rubric, question, answer)` asks the program in `BLOODTEST_JUDGE`.
 - **Run programs:** `page.run(["npm", "test"])` gives the exit code and output. `page.start([…])` keeps one running until the test ends, with `page.expect_up(url)`, `page.printed`, `page.stop` and `page.kill`. Arguments reach the program as they are, with no shell in between.
 - **Set the conditions:** `page.use_device(bloodtest.phone())`, `page.use_locale("de-DE")`, `page.use_time_zone("Asia/Tokyo")`, `page.prefer([("prefers-color-scheme", "dark")])`, `page.stand_at(52.5, 13.4)`, `page.go_offline()`, `page.go_online()`, `page.slow_network(400, 50)`, `page.set_clock("2026-04-30T12:00:00Z")`, `page.move_clock(60_000)`, `page.leave()`, `page.come_back()` and `page.tap(…)`.
+- **Check what the customer can see.** `page.expect_visual("PAY-01", "The customer can see who was paid and the amount.")` derives acceptance criteria from business intent at runtime and checks the masked viewport. See [visual outcomes](VISUAL.md) for Claude Code, Codex and OpenRouter setup.
 - **Compare how it looks:** `page.expect_looks_like("pictures/order.png", 0.1)` lets at most that percentage of points differ. Run once with `BLOODTEST_PICTURES=new` to make the pictures, and look at them before you keep them. Each browser and machine needs its own.
 - **Check accessibility:** `page.expect_accessible()` checks names, labels, language, contrast, headings and what the keyboard reaches, each with its WCAG criterion. Rules find only part of what keeps people out, so also try the page with a keyboard and a screen reader. `page.expect_layout_fits()` finds text that is cut off.
 
@@ -173,3 +174,10 @@ node test/selftest.mjs /path/to/chromium
 ```
 
 The second needs Node 20 or newer. It runs `suites/selftest.blood` and `suites/tour.blood` in each browser you name and checks the report, including the tests that are meant to fail.
+
+The [visual outcome tests](VISUAL.md) run offline by default.
+
+```bash
+node --test test/*.test.mjs
+node test/visual.mjs /path/to/chromium
+```
