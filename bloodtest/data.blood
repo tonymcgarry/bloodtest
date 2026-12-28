@@ -17,7 +17,7 @@ pub fn by_key(key: Vec<str>) -> Matching { Matching { key: key.clone() } }
 struct Difference { record: str, column: str, wanted: str, got: str }
 
 fn Difference.said(d: Difference) -> str {
-    if d.column.is_empty() { "${d.record} ${d.got}" } else { "${d.record} ${d.column} wanted ${d.wanted}, got ${d.got}" }
+    if d.column.is_empty() { "${d.record} ${d.got}".trim().clone() } else { "${d.record} ${d.column} wanted ${d.wanted}, got ${d.got}" }
 }
 
 /// The most differences that are written down, and the most a message names.
@@ -188,6 +188,13 @@ pub fn Page.expect_each(mut p: Page, rows: Vec<DataRow>, key: str, what: str, ru
     p.found("each of ${counted(rows.len(), "row")} ${what}", started, found)
 }
 
+/// Fails the test when anything is wrong, and says what: `wrong` holds a line for each fault a test found in its own way, and
+/// `what` says what should hold. All of them are in the evidence, and the first few in the message.
+pub fn Page.expect_none(mut p: Page, what: str, wrong: Vec<str>) needs { Access } {
+    if !p.ok() { return }
+    p.found(what, std.perf.now_ns(), wrong.map({ w => Difference { record: w.clone(), column: "", wanted: "", got: "" } }))
+}
+
 /// Fails the test unless each value of `column` is a parent's `id`.
 pub fn Page.expect_links(mut p: Page, rows: Vec<DataRow>, column: str, parents: Vec<DataRow>, id: str) needs { Access } {
     if !p.ok() { return }
@@ -241,9 +248,10 @@ fn Page.found(mut p: Page, title: str, started: u64, found: Vec<Difference>) nee
         let answer = "{\"status\":${found.len()},\"body\":${quoted(masked("[${std.text.join(rows, ",")}]", p.setup.secrets))},\"errors\":\"\"}"
         p.record.call("data", masked(title, p.setup.secrets), (std.perf.now_ns() - started) / 1_000_000, "{}", answer)
     }
-    if found.len() == 0 { let _ = p.settle<()>(title, started, .Ok(())); return }
+    if found.len() == 0 { let _ = p.proved<()>(title, started, .Ok(()), "no difference", "no difference"); return }
     let said: Vec<str> = []
     for i in 0..std.num.min(found.len(), MOST_NAMED) { said.push(found[i].said()) }
     let more = if found.len() > MOST_NAMED { "; and ${found.len() - MOST_NAMED} more" } else { "" }
-    let _ = p.settle<()>(title, started, .Err(Fault.new("${counted(found.len(), "difference")}: ${std.text.join(said, "; ")}${more}")))
+    let all = "${counted(found.len(), "difference")}: ${std.text.join(said, "; ")}${more}"
+    let _ = p.proved<()>(title, started, .Err(Fault.new(all)), "no difference", all)
 }

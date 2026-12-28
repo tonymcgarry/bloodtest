@@ -1,12 +1,13 @@
 /// Many requests at the same time: released together, at a rate, or by a number of users.
 namespace bloodtest
 
-/// A call to make many times.
+/// A call to make.
 struct Call { relay: str, method: str, url: str, body: str, headers: Vec<(str, str)>, limit_ms: u64 }
 
 /// Makes calls on many threads. A service of its own, so that nothing else in a test runs on one.
 service Crowd {
-    fn at_once(call: Call, count: u64) -> Vec<Reply>
+    /// Makes these calls at the same moment.
+    fn at_once(calls: Vec<Call>) -> Vec<Reply>
 
     /// Makes a call at each of the times of `plan`, or, with `users`, over and over by as many callers as its stages say.
     fn load(call: Call, plan: LoadPlan) -> Vec<Sample>
@@ -18,10 +19,12 @@ service Crowd {
 layer CrowdOfThreads: Crowd needs { std.tasks.Tasks, Calling } {
     fn cores() -> u64 { std.tasks.Tasks.width() }
 
-    fn at_once(call: Call, count: u64) -> Vec<Reply> {
+    fn at_once(calls: Vec<Call>) -> Vec<Reply> {
+        let count = calls.len()
         // Every thread is up and waiting before the first call goes out.
         let go = std.sys.Clock.now() + 20_000_000 + count * 200_000
-        std.tasks.for_n_bounded<Reply>(count, count) { _i =>
+        std.tasks.for_n_bounded<Reply>(count, count) { i =>
+            let call = calls[i].clone()
             let now = std.sys.Clock.now()
             if now < go { std.sys.Clock.sleep(std.time.nanos(go - now)) }
             try { exchange(call.relay, call.method, call.url, call.body, call.headers, call.limit_ms)? } catch { Fault { .. } => Reply { status: 0, body: "" } }
@@ -92,15 +95,32 @@ const MOST_AT_ONCE: u64 = 64
 
 /// Sends `count` requests, 64 at most, released at the same moment, and gives every answer. One that got none has status 0.
 pub fn Page.at_once(mut p: Page, count: u64, method: str, path: str, body: str) -> Vec<Reply> needs { Access } {
+    let call = p.call_of(p.setup.headers, method, path, body)
+    let calls: Vec<Call> = []
+    for _i in 0..std.num.min(count, MOST_AT_ONCE + 1) { calls.push(call.clone()) }
+    p.released("${count} at once: ${method} ${path}", count, calls)
+}
+
+/// Sends different requests at the same moment, 64 at most, each as its person: `(who, "POST", "/orders", body)`. The answers
+/// are in the same order. For two things that are each allowed and together are not, such as two payments from one balance.
+pub fn Page.together(mut p: Page, requests: Vec<(Person, str, str, str)>) -> Vec<Reply> needs { Access } {
+    let calls: Vec<Call> = []
+    for r in requests { calls.push(p.call_of(merged(p.setup.headers, r.0.headers), r.1, r.2, r.3)) }
+    p.released("${counted(requests.len(), "request")} at once", requests.len(), calls)
+}
+
+fn Page.call_of(p: Page, headers: Vec<(str, str)>, method: str, path: str, body: str) -> Call needs { Access } {
+    Call { relay: relay_address(), method: method.clone(), url: p.address(path), body: body.clone(), headers: headers.clone(), limit_ms: p.setup.timeout_ms }
+}
+
+fn Page.released(mut p: Page, step: str, count: u64, calls: Vec<Call>) -> Vec<Reply> needs { Access } {
     if !p.ok() || count == 0 { return [] }
     if count > MOST_AT_ONCE { p.fail("${count} requests cannot be released at the same moment: ${MOST_AT_ONCE} is the most"); return [] }
     let started = std.perf.now_ns()
-    let url = p.address(path)
-    let relay = relay_address()
-    let headers = p.setup.headers.clone()
-    let answers = Crowd.at_once(Call { relay, method: method.clone(), url: url.clone(), body: body.clone(), headers, limit_ms: p.setup.timeout_ms }, count)
-    for reply in answers { p.saw_call("${method} ${path}, one of ${count} at once", started, p.setup.headers.clone(), method, url, body, reply) }
-    let _ = p.settle<()>("${count} at once: ${method} ${path}", started, .Ok(()))
+    for c in calls { if !reads_only(c.method) { p.wrote = true } }
+    let answers = Crowd.at_once(calls)
+    for i in 0..answers.len() { p.saw_call("${calls[i].method} ${calls[i].url}, one of ${count} at once", started, calls[i].headers.clone(), calls[i].method, calls[i].url, calls[i].body, answers[i]) }
+    let _ = p.settle<()>(step, started, .Ok(()))
     answers
 }
 

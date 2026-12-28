@@ -7,6 +7,17 @@ pub struct Person { pub name: str, headers: Vec<(str, str)> }
 /// Somebody by the headers they send, such as `[("Authorization", "Bearer ${token}")]`. No headers is somebody who is not signed in.
 pub fn person(name: str, headers: Vec<(str, str)>) -> Person { Person { name: name.clone(), headers: headers.clone() } }
 
+/// The same person, sending these headers too, such as the time a test system is to go by. One they already send is replaced.
+pub fn Person.with(who: Person, headers: Vec<(str, str)>) -> Person { person(who.name, merged(who.headers, headers)) }
+
+/// The same person, sending this cookie beside the ones they have.
+pub fn Person.with_cookie(who: Person, name: str, value: str) -> Person {
+    let kept: Vec<str> = []
+    for h in who.headers { if h.0.lower() == "cookie" { for one in h.1.split("; ") { if !one.starts_with("${name}=") { kept.push(one.clone()) } } } }
+    kept.push("${name}=${value}")
+    who.with([("Cookie", std.text.join(kept, "; "))])
+}
+
 /// Signs in with a request and keeps the cookies its answer sets. An answer from 400 up, or one that sets none, fails the test.
 pub fn Page.sign_in(mut p: Page, name: str, path: str, body: str) -> Person needs { Access } {
     let reply = p.request("POST", path, body)
@@ -25,9 +36,19 @@ pub fn Page.request_as(mut p: Page, who: Person, method: str, path: str, body: s
 /// Makes this person the one who uses the page: it starts empty, in a browser context of its own, as on their machine.
 pub fn Page.become(mut p: Page, who: Person) needs { Access } {
     if !p.ok() { return }
-    p.end()
+    p.leave_machine()
     p.wearing = who.headers.clone()
     p.note("become ${who.name}", 0, .None)
+}
+
+/// Throws away what the person at the page has open.
+fn Page.leave_machine(mut p: Page) needs { Access } {
+    if !p.context.is_empty() {
+        try { let _ = p.link.post("", "Target.disposeBrowserContext", "{\"browserContextId\":${quoted(p.context)}}")? } catch { Fault { .. } => {} }
+    }
+    p.session = ""
+    p.context = ""
+    p.tabs.clear()
 }
 
 fn merged(base: Vec<(str, str)>, over: Vec<(str, str)>) -> Vec<(str, str)> {
@@ -94,6 +115,9 @@ pub fn Page.expect_no_trace(mut p: Page, text: str, value: str, place: str) need
     for way in ways { if found.len() == 0 && all.contains(way.1) { found.push(Difference { record: place.clone(), column: "", wanted: "hidden", got: "shows the value ${way.0}" }) } }
     p.found("expect no trace of a value in ${place}", started, found)
 }
+
+/// What goes behind the `?` of an address: `bloodtest.query([("page", "2")])`.
+pub fn query(fields: Vec<(str, str)>) -> str { std.text.join(fields.map({ f => "${escaped(f.0)}=${escaped(f.1)}" }), "&") }
 
 /// A text as it is written in an address.
 fn escaped(text: str) -> str {

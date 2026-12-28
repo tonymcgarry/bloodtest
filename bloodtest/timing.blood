@@ -1,0 +1,190 @@
+/// Answers that arrive in an order the test chooses. A page that asks twice may get the second answer first, and it has
+/// to show the one it asked for last. Each answer has a name and waits until it is let go, so the order is the test's and
+/// not the network's.
+///
+/// This decides over the answers the test itself gives. The browser's own tasks and other services keep their own time.
+namespace bloodtest
+
+/// The most answers of which every order is tried: 4 have 24.
+const MOST_ORDERED: u64 = 4
+
+/// A named answer to the page's request whose address ends with `ends`.
+pub struct Late { name: str, ends: str, status: u64, kind: str, body: str }
+
+/// An answer in JSON, named to be let go later: `bloodtest.staged("boise", "/search?q=bo", "[\"Boise\"]")`.
+pub fn staged(name: str, ends: str, body: str) -> Late { Late { name: name.clone(), ends: ends.clone(), status: 200, kind: "application/json", body: body.clone() } }
+
+/// The same with another status, such as a search that fails.
+pub fn Late.with_status(a: Late, status: u64) -> Late { let out = a.clone(); out.status = status; out }
+
+/// An answer of a test, with the request that waits for it: session, id and address.
+struct Staged { answer: Late, waiting: Option<(str, str, str)>, sent: bool }
+
+/// Holds the requests these answers are for until `page.let_go` names them.
+pub fn Page.stage(mut p: Page, answers: Vec<Late>) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    p.staged = answers.map({ a => Staged { answer: a.clone(), waiting: .None, sent: false } })
+    p.delivered.clear()
+    let _ = p.settle<()>("stage the answers ${std.text.join(answers.map({ a => a.name.clone() }), ", ")}", started, p.intercept())
+}
+
+/// Waits until the page has asked for this answer.
+pub fn Page.expect_asked(mut p: Page, name: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try { let _ = p.request_for(name)?; .Ok(()) } catch { f => .Err(f) }
+    let _ = p.proved<()>("expect the page to ask for ${name}", started, result, "a request for ${name}", "it asked")
+}
+
+/// Lets an answer go, once the page has asked for it, and gives the page time to take it in.
+pub fn Page.let_go(mut p: Page, name: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try {
+        let (session, id, url) = p.request_for(name)?
+        let shown = "${p.delivered.len() + 1}. ${name} for ${url[origin_of(url).len()..]}"
+        for i in 0..p.staged.len() {
+            if p.staged[i].answer.name != name { continue }
+            p.staged[i].sent = true
+            let post = p.link.post(session, "Fetch.fulfillRequest", fulfilment(id, p.staged[i].answer))?
+            // A page that asks again may give up the request before, and its answer then reaches nobody.
+            let given_up = try { let _ = p.answer(post, "Fetch.fulfillRequest", 5_000)?; "" } catch { f => { if p.ok() { ", which the page had given up" } else { fail f } } }
+            p.delivered.push("${shown}${given_up}")
+        }
+        let _ = p.evaluate("(async () => { for (let i = 0; i < 2; i++) await __bloodtest.frame(); await new Promise((r) => setTimeout(r, 0)); return ''; })()", 5_000)?
+        .Ok(())
+    } catch { f => .Err(f) }
+    let _ = p.settle<()>("let ${name} go", started, result)
+}
+
+/// The answers that were let go, in the order they went.
+pub fn Page.deliveries(p: Page) -> Vec<str> { p.delivered.clone() }
+
+fn fulfilment(id: str, a: Late) -> str {
+    let body = std.enc.base64_str(std.bytes.of_str(a.body), std.enc.Base64.Standard)
+    "{\"requestId\":${id},\"responseCode\":${a.status},\"responseHeaders\":[{\"name\":\"Content-Type\",\"value\":${quoted(a.kind)}}],\"body\":\"${body}\"}"
+}
+
+fn Page.request_for(mut p: Page, name: str) -> (str, str, str) needs { Access } fails { Fault } {
+    if !p.staged.any({ s => s.answer.name == name }) { fail Fault.new("no answer is named ${name}") }
+    let end = std.sys.Clock.now() + p.setup.timeout_ms * 1_000_000
+    while std.sys.Clock.now() < end {
+        for s in p.staged { if s.answer.name == name && s.waiting is .Some(request) { return request.clone() } }
+        let _ = p.evaluate("new Promise((done) => setTimeout(() => done(''), 10))", 5_000)?
+    }
+    fail Fault.new("the page did not ask for ${name} in ${p.setup.timeout_ms} ms")
+}
+
+/// Whether a request waits for a staged answer from here on. One that has been sent before is sent again at once.
+fn Page.takes_stage(mut p: Page, session: str, id: str, url: str) -> bool needs { Access } fails { Fault } {
+    for i in 0..p.staged.len() {
+        if !url.ends_with(p.staged[i].answer.ends) { continue }
+        if p.staged[i].sent { let _ = p.link.post(session, "Fetch.fulfillRequest", fulfilment(id, p.staged[i].answer))?; return true }
+        if p.staged[i].waiting is .Some(_) { continue }
+        p.staged[i].waiting = .Some((session.clone(), id.clone(), url.clone()))
+        return true
+    }
+    false
+}
+
+/// What came of one order.
+struct Ordered { order: Vec<str>, fault: str, log: Vec<str> }
+
+/// Fails the test when what the page shows depends on the order its answers arrive in. `act` opens the page and has it
+/// ask for every answer; `check` says what has to hold once all have arrived. Orders are tried from the one given on, the
+/// ones that swap least first, so the failure named is the smallest found. It is run again to be sure, and kept as
+/// evidence with an order that holds and with the answers.
+pub fn Page.expect_any_order(mut p: Page, what: str, answers: Vec<Late>, act: (mut Page) -> (), check: (mut Page) -> ()) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let title = "expect ${what}, in whatever order the answers arrive"
+    if answers.len() < 2 || answers.len() > MOST_ORDERED { let _ = p.settle<()>(title, started, .Err(Fault.new("every order is tried of 2 to ${MOST_ORDERED} answers, not of ${answers.len()}"))); return }
+    let quiet = p.hush()
+    let tried: Vec<Ordered> = []
+    let failing: Option<Ordered> = .None
+    for order in orders_of(answers.map({ a => a.name.clone() })) {
+        let one = p.in_order(answers, order, act, check)
+        tried.push(one.clone())
+        if !one.fault.is_empty() { failing = .Some(one); break }
+    }
+    if failing is .None {
+        p.unhush(quiet)
+        let _ = p.proved<()>(title, started, .Ok(()), what, "it held in all ${tried.len()} orders")
+        return
+    }
+    let bad = match failing { .Some(o) => o.clone(), .None => tried[0].clone() }
+    let again = p.in_order(answers, bad.order, act, check)
+    // An order beside it that holds shows that the order is what decides.
+    let good: Option<Ordered> = .None
+    for t in tried { if t.fault.is_empty() && beside(t.order, bad.order) { good = .Some(t.clone()) } }
+    if good is .None {
+        for order in orders_of(bad.order) {
+            if !beside(order, bad.order) { continue }
+            let one = p.in_order(answers, order, act, check)
+            if one.fault.is_empty() { good = .Some(one); break }
+        }
+    }
+    p.unhush(quiet)
+    let names = std.text.join(bad.order, ", then ")
+    let why = if again.fault.is_empty() { "it failed once and held the next time as ${names}, so something other than the order decides too: ${bad.fault}" } else {
+        match good {
+            .Some(g) => "it fails when the answers arrive as ${names}: ${bad.fault}. It holds as ${std.text.join(g.order, ", then ")}. To hold it to this order: page.expect_order(…, [${std.text.join(bad.order.map({ n => quoted(n) }), ", ")}], …)"
+            .None => "it fails as ${names}, and in the orders beside it too, so the order is not what decides: ${bad.fault}"
+        }
+    }
+    p.keep_note("timing.json", "{\"what\":${quoted(what)},\"answers\":[${std.text.join(answers.map({ a => "{\"name\":${quoted(a.name)},\"ends\":${quoted(a.ends)},\"status\":${a.status},\"body\":${quoted(a.body)}}" }), ",")}],\"fails\":${ordered_json(bad)},\"holds\":${match good { .Some(g) => ordered_json(g), .None => "null" }}}")
+    let _ = p.proved<()>(title, started, .Err(Fault.new(why)), what, bad.fault)
+}
+
+/// Holds the page to one order, such as one `expect_any_order` once found.
+pub fn Page.expect_order(mut p: Page, what: str, answers: Vec<Late>, order: Vec<str>, act: (mut Page) -> (), check: (mut Page) -> ()) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let quiet = p.hush()
+    let one = p.in_order(answers, order, act, check)
+    p.unhush(quiet)
+    let result: Result<(), Fault> = if one.fault.is_empty() { .Ok(()) } else { .Err(Fault.new(one.fault)) }
+    let _ = p.proved<()>("expect ${what}, with the answers as ${std.text.join(order, ", then ")}", started, result, what, std.text.join(one.log, "; "))
+}
+
+fn Page.in_order(mut p: Page, answers: Vec<Late>, order: Vec<str>, act: (mut Page) -> (), check: (mut Page) -> ()) -> Ordered needs { Access } {
+    p.stage(answers)
+    act(mut p)
+    // All have to be waiting before the first goes, or the order would decide what is asked.
+    for a in answers { p.expect_asked(a.name) }
+    for name in order { p.let_go(name) }
+    check(mut p)
+    let fault = match p.fault { .Some(f) => "${p.failed_step}: ${f.message}", .None => "" }
+    p.fault = .None
+    p.failed_step = ""
+    p.staged.clear()
+    Ordered { order: order.clone(), fault, log: p.delivered.clone() }
+}
+
+fn ordered_json(o: Ordered) -> str { "{\"order\":${std.json.encode(o.order)},\"delivered\":${std.json.encode(o.log)},\"fault\":${quoted(o.fault)}}" }
+
+/// Every order of the names, the ones that swap least first.
+fn orders_of(names: Vec<str>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = [names.clone()]
+    let at = 0u64
+    // Each order leads to those with two neighbours of it swapped, so those further away come later.
+    while at < out.len() {
+        let here = out[at].clone()
+        for i in 1..here.len() {
+            let next = here.clone()
+            next[i] = here[i - 1].clone()
+            next[i - 1] = here[i].clone()
+            if !out.any({ o => o == next }) { out.push(next) }
+        }
+        at += 1
+    }
+    out
+}
+
+/// Whether one order is the other with two neighbours swapped.
+fn beside(a: Vec<str>, b: Vec<str>) -> bool {
+    let differ: Vec<u64> = []
+    for i in 0..a.len() { if a[i] != b[i] { differ.push(i) } }
+    differ.len() == 2 && differ[1] == differ[0] + 1
+}

@@ -1,0 +1,240 @@
+/// Tests from a plan that is data: cases with the steps to take and what to check, which this program follows and
+/// nothing more. A plan may be drafted by a model or written by hand, and changing a case needs no compiler. All of it is
+/// looked at before anything runs, and what is wrong with it refuses the run.
+///
+///     {"cases": [{"id": "ADD-1", "title": "two and two make four", "rules": ["BR-001"],
+///       "api": [{"do": "request", "method": "GET", "path": "/api/add?a=2&b=2"},
+///               {"check": "status", "is": 200}, {"check": "field", "path": "sum", "is": "4"}],
+///       "screen": [{"do": "open", "path": "/"}, {"do": "fill", "at": {"label": "First number"}, "with": "2"},
+///                  {"do": "click", "at": {"role": "button", "name": "Add"}},
+///                  {"check": "text", "at": {"role": "status"}, "is": "Sum: 4"}]}]}
+///
+/// A plan reads and does not change: a request that could change something is refused, from the page too, unless the
+/// plan says `"changes": true`. Every address is a path on the run's own system, and the page reaches no other.
+namespace bloodtest
+
+/// The most cases of a plan, and the most steps of one way through a case.
+const MOST_CASES: u64 = 200
+const MOST_STEPS: u64 = 60
+
+/// The fields each step may have: the ones it needs, and after the bar the ones it can do without.
+fn fields_of(step: str) -> Option<str> {
+    match step {
+        "api do request" => .Some("method path|body")
+        "api check status" => .Some("is|")
+        "api check field" => .Some("path is|")
+        "screen do open" => .Some("path|")
+        "screen do fill" => .Some("at with|")
+        "screen do click" => .Some("at|")
+        "screen do choose" => .Some("at option|")
+        "screen do tick" => .Some("at on|")
+        "screen do press" => .Some("keys|")
+        "screen check text" => .Some("at is|")
+        "screen check holds" => .Some("at is|")
+        "screen check value" => .Some("at is|")
+        "screen check visible" => .Some("at|")
+        "screen check hidden" => .Some("at|")
+        "screen check count" => .Some("at is|")
+        "screen check address" => .Some("is|")
+        "screen check usable" => .Some("at from to|")
+        "screen check readable" => .Some("at from to|")
+        "screen check seen" => .Some("moment shows|")
+        _ => .None
+    }
+}
+
+/// Keeps what a page opens in its own tab.
+const ONE_TAB: str = r#"(() => {
+  const here = (el) => { if (el?.target && !["_self", "_parent", "_top"].includes(el.target)) el.target = "_self"; };
+  addEventListener("click", (e) => { for (const el of e.composedPath()) if (el.matches?.("a, area, form, button, input")) { here(el); here(el.form); el.removeAttribute?.("formtarget"); } }, true);
+  addEventListener("submit", (e) => here(e.target), true);
+  const submit = HTMLFormElement.prototype.submit;
+  HTMLFormElement.prototype.submit = function () { here(this); return submit.call(this); };
+  globalThis.open = (url) => { if (url) location.href = url; return globalThis; };
+})()"#
+
+/// What a page may reach while a plan is followed.
+struct Guard { origin: str, changes: bool }
+
+/// States the tests of a plan. A case with both an "api" and a "screen" becomes a pair, as with `suite.both`.
+pub fn Suite.plan(mut s: Suite, plan: str) needs { Access } {
+    let wrong = plan_faults(plan)
+    if wrong.len() > 0 {
+        for w in wrong { s.refused.push("the plan: ${w}") }
+        return
+    }
+    let changes = (json_part(plan, "changes") ?? "") == "true"
+    for text in json_items(json_part(plan, "cases") ?? "[]") {
+        let c = case(json_text(text, "id") ?? "", texts_of(json_part(text, "rules"))).needs(texts_of(json_part(text, "needs")))
+        let title = json_text(text, "title") ?? c.id
+        let api = json_items(json_part(text, "api") ?? "[]")
+        let screen = json_items(json_part(text, "screen") ?? "[]")
+        if api.len() > 0 && screen.len() > 0 {
+            s.both(c, title, { page => page.follow(api, changes) }, { page => page.follow(screen, changes) })
+        } else {
+            s.test_case(c, title) { page => page.follow(if api.len() > 0 { api } else { screen }, changes) }
+        }
+    }
+}
+
+/// Everything that is wrong with a plan, in its own words. Nothing means it can run.
+pub fn plan_faults(plan: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if json_part(plan, "cases") is .None { out.push("it has no \"cases\", or is not JSON"); return out }
+    for key in json_keys(plan) { if key != "cases" && key != "changes" { out.push("\"${key}\" is not a part of a plan") } }
+    let changes = (json_part(plan, "changes") ?? "false") == "true"
+    let cases = json_items(json_part(plan, "cases") ?? "[]")
+    if cases.len() == 0 { out.push("it has no case") }
+    if cases.len() > MOST_CASES { out.push("it has ${cases.len()} cases, and ${MOST_CASES} is the most") }
+    for i in 0..std.num.min(cases.len(), MOST_CASES) {
+        let c = cases[i]
+        let id = json_text(c, "id") ?? ""
+        if id.trim().is_empty() { out.push("case ${i + 1} has no id"); continue }
+        let rules = texts_of(json_part(c, "rules"))
+        if rules.len() == 0 { out.push("${id} names no rule it is about") }
+        if (json_text(c, "title") ?? "").trim().is_empty() { out.push("${id} has no title") }
+        for key in json_keys(c) { if !"id title rules api screen needs".split(" ").contains(key) { out.push("${id}: \"${key}\" is not a part of a case") } }
+        if json_part(c, "api") is .None && json_part(c, "screen") is .None { out.push("${id} has neither an \"api\" nor a \"screen\"") }
+        for way in [THROUGH_API, THROUGH_SCREEN] {
+            let steps = match json_part(c, way) { .Some(list) => json_items(list), .None => continue }
+            let place = "${id}, ${way}"
+            if steps.len() > MOST_STEPS { out.push("${place}: ${steps.len()} steps are more than ${MOST_STEPS}") }
+            let checks: u64 = 0
+            let acted = false
+            for n in 0..std.num.min(steps.len(), MOST_STEPS) {
+                let step = steps[n]
+                if json_text(step, "check") is .Some(_) {
+                    checks += 1
+                    if !acted { out.push("${place}, step ${n + 1}: it checks before anything was done") }
+                    if rules.len() > 1 && json_text(step, "rule") is .None { out.push("${place}, step ${n + 1}: the case has ${rules.len()} rules, so its check has to name one") }
+                } else { acted = true }
+                if json_text(step, "rule") is .Some(rule) && !rules.contains(rule) { out.push("${place}, step ${n + 1}: ${rule} is not a rule of the case") }
+                for w in step_faults(step, way, changes) { out.push("${place}, step ${n + 1}: ${w}") }
+            }
+            if checks == 0 { out.push("${place}: it checks nothing") }
+        }
+    }
+    out
+}
+
+fn step_faults(step: str, way: str, changes: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let kind = if json_text(step, "check") is .Some(c) { "check ${c}" } else if json_text(step, "do") is .Some(d) { "do ${d}" } else { "" }
+    if kind.is_empty() { out.push("it has neither a \"do\" nor a \"check\""); return out }
+    let fields = match fields_of("${way} ${kind}") { .Some(names) => names, .None => { out.push("there is no \"${kind}\" for the ${way}"); return out } }
+    let parts = fields.split("|")
+    for need in parts[0].split(" ") { if json_part(step, need) is .None { out.push("\"${kind}\" needs \"${need}\"") } }
+    let may = "${parts[0]} ${parts[1]} do check rule called".split(" ")
+    for key in json_keys(step) { if !may.contains(key) { out.push("\"${kind}\" has no \"${key}\"") } }
+    if json_text(step, "path") is .Some(path) && (kind == "do request" || kind == "do open") {
+        if !path.starts_with("/") || path.starts_with("//") || path.contains("\\") { out.push("\"${path}\" is not a path on the system, which starts with one /") }
+    }
+    if json_text(step, "method") is .Some(method) {
+        if !"GET HEAD POST PUT PATCH DELETE".split(" ").contains(method) { out.push("there is no request method ${method}") }
+        else if !changes && !reads_only(method) { out.push("${method} can change the system, and the plan does not say \"changes\": true") }
+    }
+    if json_part(step, "from") is .Some(_) && (json_number(step, "from") < 100 || json_number(step, "to") > 10_000 || json_number(step, "from") >= json_number(step, "to")) { out.push("its widths go from 100 or more to 10000 or less") }
+    if json_part(step, "shows") is .Some(_) && shown_by(step).all({ s => s.0.is_empty() || s.1.is_empty() }) { out.push("\"shows\" names no text that a picture has to show") }
+    if json_part(step, "at") is .Some(at) { if place_of(at) is .Err(why) { out.push(why) } }
+    out
+}
+
+fn reads_only(method: str) -> bool { method == "GET" || method == "HEAD" || method == "OPTIONS" }
+
+/// The element a plan names: `{"role": "button", "name": "Add"}`, or one of "label", "text", "test_id" and "css", with an
+/// "nth" where there are several.
+fn place_of(at: str) -> Result<Locator, str> {
+    let found: Vec<Locator> = []
+    for key in json_keys(at) {
+        let value = json_text(at, key) ?? ""
+        match key {
+            "role" => found.push(role(value, json_text(at, "name") ?? "").exact())
+            "label" => found.push(label(value).exact())
+            "text" => found.push(text(value).exact())
+            "test_id" => found.push(test_id(value))
+            "css" => found.push(css(value))
+            "name" => { if json_text(at, "role") is .None { return .Err("a \"name\" goes with a \"role\"") } }
+            "nth" => {}
+            _ => return .Err("an element is not found by \"${key}\"")
+        }
+        if value.is_empty() && key != "nth" && key != "name" { return .Err("the element's \"${key}\" is empty") }
+    }
+    if found.len() != 1 { return .Err("an element is named by one of role, label, text, test_id and css, not ${found.len()}") }
+    match json_part(at, "nth") {
+        .None => .Ok(found[0].clone())
+        .Some(n) => try { .Ok(found[0].nth(std.text.parse_i64(n)?)) } catch { _ => .Err("\"nth\" is not a whole number") }
+    }
+}
+
+/// What a picture has to show: `"shows": {"the name registered at the bank": "Eleanor Whitcombe-Hart"}`.
+fn shown_by(step: str) -> Vec<(str, str)> {
+    let shows = json_part(step, "shows") ?? "{}"
+    json_keys(shows).map({ k => (k.clone(), json_text(shows, k) ?? "") })
+}
+
+/// A field of a step as text, a number's or a yes's own included.
+fn given(step: str, name: str) -> str { json_plain(json_part(step, name) ?? "") }
+
+/// Follows the steps of one way through a case.
+fn Page.follow(mut p: Page, steps: Vec<str>, changes: bool) needs { Access } {
+    p.guard = .Some(Guard { origin: origin_of(p.setup.base), changes })
+    // A tab the page opens would not be watched, and neither would a worker of its own that sends its requests.
+    p.conditions.push(Condition { key: "one tab", method: "Page.addScriptToEvaluateOnNewDocument", params: "\"source\":${quoted(ONE_TAB)}" })
+    p.conditions.push(Condition { key: "no workers", method: "Network.setBypassServiceWorker", params: "\"bypass\":true" })
+    let reply = Reply { status: 0, body: "" }
+    for step in steps {
+        if !p.ok() { break }
+        if json_text(step, "rule") is .Some(rule) { p.about(rule) }
+        let at = if json_part(step, "at") is .Some(place) { match place_of(place) { .Ok(l) => l, .Err(_) => css("html") } } else { css("html") }
+        let is = given(step, "is")
+        if json_text(step, "check") is .Some(check) {
+            match check {
+                "status" => p.expect_status(reply, (std.text.parse_u64(is) ?? 0).to_u16())
+                "field" => p.equal(reply.field(given(step, "path")), is, json_text(step, "called") ?? "the answer's ${given(step, "path")}")
+                "text" => p.expect_exact_text(at, is)
+                "holds" => p.expect_text(at, is)
+                "value" => p.expect_value(at, is)
+                "visible" => p.expect_visible(at)
+                "hidden" => p.expect_hidden(at)
+                "count" => p.expect_count(at, std.text.parse_u64(is) ?? 0)
+                "usable" => p.expect_usable(at, json_number(step, "from"), json_number(step, "to"))
+                "readable" => p.expect_readable(at, json_number(step, "from"), json_number(step, "to"))
+                "seen" => p.expect_seen(given(step, "moment"), shown_by(step))
+                _ => p.expect_url(is)
+            }
+            continue
+        }
+        match json_text(step, "do") ?? "" {
+            "request" => { reply = p.request(given(step, "method"), given(step, "path"), json_part(step, "body") ?? "") }
+            "open" => p.goto(given(step, "path"))
+            "fill" => p.fill(at, given(step, "with"))
+            "click" => p.click(at)
+            "choose" => p.choose(at, given(step, "option"))
+            "tick" => p.set_checked(at, given(step, "on") == "true")
+            _ => p.press(given(step, "keys"))
+        }
+    }
+    if p.kept_back.len() == 0 { return }
+    let all = std.text.join(p.kept_back, ", ")
+    // What the page shows after a request of its own was kept back says nothing about the product.
+    p.fault = .None
+    p.block("the plan only reads, and the page sent ${all}")
+}
+
+/// The scheme, host and port of an address.
+fn origin_of(url: str) -> str {
+    let from = (url.find("://") ?? return url.clone()) + 3
+    let rest = url[from..]
+    "${url[0..from]}${rest[0..rest.find("/") ?? rest.len()]}".lower()
+}
+
+/// Whether the guard lets a request of the page through. One to somewhere else is only kept back; one that could change
+/// the system also ends the test, as the plan was to read.
+fn Page.lets(mut p: Page, method: str, url: str) -> bool {
+    let guard = match p.guard { .Some(g) => g.clone(), .None => return true }
+    if !url.starts_with("http") { return true }
+    if origin_of(url) != guard.origin { return false }
+    if guard.changes || reads_only(method) { return true }
+    p.kept_back.push("${method} ${url[guard.origin.len()..]}")
+    false
+}

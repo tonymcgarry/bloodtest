@@ -1,0 +1,141 @@
+/// The tests of a suite before any of them runs, and what the run is held against afterwards: a test that never ran, an
+/// id that two tests share or a rule nobody checked shows up instead of passing unseen.
+namespace bloodtest
+
+/// One test as the suite states it.
+struct Stated { index: u64, title: str, file: str = "", case: Case, skipped: str, picked: bool }
+
+/// Walks through a suite without running its tests.
+fn walk(options: Options, body: (mut Suite) -> ()) -> (Vec<Stated>, Vec<str>) needs { RunnerAccess } {
+    let suite = Suite { options: options.clone(), page: Page.new(setup_of(options)), seen: 0, picked: 0, file: "", listing: true, stated: [], refused: [] }
+    body(mut suite)
+    let Suite { page, stated, refused, .. } = suite
+    page.close()
+    (stated, refused)
+}
+
+/// What is wrong with a suite before it runs: ids used twice, and cases that were asked for and are not there.
+fn wrong_with(stated: Vec<Stated>, refused: Vec<str>, options: Options) -> Vec<str> {
+    if refused.len() > 0 { return refused.clone() }
+    let out: Vec<str> = []
+    for i in 0..stated.len() {
+        let c = stated[i].case
+        if c.id.is_empty() { continue }
+        for j in 0..i {
+            let d = stated[j].case
+            if d.id == c.id && (d.through == c.through || d.through.is_empty() || c.through.is_empty()) { out.push("two tests have the case id ${c.id}: \"${stated[j].title}\" and \"${stated[i].title}\"") }
+        }
+    }
+    for id in cases_asked(options) { if !stated.any({ t => t.case.id == id }) { out.push("no test has the case id ${id}") } }
+    if options.shard.is_empty() && !stated.any({ t => t.picked }) {
+        out.push(if stated.len() == 0 { "the suite states no test" } else { "none of the ${stated.len()} tests is picked, so there is nothing to run" })
+    }
+    out
+}
+
+/// The ids of `--cases`.
+fn cases_asked(options: Options) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in options.cases.split(",") { if !id.trim().is_empty() { out.push(id.trim().clone()) } }
+    out
+}
+
+/// Prints the tests of a suite, for a person or as JSON, and returns the program's exit code.
+fn list(stated: Vec<Stated>, refused: Vec<str>, options: Options) -> u8 needs { std.sys.Stdio } {
+    let wrong = wrong_with(stated, refused, options)
+    let tests: Vec<str> = []
+    for t in stated {
+        if !t.picked { continue }
+        if options.json { tests.push(stated_json(t)); continue }
+        let about = if t.case.id.is_empty() { "" } else { "  [${t.case.id}${if t.case.rules.len() > 0 { ": ${std.text.join(t.case.rules, ", ")}" } else { "" }}]" }
+        say("${t.title}${about}${if t.skipped.is_empty() { "" } else { "  (skipped: ${t.skipped})" }}")
+    }
+    if options.json { say("{\"tests\":[${std.text.join(tests, ",")}],\"wrong\":${std.json.encode(wrong)}}") } else { for w in wrong { std.sys.Stdio.eprintln(w) } }
+    if wrong.len() > 0 { 2 } else { 0 }
+}
+
+fn stated_json(t: Stated) -> str {
+    let skipped = if t.skipped.is_empty() { "" } else { ",\"skipped\":${quoted(t.skipped)}" }
+    "{\"index\":${t.index},\"title\":${quoted(t.title)}${if t.file.is_empty() { "" } else { ",\"file\":${quoted(t.file)}" }},\"case\":${case_json(t.case)}${skipped}}"
+}
+
+/// What is missing from a finished run: tests that never ended, and tests that ended without a verdict.
+fn missing_from(stated: Vec<Stated>, outcomes: Vec<Outcome>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in stated {
+        if !t.picked { continue }
+        let times: u64 = 0
+        for o in outcomes { if o.index == t.index { times += 1 } }
+        if times == 0 { out.push("\"${t.title}\" never ran") }
+        if times > 1 { out.push("\"${t.title}\" has ${times} results") }
+    }
+    for o in outcomes { if o.status == "blocked" || o.status == "inconclusive" { out.push("\"${o.title}\" is ${o.status}: ${json_text(o.line, "reason") ?? "it does not say why"}") } }
+    out
+}
+
+/// One case seen through the API and through the screen.
+struct Pair { id: str, rules: Vec<str>, verdict: str, api: str, screen: str }
+
+/// Holds the two halves of each case against each other. A half that broke down on its way to a check says nothing about
+/// the product, so its pair is incomplete.
+fn pairs_of(stated: Vec<Stated>, outcomes: Vec<Outcome>) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for t in stated {
+        if !t.picked || t.case.through != THROUGH_API { continue }
+        let api = half_of(t.index, outcomes)
+        let screen = ("", "it was not picked")
+        for u in stated { if u.picked && u.case.id == t.case.id && u.case.through == THROUGH_SCREEN { screen = half_of(u.index, outcomes) } }
+        let verdict = if api.0.is_empty() || screen.0.is_empty() { "incomplete" } else {
+            match (api.0 == "right", screen.0 == "right") {
+                (true, true) => "both correct"
+                (true, false) => "UI wrong"
+                (false, true) => "API wrong"
+                (false, false) => "both wrong"
+            }
+        }
+        out.push(Pair { id: t.case.id.clone(), rules: t.case.rules.clone(), verdict, api: api.1.clone(), screen: screen.1.clone() })
+    }
+    out
+}
+
+/// "right", "wrong" or nothing, and what was seen.
+fn half_of(index: u64, outcomes: Vec<Outcome>) -> (str, str) {
+    for o in outcomes {
+        if o.index != index { continue }
+        let why = json_text(o.line, "error") ?? (json_text(o.line, "reason") ?? "")
+        if o.status == "passed" { return ("right", "as the rule says") }
+        if o.status == "failed" && (json_part(o.line, "atCheck") ?? "") == "true" { return ("wrong", why) }
+        return ("", why)
+    }
+    ("", "it never ran")
+}
+
+fn pair_json(p: Pair) -> str {
+    "{\"case\":${quoted(p.id)},\"rules\":${std.json.encode(p.rules)},\"verdict\":${quoted(p.verdict)},\"api\":${quoted(p.api)},\"screen\":${quoted(p.screen)}}"
+}
+
+/// How far each rule of the run's cases was checked: `{"rule","passed","failed","cases","exercisedOnly"}`.
+fn rules_json(outcomes: Vec<Outcome>) -> str {
+    let names: Vec<str> = []
+    for o in outcomes {
+        for r in std.json.decode<Vec<str>>(json_at(o.line, "case.rules") ?? "[]") ?? [] { if !names.contains(r) { names.push(r.clone()) } }
+    }
+    let out: Vec<str> = []
+    for rule in names {
+        let passed: u64 = 0
+        let failed: u64 = 0
+        let only: Vec<str> = []
+        for o in outcomes {
+            let i: u64 = 0
+            while json_at(o.line, "proofs.${i}") is .Some(proof) {
+                i += 1
+                if json_text(proof, "rule") != .Some(rule.clone()) { continue }
+                passed += json_number(proof, "passed")
+                failed += json_number(proof, "failed")
+            }
+            if (std.json.decode<Vec<str>>(json_part(o.line, "exercisedOnly") ?? "[]") ?? []).contains(rule) { only.push(o.title.clone()) }
+        }
+        out.push("{\"rule\":${quoted(rule)},\"passed\":${passed},\"failed\":${failed},\"exercisedOnly\":${std.json.encode(only)}}")
+    }
+    std.text.join(out, ",")
+}

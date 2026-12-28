@@ -47,7 +47,7 @@ pub fn Page.query_together(mut p: Page, statements: Vec<str>) -> Vec<Ran> needs 
         args.push(sql.clone())
         programs.push(args)
     }
-    p.together("db", "query", programs)
+    p.ran_together("db", "query", programs)
 }
 
 /// The rows a client printed: a JSON list of objects, or columns under their names, parted by commas or tabs.

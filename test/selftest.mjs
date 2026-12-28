@@ -1,6 +1,6 @@
 /**
  * Builds suites/selftest.blood and suites/tour.blood, serves what they test and checks what bloodtest reports: every test passes except
- * those titled "[fails]", which must fail and say why.
+ * those titled "[fails]", which must fail and say why. Then it runs the folder of tests in test/suite with run-suite.sh.
  *
  *   node test/selftest.mjs <browser> [<browser> …]
  *
@@ -29,6 +29,8 @@ const FAILURES = {
   "[fails] a broken rule comes down to the smallest case": /the smallest that does is \(700\): it is not/,
   "[fails] rules find what keeps people out": /names no language.*without words for it.*without a label.*contrast of/,
   "[fails] a picture shows what moved": /% of the points differ/,
+  "[fails] what a search shows depends on which answer is last": /bo.*b/,
+  "[fails] a banner covers a button at some widths": /701.*799/,
 };
 
 const page = readFileSync(join(root, "test/page.html"), "utf8");
@@ -40,6 +42,12 @@ $("wait").onclick = () => setTimeout(() => { $("waited").textContent = "a minute
 $("send").onclick = post; addEventListener("online", post);
 </script></html>`;
 const BARRIERS = `<!DOCTYPE html><title>Barriers</title><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="9" height="9"><input><p style="color:#bbb">Hard to read</p>`;
+/** Shows whichever answer comes last, which is not always the last one asked for. */
+const SEARCH = `<!DOCTYPE html><html lang="en"><title>Search</title><link rel="icon" href="data:,"><input id="q" autofocus><p id="found"></p><script>
+const q = document.getElementById("q"); q.focus();
+q.oninput = async () => { document.getElementById("found").textContent = await (await fetch("/find?q=" + q.value)).json(); };
+</script></html>`;
+const BANNER = `<!DOCTYPE html><html lang="en"><title>Pay</title><link rel="icon" href="data:,"><style>#banner{display:none;position:fixed;inset:0;background:#fff}@media (min-width:701px) and (max-width:799px){#banner{display:block}}</style><button>Pay</button><div id="banner">Offer</div></html>`;
 let soldOut = false;
 
 const server = createServer((req, res) => {
@@ -50,6 +58,8 @@ const server = createServer((req, res) => {
   } else if (req.url === "/api/rate") json(200, { rate: 99 });
   else if (req.url === "/seat") { json(soldOut ? 409 : 201, {}); soldOut = true; }
   else if (req.url === "/invoices/1") json(req.headers["x-person"] === "ada" ? 200 : 404, {});
+  else if (req.url.startsWith("/delivery/")) json(200, { price: Number(req.url.slice(10)) >= 50 ? 0 : 5 });
+  else if (req.url === "/api/orders") json(404, {});
   else if (req.url.startsWith("/split/")) json(200, { sum: Number(req.url.slice(7)) });
   else if (req.url === "/pay") {
     let text = "";
@@ -65,7 +75,7 @@ const server = createServer((req, res) => {
   }
   else {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    res.end(req.url === "/statement" ? "<!DOCTYPE html><title>Statement</title><p>Nothing here yet</p>" : page);
+    res.end(req.url === "/search" ? SEARCH : req.url === "/banner" ? BANNER : req.url === "/statement" ? "<!DOCTYPE html><title>Statement</title><p>Nothing here yet</p>" : page);
   }
 });
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
@@ -110,8 +120,14 @@ try {
     const env = { PICTURES: join(scratch, `pictures-${i}`) }, evidence = join(scratch, `evidence-${i}`);
     mkdirSync(env.PICTURES);
     await run(tour, browser, ["--grep", "looks as it did"], { ...env, BLOODTEST_PICTURES: "new" });
-    check(await run(tour, browser, ["--evidence", evidence], env), 14, `tour, ${browser}`);
+    check(await run(tour, browser, ["--evidence", evidence], env), 19, `tour, ${browser}`);
     assert.ok(readdirSync(evidence, { recursive: true }).some((name) => name.endsWith(".png")), "the evidence has no picture of the difference");
+    const report = join(scratch, "folder.json"), folder = join(root, "test/suite");
+    await new Promise((done, fail) => spawn(join(root, "bloodtest/run-suite.sh"), [folder, "--browser", browser, "--base-url", url, "--report", report], { stdio: "ignore" }).on("error", fail).on("close", done));
+    const files = JSON.parse(readFileSync(report, "utf8")).suites.map((suite) => [suite.file, suite.specs.map((spec) => spec.tests[0].results.at(-1).status)]);
+    // Cancelling an order is not built, and its test says so.
+    assert.deepEqual(files, [["specs/orders.spec.blood", ["passed", "failed"]], ["specs/payees.spec.blood", ["passed"]]]);
+    console.log(`ok: a folder of tests (${browser})`);
   }
 } finally {
   server.closeAllConnections();

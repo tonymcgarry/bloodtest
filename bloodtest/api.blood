@@ -22,8 +22,8 @@ pub fn Reply.field(r: Reply, path: str) -> str { json_at(r.body, path) ?? "" }
 
 /// Fails the test when an answer has another status, and says what it was.
 pub fn Page.expect_status(mut p: Page, reply: Reply, status: u16) needs { Access } {
-    if reply.status == status { return }
-    p.fail("wanted status ${status}, got ${reply.status}: ${reply.body[0..std.text.floor_char_boundary(reply.body, std.num.min(reply.body.len(), 200))]}")
+    let fault: Option<Fault> = if reply.status == status { .None } else { .Some(Fault.new("wanted status ${status}, got ${reply.status}: ${reply.body[0..std.text.floor_char_boundary(reply.body, std.num.min(reply.body.len(), 200))]}")) }
+    p.held("expect status ${status}", fault, "${status}", "${reply.status}")
 }
 
 /// Sends a request with the run's headers. `body` is JSON text, or empty for none. Any status is an
@@ -34,6 +34,7 @@ pub fn Page.request(mut p: Page, method: str, path: str, body: str) -> Reply nee
 
 fn Page.asked(mut p: Page, step: str, headers: Vec<(str, str)>, method: str, path: str, body: str) -> Reply needs { Access } {
     if !p.ok() { return Reply { status: 0, body: "" } }
+    if !reads_only(method) { p.wrote = true }
     let started = std.perf.now_ns()
     let url = p.address(path)
     let limit = p.setup.timeout_ms

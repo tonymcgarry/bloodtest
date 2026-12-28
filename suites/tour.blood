@@ -71,6 +71,28 @@ pub fn main() -> u8 {
                 page.goto("/barriers")
                 page.expect_accessible()
             }
+            t.both(bloodtest.case("RATE-1", ["the rate is 99"]), "the rate", { page =>
+                page.equal(page.request("GET", "/api/rate", "").field("rate"), "99", "the rate")
+            }, { page =>
+                page.goto("/payees")
+                page.click(bloodtest.role("button", "Rate"))
+                page.expect_exact_text(bloodtest.css("#rate"), "99")
+            })
+            t.test("[fails] what a search shows depends on which answer is last") { page =>
+                let answers: Vec<bloodtest.Late> = [bloodtest.staged("b", "/find?q=b", "\"Berlin\""), bloodtest.staged("bo", "/find?q=bo", "\"Boise\"")]
+                page.expect_any_order("the last search shows", answers, { p =>
+                    p.goto("/search")
+                    p.type_text("bo")
+                }, { p => p.expect_exact_text(bloodtest.css("#found"), "Boise") })
+            }
+            t.test("[fails] a banner covers a button at some widths") { page =>
+                page.goto("/banner")
+                page.expect_usable(bloodtest.role("button", "Pay"), 600, 1000)
+            }
+            t.test("a delivery is free from fifty on") { page =>
+                let varies: Vec<bloodtest.Vary> = [bloodtest.vary("amount", ["50", "49", "51", "0"])]
+                page.expect_rule("free from fifty", varies, { v => if v.whole("amount") >= 50 { "0" } else { "5" } }, { p, v => p.request("GET", "/delivery/${v.get("amount")}", "").field("price") })
+            }
             t.test("[fails] a picture shows what moved") { page =>
                 page.goto("/conditions?moved")
                 page.expect_looks_like("${std.sys.Env.var("PICTURES") ?? "."}/conditions.png", 0.1)

@@ -56,7 +56,7 @@ fn made(index: u64, status: str, line: str, note: str) -> Outcome {
 }
 
 test "the report keeps failures, skips and what the second browser said" {
-    let report = report_json([made(0, "passed", "{}", "failed in A, passed in B"), made(1, "failed", "{\"error\":\"why\"}", ""), made(2, "skipped", "{\"reason\":\"later\"}", "")], [], 9)
+    let report = report_json([], [made(0, "passed", "{}", "failed in A, passed in B"), made(1, "failed", "{\"error\":\"why\"}", ""), made(2, "skipped", "{\"reason\":\"later\"}", "")], [], [], 9)
     assert json_at(report, "suites.0.specs.0.ok") == .Some("true")
     assert json_at(report, "suites.0.specs.0.tests.0.annotations.0.description") == .Some("failed in A, passed in B")
     assert json_at(report, "suites.0.specs.1.tests.0.results.0.error.message") == .Some("why")
@@ -130,6 +130,7 @@ test "secrets are masked in JSON, forms and addresses, and by value" {
     assert masked("{\"token\":\"a\\\"b\",\"id\":7}", none) == "{\"token\":\"••••\",\"id\":7}"
     assert masked("{\"tokens\":[{\"access_token\":\"x\",\"kind\":\"k\"}]}", none) == "{\"tokens\":[{\"access_token\":\"••••\",\"kind\":\"k\"}]}"
     assert masked("/pay?api_key=abc&amount=5", none) == "/pay?api_key=••••&amount=5"
+    assert without("\"title\":\"GET /rate?token=abcd\",\"error\":\"asked \\\"/a?pin=1\\\" twice\"", none) == "\"title\":\"GET /rate?token=••••\",\"error\":\"asked \\\"/a?pin=••••\\\" twice\""
     assert masked("user=ada&password=p", none) == "user=ada&password=••••"
     assert masked("sent hunter2 to ada", ["hunter2", "a"]) == "sent •••• to ada"
     // Names that only look alike are left, and so is text that is not JSON at all.
@@ -321,4 +322,79 @@ test "scores are looked at by slice, with how sure they are" {
     let same: Vec<Score> = []
     for _i in 0..20 { same.push(Score { id: "c", slice: "all", value: 100 }) }
     assert by_slice(same)[0].said() == "100.0 (±15.0, 20 samples)"
+}
+
+fn read_as(label: str, text: str, whole: str) -> Reading { Reading { label: label.clone(), text: text.clone(), whole: whole.clone(), place: [10, 10, 100, 20] } }
+
+fn verdict_on(readings: Vec<Reading>) -> str {
+    let wanted: Vec<(str, str)> = [("you", "Ann Lee"), ("the bank", "Anna Leeds")]
+    match judged(wanted, readings, 400, 300) { .Held => "held", .Wrong { why, .. } => why, .Unclear { why } => "unclear: ${why}" }
+}
+
+test "what a reader says is compared here, and a doubt never passes" {
+    assert verdict_on([read_as("you", "ANN  LEE ", "yes"), read_as("the bank", "Anna Leeds", "yes")]) == "held"
+    assert verdict_on([read_as("you", "Anna Leeds", "yes"), read_as("the bank", "Ann Lee", "yes")]) == "\"Anna Leeds\" is shown as you, and it is the bank"
+    assert verdict_on([read_as("you", "Ann Lee", "yes"), read_as("the bank", "Anna", "no")]) == "the bank cannot be read in full: only \"Anna\" can, and it is \"Anna Leeds\""
+    assert verdict_on([read_as("the bank", "Anna Leeds", "yes")]) == "unclear: nothing was read as you"
+    assert verdict_on([read_as("you", "Ann Lee", "perhaps"), read_as("the bank", "Bob", "yes")]) == "\"Bob\" is shown as the bank, not \"Anna Leeds\""
+    let off = read_as("you", "Ann Lee", "yes")
+    off.place = [390, 10, 100, 20]
+    assert verdict_on([off, read_as("the bank", "Anna Leeds", "yes")]) == "unclear: where you is was not said"
+}
+
+fn tried_at(w: u64) -> Tried { Tried { width: w, why: "", shape: "" } }
+
+test "widths that were all tried are told from those that were sampled" {
+    assert closely([tried_at(320), tried_at(336), tried_at(337), tried_at(338), tried_at(339), tried_at(352)]) == "; every width was tried from 336 to 339, and the others were sampled"
+    assert closely([tried_at(320), tried_at(336)]) == "; the widths in between were not"
+    assert closely([tried_at(320), tried_at(321)]) == ""
+}
+
+test "every order of a few answers, the ones that swap least first" {
+    let all = orders_of(["a", "b", "c"])
+    assert all.len() == 6
+    assert all[0] == ["a", "b", "c"]
+    assert beside(all[0], all[1])
+    assert beside(all[0], all[2])
+    assert all[5] == ["c", "b", "a"]
+    assert !beside(all[0], all[5])
+    assert orders_of(["a", "b", "c", "d"]).len() == 24
+}
+
+test "a family changes one value before it changes two" {
+    let all = variants_of([vary("after", ["119", "121"]), vary("payee", ["Ann", "Bob", "Cy"])])
+    assert all.len() == 6
+    assert all.map({ v => v.changed.len() }) == [0, 1, 1, 1, 2, 2]
+    assert all[1].get("after") == "121"
+    assert all[1].get("payee") == "Ann"
+    assert all[5].said() == "after 121 and payee Cy"
+}
+
+fn watched_for(from: u64, frames: u64, gaps: Vec<Vec<u64>>) -> str {
+
+    let w = Watched { glimpses: [Glimpse { from: 0, to: from, frames: 3, holds: true, state: "a" }, Glimpse { from, to: from + 20, frames, holds: false, state: "b" }], gaps: gaps.clone(), frames: 9, lost: 0 }
+    match watched(w) { .Held => "held", .Wrong { why, .. } => why, .Unclear { .. } => "unclear" }
+}
+
+test "a state counts when a frame showed it, and is not clear when no frame was drawn" {
+    assert watched_for(50, 2, []) == "from 50 to 70 ms, in 2 frames, the page showed b. Before it: a"
+    assert watched_for(50, 0, []) == "held"
+    assert watched_for(50, 0, [[10, 200]]) == "unclear"
+}
+
+test "two browsers are told apart at the first step that differs" {
+    let step = "{\"title\":\"click it\",\"status\":\"passed\",\"on\":{\"target\":\"<a>\",\"box\":[10,10,20,20],\"events\":[\"click\"]}}"
+    let names = ("one", "two")
+    assert first_difference([step.clone()], [step.clone()], names) == "Every step was alike"
+    assert first_difference([step.clone()], [step.replace("[10,10", "[40,10")], names) == "Step 1, click it: it is at 10, 10, 20 by 20 in one, and at 40, 10, 20 by 20 in two"
+    assert first_difference([step.clone()], [step.replace("[10,10", "[14,10")], names) == "Every step was alike"
+    assert first_difference([step.clone()], [step.replace("<a>", "<b>")], names) == "Step 1, click it: the press landed on <a> in one, and <b> in two"
+}
+
+test "an oversell, a false confirmation and a silent write are three things" {
+    assert shared_out(1, 1, 1) == ""
+    assert shared_out(1, 2, 2).starts_with("an oversell")
+    assert shared_out(1, 1, 2).starts_with("a misleading confirmation")
+    assert shared_out(2, 2, 1).starts_with("a silent write")
+    assert shared_out(1, 0, 0) == "nobody got it"
 }

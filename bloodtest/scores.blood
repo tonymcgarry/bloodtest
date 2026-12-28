@@ -92,7 +92,7 @@ pub fn Page.expect_judge(mut p: Page, rubric: str, labelled: Vec<DataRow>, least
         if says != row.get("label") { found.push(Difference { record: row.get("answer"), column: "", wanted: row.get("label"), got: "is ${says} to the judge" }) }
     }
     let title = "the judge agrees with people on ${least}% or more of ${counted(labelled.len(), "answer")}"
-    if (labelled.len() - found.len()) * 100 >= least * labelled.len() { let _ = p.settle<()>(title, started, .Ok(())); return }
+    if (labelled.len() - found.len()) * 100 >= least * labelled.len() { let _ = p.proved<()>(title, started, .Ok(()), "${least}%", "${labelled.len() - found.len()} of ${labelled.len()}"); return }
     p.found(title, started, found)
 }
 

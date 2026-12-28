@@ -1,0 +1,211 @@
+/// The exact widths of a window at which something stops working. A range is first tried at steps, and at both sides of
+/// every width the page's own style names. Wherever the answer or the arrangement of the page then differs between two
+/// neighbours, every width in between is tried, so a fault is named from its first width to its last.
+///
+/// The window is that of a desktop browser made narrow. A phone of the same width can lay a page out differently.
+namespace bloodtest
+
+/// The steps a range is first tried at.
+const STRIDE: u64 = 16
+
+/// What was found at one width: why it does not work, empty when it does, and the arrangement of the page.
+@derive(std.Json)
+struct Tried { width: u64, why: str, shape: str }
+
+/// Widths that were all tried, or all fail for one reason.
+struct Stretch { from: u64, to: u64, why: str }
+
+/// The widths the page's style names, as `[…]`.
+const NAMED: str = r#"(() => {
+  const found = new Set();
+  const look = (rules) => { for (const rule of rules ?? []) {
+    for (const [, n, unit] of (rule.media?.mediaText ?? rule.conditionText ?? "").matchAll(/([\d.]+)(px|r?em)/g)) found.add(Math.round(Number(n) * (unit === "px" ? 1 : 16)));
+    look(rule.cssRules);
+  } };
+  for (const sheet of document.styleSheets) { try { look(sheet.cssRules); } catch { /* a sheet of another site */ } }
+  return JSON.stringify([...found]);
+})()"#
+
+/// Whether the element can be pressed, or its text read, in the window as it is now. It is scrolled to first, as a person
+/// would, and tried at three heights of the window, since what covers it may stay where it is.
+const REACH: str = r#"async (all, reading) => {
+  const { where, shown, top, within, whole, frame } = __bloodtest;
+  await frame(); await frame();
+  let shape = 7;
+  const add = (n) => { shape = (shape * 31 + n) | 0; };
+  for (const el of document.body.querySelectorAll("*")) {
+    if (!shown(el)) { add(1); continue; }
+    const css = getComputedStyle(el), before = el.previousElementSibling;
+    for (const c of css.display + css.position + css.cssFloat) add(c.charCodeAt(0));
+    if (before && shown(before)) add(el.getBoundingClientRect().top >= before.getBoundingClientRect().bottom - 1 ? 2 : 3);
+  }
+  const say = (why) => ({ width: innerWidth, why, shape: String(shape) });
+  const seen = all.filter(shown);
+  if (!seen.length) return say(all.length ? "it is not shown" : "it is not on the page");
+  if (seen.length > 1) return say(`${seen.length} elements match`);
+  const el = seen[0];
+  if (!reading && el.matches(":disabled")) return say("it is disabled");
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  const parts = () => (reading ? [...range.getClientRects()].filter((b) => b.width > 1 && b.height > 1) : [el.getBoundingClientRect()]);
+  const home = whole(el), label = el.closest("label");
+  const fault = (box) => {
+    const y = box.top + box.height / 2;
+    for (const x of reading ? [box.left + 1, box.left + box.width / 2, box.right - 1] : [box.left + box.width / 2]) {
+      if (x < 0 || x > innerWidth || y < 0 || y > innerHeight) return "it is outside the window";
+      const hit = top(x, y);
+      if (hit && (within(hit, home) || (!reading && label && within(hit, label)))) continue;
+      if (!hit || within(home, hit)) return "it is cut off";
+      return reading ? `${where(hit)} is in front of it` : `${where(hit)} gets the click`;
+    }
+    return "";
+  };
+  if (!parts().length) return say("it has no text");
+  el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+  for (let i = 0; i < parts().length; i++) {
+    let why = fault(parts()[i]), first = why;
+    for (const at of [0.5, 0.2, 0.8]) {
+      if (!why) break;
+      const box = parts()[i];
+      if (!box) break;
+      scrollBy({ top: box.top + box.height / 2 - innerHeight * at, behavior: "instant" });
+      why = fault(parts()[i] ?? box);
+    }
+    if (why) return say(first);
+  }
+  return say("");
+}"#
+
+/// Text can be hidden by what lets clicks through, so to read, everything takes part.
+const ALL_TAKE_PART: str = "(() => { const s = document.createElement('style'); s.id = '__bloodtest-solid'; s.textContent = '*{pointer-events:auto!important}'; document.documentElement.append(s); return ''; })()"
+
+/// Fails the test when the element cannot be pressed at some width of the window from `from` to `to`, and says from which
+/// width to which, what gets the click instead, and the nearest widths at which it works.
+pub fn Page.expect_usable(mut p: Page, at: Locator, from: u64, to: u64) needs { Access } { p.search(at, false, between(from, to), true) }
+
+/// The same for text that has to be read in full: that nothing is in front of it and no part of it is cut off.
+pub fn Page.expect_readable(mut p: Page, at: Locator, from: u64, to: u64) needs { Access } { p.search(at, true, between(from, to), true) }
+
+/// Holds the element to just these widths, such as the ones at both ends of a fault that `expect_usable` once found.
+pub fn Page.expect_usable_at(mut p: Page, at: Locator, widths: Vec<u64>) needs { Access } { p.search(at, false, widths, false) }
+
+/// Holds text to just these widths.
+pub fn Page.expect_readable_at(mut p: Page, at: Locator, widths: Vec<u64>) needs { Access } { p.search(at, true, widths, false) }
+
+fn between(from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = from
+    while at < to { out.push(at); at += STRIDE }
+    out.push(to)
+    out
+}
+
+fn Page.search(mut p: Page, at: Locator, reading: bool, widths: Vec<u64>, closer: bool) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let what = if reading { "read" } else { "pressed" }
+    let title = "expect ${at} can be ${what} at ${if closer { "widths ${widths[0]} to ${widths[widths.len() - 1]}" } else { "${counted(widths.len(), "width")}" }}"
+    if widths.any({ w => w < 100 || w > 10_000 }) || widths[0] > widths[widths.len() - 1] {
+        let _ = p.settle<()>(title, started, .Err(Fault.new("a width is from 100 to 10000, and the first is the smallest")))
+        return
+    }
+    let tried: Vec<Tried> = []
+    let result: Result<str, Fault> = try {
+        p.open()?
+        let high = std.text.parse_u64(p.evaluate("String(innerHeight)", 5_000)?) ?? 720
+        let _ = p.evaluate(STILL, 15_000)?
+        if reading { let _ = p.evaluate(ALL_TAKE_PART, 5_000)? }
+        let first = widths.clone()
+        if closer {
+            for n in std.json.decode<Vec<u64>>(p.evaluate(NAMED, 5_000)?) ?? [] {
+                for w in [std.num.max(n, 1) - 1, n, n + 1] { if w > widths[0] && w < widths[widths.len() - 1] { first.push(w) } }
+            }
+            first.sort()
+        }
+        for w in first { if tried.is_empty() || tried[tried.len() - 1].width != w { tried.push(p.reach(at, reading, w, high)?) } }
+        if closer {
+            let all: Vec<Tried> = []
+            for i in 0..tried.len() {
+                all.push(tried[i].clone())
+                if i + 1 == tried.len() || (tried[i].why == tried[i + 1].why && tried[i].shape == tried[i + 1].shape) { continue }
+                for w in tried[i].width + 1..tried[i + 1].width { all.push(p.reach(at, reading, w, high)?) }
+            }
+            tried = all
+        }
+        let faults = p.widths_at_fault(tried, what, at, reading)
+        if !faults.is_empty() && p.record.on() {
+            // Both sides of the first edge, for a person to see.
+            for (w, why) in edges(tried) {
+                let _ = p.reach(at, reading, w, high)?
+                let _ = p.evaluate("document.getElementById('__bloodtest-solid')?.remove()", 5_000)?
+                p.picture("${w} wide: ${if why.is_empty() { "it can be ${what}" } else { why }}", !why.is_empty(), true)
+            }
+        }
+        let _ = p.evaluate("for (const id of ['still', 'solid']) document.getElementById('__bloodtest-' + id)?.remove(); ''", 5_000)?
+        let before = p.conditions.filter({ c => c.key == "window" })
+        if before.len() > 0 { p.apply(before[0])? } else { let _ = p.send("Emulation.clearDeviceMetricsOverride", "{}", 5_000)? }
+        if !faults.is_empty() { fail Fault.new(faults) }
+        .Ok("at all ${counted(tried.len(), "width")} tried${closely(tried)}")
+    } catch { f => .Err(f) }
+    let seen = match result { .Ok(text) => text.clone(), .Err(f) => f.message.clone() }
+    let done: Result<(), Fault> = match move result { .Ok(_) => .Ok(()), .Err(f) => .Err(f) }
+    let _ = p.proved<()>(title, started, done, "at every width", seen)
+}
+
+/// Makes the window this wide and looks.
+fn Page.reach(mut p: Page, at: Locator, reading: bool, width: u64, high: u64) -> Tried needs { Access } fails { Fault } {
+    p.apply(window(width, high, 1.0, false))?
+    let found = p.engine("\"op\":\"eval_all\",\"at\":${at.steps_json()},\"key\":${quoted("(all) => (${REACH})(all, ${reading})")}", 5_000)?
+    let t = std.json.decode<Tried>(found) ?? Tried { width, why: "the page did not say", shape: "" }
+    t.width = width
+    t
+}
+
+/// The faults from first width to last, or nothing.
+fn Page.widths_at_fault(p: Page, tried: Vec<Tried>, what: str, at: Locator, reading: bool) -> str {
+    let bad: Vec<Stretch> = []
+    let last = ""
+    for t in tried {
+        if !t.why.is_empty() && t.why == last { bad[bad.len() - 1].to = t.width } else if !t.why.is_empty() { bad.push(Stretch { from: t.width, to: t.width, why: t.why.clone() }) }
+        last = t.why.clone()
+    }
+    if bad.len() == 0 { return "" }
+    let out: Vec<str> = []
+    for s in bad { out.push("it cannot be ${what} ${if s.from == s.to { "at ${s.from}" } else { "from ${s.from} to ${s.to}" }} CSS pixels: ${s.why}") }
+    let edge: Vec<str> = []
+    let good: Vec<str> = []
+    for i in 0..tried.len() {
+        let here = tried[i].why.is_empty()
+        let differs = (i > 0 && tried[i - 1].why.is_empty() != here) || (i + 1 < tried.len() && tried[i + 1].why.is_empty() != here)
+        if differs { edge.push("${tried[i].width}") }
+        if differs && here { good.push("${tried[i].width}") }
+    }
+    let works = if good.len() == 0 { "It works at none of the ${tried.len()} widths tried" } else { "It works at ${std.text.join(good, " and ")}" }
+    let keep = if edge.len() == 0 { "" } else { ". To hold it to these widths: page.expect_${if reading { "readable" } else { "usable" }}_at(…, [${std.text.join(edge, ", ")}])" }
+    "${std.text.join(out, "; ")}. ${works}${closely(tried)}${keep}"
+}
+
+/// Which widths were all tried, and that the rest were only sampled.
+fn closely(tried: Vec<Tried>) -> str {
+    let runs: Vec<str> = []
+    let from = 0u64
+    let gaps = false
+    for i in 0..tried.len() {
+        let ends = i + 1 == tried.len() || tried[i + 1].width != tried[i].width + 1
+        if !ends { continue }
+        if i + 1 < tried.len() { gaps = true }
+        if i > from + 1 { runs.push("${tried[from].width} to ${tried[i].width}") }
+        from = i + 1
+    }
+    if !gaps { return "" }
+    if runs.len() == 0 { return "; the widths in between were not" }
+    "; every width was tried from ${std.text.join(runs, ", from ")}, and the others were sampled"
+}
+
+/// The first width that fails and its neighbour that works.
+fn edges(tried: Vec<Tried>) -> Vec<(u64, str)> {
+    for i in 0..tried.len() {
+        if i > 0 && tried[i].why.is_empty() != tried[i - 1].why.is_empty() { return [(tried[i - 1].width, tried[i - 1].why.clone()), (tried[i].width, tried[i].why.clone())] }
+    }
+    [(tried[0].width, tried[0].why.clone())]
+}

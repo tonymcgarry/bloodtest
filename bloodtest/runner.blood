@@ -1,7 +1,7 @@
 /// The runner: one warm browser, several workers, and what came of each test.
 namespace bloodtest
 
-/// The marker that live events start with.
+/// What a line that `--live` prints starts with.
 const LIVE_MARK: str = "@@BLOODTEST-STEP@@"
 
 /// Lets every worker claim tests.
@@ -25,27 +25,43 @@ struct Run {
     folder: str,
     path: Option<str>,
     browser: Option<Browser>,
+    /// How many tests there are to run, and so the most workers there is work for.
+    tests: u64,
     outcomes: Vec<Outcome>,
     faults: Vec<str>,
+    compared: Vec<Compared>,
+    /// Whether the pass under way is the second browser's, whose evidence has a place of its own.
+    second: bool,
     most: u64,
     pace: Pace,
 }
 
-fn run_all(options: Options) -> u8 needs { RunnerAccess } {
+fn run_all(options: Options, stated: Vec<Stated>, refused: Vec<str>) -> u8 needs { RunnerAccess } {
     let started = std.perf.now_ns()
+    let wrong = wrong_with(stated, refused, options)
+    if wrong.len() > 0 {
+        if options.report is .Some(path) { let _ = try { std.sys.write_text(path, report_json(stated, [], wrong, [], 0))?; true } catch { std.sys.IoError { .. } => false } }
+        return summary(stated, [], wrong, 0, 0)
+    }
+    let tests: u64 = 0
+    for t in stated { if t.picked { tests += 1 } }
+    if options.live { say("${LIVE_MARK}{\"kind\":\"discovered\",\"totalTests\":${tests}}") }
     let folder = try { scratch_folder()? } catch { Fault { message, .. } => { std.sys.Stdio.eprintln(message); return 2 } }
-    let run = Run { options: options.clone(), folder: folder.clone(), path: options.browser.clone(), browser: .None, outcomes: [], faults: [], most: 0, pace: Pace { since: 0, done: 0, spent_ms: 0, before: .None, not_before: 0 } }
+    let run = Run { options: options.clone(), folder: folder.clone(), path: options.browser.clone(), browser: .None, tests, outcomes: [], faults: [], compared: [], second: false, most: 0, pace: Pace { since: 0, done: 0, spent_ms: 0, before: .None, not_before: 0 } }
     run.pass("first", "")
     run.stop_browser()
-    if options.confirm is .Some(second) { run.confirm(second) }
+    if options.compare is .Some(second) { run.compare(second) } else if options.confirm is .Some(second) { run.confirm(second) }
     run.outcomes.sort_by { a, b => a.index.cmp(b.index) }
+    run.compared.sort_by { a, b => a.index.cmp(b.index) }
+    for gap in missing_from(stated, run.outcomes) { run.faults.push(gap.clone()) }
     let ms = (std.perf.now_ns() - started) / 1_000_000
     if options.report is .Some(path) {
-        let report = report_json(run.outcomes, run.faults, ms)
+        folders_for(path)
+        let report = report_json(stated, run.outcomes, run.faults, run.compared, ms)
         try { std.sys.write_text(path, report)? } catch { std.sys.IoError { .. } => run.faults.push("the report could not be written to ${path}") }
     }
     try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { .. } => {} }
-    let code = summary(run.outcomes, run.faults, ms, run.most)
+    let code = summary(stated, run.outcomes, run.faults, ms, run.most)
     run.finish()
     code
 }
@@ -62,6 +78,7 @@ fn Run.confirm(mut run: Run, second: str) needs { RunnerAccess } {
     run.path = .Some(second.clone())
     run.options.ws = .None
     run.outcomes = []
+    run.tests = only.len()
     run.pass("second", std.text.join(only, ","))
     run.stop_browser()
     for o in mut run.outcomes {
@@ -81,7 +98,8 @@ fn Run.pass(mut run: Run, name: str, only: str) needs { RunnerAccess } {
     let workers: Vec<Worker> = []
     let cores = std.num.max(1, Crowd.cores())
     let fixed = run.options.workers > 0
-    let allowed = if fixed { run.options.workers } else { cores }
+    // More workers than tests would only walk through the suite and end.
+    let allowed = std.num.min(run.tests, if fixed { run.options.workers } else { cores })
     allow(claims, allowed)
     for i in 0..allowed { run.start_worker(mut workers, i, claims, only) }
     let started = allowed
@@ -89,8 +107,16 @@ fn Run.pass(mut run: Run, name: str, only: str) needs { RunnerAccess } {
     let looked = std.sys.Clock.now()
     let all_claimed = false
     let busy = true
+    let stop = std.sys.Env.var("BLOODTEST_STOP") ?? ""
+    let stopped = false
     while busy {
         busy = false
+        // A file at this path ends the run, with its workers and its browser, which a signal would leave behind.
+        if !stop.is_empty() && !stopped && (std.sys.Fs.exists(stop) ?? false) {
+            stopped = true
+            run.faults.push("the run was stopped")
+            for w in mut workers { w.done = true; w.now = .None }
+        }
         let running: u64 = 0
         for w in workers { if w.now is .Some(_) { running += 1 } }
         run.most = std.num.max(run.most, running)
@@ -100,7 +126,7 @@ fn Run.pass(mut run: Run, name: str, only: str) needs { RunnerAccess } {
             if ticks is .Some(before) && after is .Some(now) && read_memory() is .Some(memory) {
                 let next = run.pace.step(allowed, balanced(allowed, cores, room_between(before, now, memory)), looked)
                 if next != allowed { allow(claims, next) }
-                while started < next { run.start_worker(mut workers, started, claims, only); started += 1 }
+                while started < std.num.min(next, run.tests) { run.start_worker(mut workers, started, claims, only); started += 1 }
                 allowed = next
             }
             ticks = after
@@ -119,7 +145,11 @@ fn Run.pass(mut run: Run, name: str, only: str) needs { RunnerAccess } {
             }
         }
     }
-    for w in move workers { let _ = try { w.child.close_exit()? } catch { std.sys.IoError { .. } => .Unknown } }
+    for w in move workers {
+        let Worker { child, .. } = w
+        if stopped { child.abort(); continue }
+        let _ = try { child.close_exit()? } catch { std.sys.IoError { .. } => .Unknown }
+    }
     end_claimed(claims)
 }
 
@@ -183,20 +213,24 @@ fn Run.heard(mut run: Run, mut w: Worker, line: str) needs { RunnerAccess } {
     let title = json_text(at_text, "title") ?? ""
     if kind == "begin" {
         w.now = .Some(Running { index, title: title.clone(), started: std.sys.Clock.now(), extra: 0 })
-        if run.options.live { say("${LIVE_MARK}{\"kind\":\"test-begin\",\"title\":${quoted(title)}}") }
+        if run.options.live { say("${LIVE_MARK}{\"kind\":\"test-begin\",\"title\":${quoted(title)},\"file\":${quoted(json_text(at_text, "file") ?? "")}}") }
         return
     }
     let ms = std.text.parse_u64(json_part(at_text, "ms") ?? "0") ?? 0
     if w.now is .Some(t) { run.pace.count(t.started, ms) }
     w.now = .None
-    run.record(Outcome { index, title, status: json_text(at_text, "status") ?? "failed", ms, line: at_text, note: "" })
+    let ended = json_text(at_text, "status") ?? "failed"
+    run.record(Outcome { index, title, status: if json_part(at_text, "accepted") is .Some(_) { turned(ended) } else { ended }, ms, line: at_text, note: "" })
 }
+
+/// How a test that is written to fail has ended: well when it failed.
+fn turned(status: str) -> str { match status { "failed" => "passed", "passed" => "failed", _ => status.clone() } }
 
 fn Run.record(mut run: Run, move o: Outcome) needs { RunnerAccess } {
     if run.options.live { say("${LIVE_MARK}{\"kind\":\"test-end\",\"title\":${quoted(o.title)},\"status\":\"${o.status}\"}") }
     let mark = if o.status == "passed" { "✓" } else if o.status == "skipped" { "-" } else { "✗" }
     std.sys.Stdio.eprintln("  ${mark} ${o.title} (${o.ms} ms)")
-    if o.status == "failed" { std.sys.Stdio.eprintln("      ${json_text(o.line, "error") ?? ""}") }
+    if o.status == "failed" { std.sys.Stdio.eprintln("      ${json_text(o.line, "error") ?? "it was written to fail, and passed"}") }
     run.outcomes.push(o)
 }
 
@@ -207,14 +241,16 @@ fn Run.lost(mut run: Run, mut w: Worker) -> bool needs { RunnerAccess } {
     w.now = .None
     let ms = (std.sys.Clock.now() - stuck.started) / 1_000_000
     let why = if ms > run.options.timeout + stuck.extra { "the test did not finish in ${run.options.timeout} ms" } else { "the test stopped its program; its message is above" }
-    run.record(Outcome { index: stuck.index, title: stuck.title, status: "failed", ms, line: "{\"error\":${quoted(why)},\"evidence\":${quoted(run.evidence_of(stuck.index))}}", note: "" })
+    run.record(Outcome { index: stuck.index, title: stuck.title, status: "failed", ms, line: "{\"error\":${quoted(why)}${if ms > run.options.timeout + stuck.extra { ",\"late\":true" } else { "" }},\"evidence\":${quoted(run.evidence_of(stuck.index))}}", note: "" })
     true
 }
 
 /// What a test that stopped its program had written down by then.
 fn Run.evidence_of(run: Run, index: u64) -> str needs { std.sys.Fs } {
     match run.options.evidence {
-        .Some(root) => { let path = "${root}/${index}/evidence.json"; if std.sys.Fs.exists(path) ?? false { path } else { "" } }
+        .Some(first) => {
+            let root = if run.second { "${first}/second-browser" } else { first.clone() }
+            let path = "${root}/${index}/evidence.json"; if std.sys.Fs.exists(path) ?? false { path } else { "" } }
         .None => ""
     }
 }
@@ -278,4 +314,16 @@ fn start_browser(path: str, folder: str) -> Browser needs { RunnerAccess } fails
     }
     child.abort()
     fail Fault.new("${path} did not say where it listens within 20 s")
+}
+
+/// Makes the folders a file goes into. One that cannot be made shows when the file is written.
+fn folders_for(path: str) needs { Access } {
+    let at = if path.starts_with("/") { "/" } else { "" }
+    let parts = path.split("/")
+    for i in 0..parts.len() - 1 {
+        if parts[i].is_empty() { continue }
+        at = "${at}${parts[i]}"
+        try { std.sys.Fs.create_dir_mode(at, 493)? } catch { std.sys.IoError { .. } => {} }
+        at = "${at}/"
+    }
 }

@@ -78,11 +78,7 @@ pub fn Page.for_all(mut p: Page, what: str, cases: u64, body: (mut Page, mut Gen
     let started = std.perf.now_ns()
     let extra = std.text.parse_u64(std.sys.Env.var("BLOODTEST_SEED") ?? "0") ?? 0
     // What a hundred cases do is not looked at one by one, so only the smallest that fails is written down.
-    let folder = p.record.folder.clone()
-    let live = p.setup.live
-    let steps = p.steps.clone()
-    p.record.folder = ""
-    p.setup.live = false
+    let quiet = p.hush()
     let failing: Option<Vec<u64>> = .None
     let done = 0u64
     while done < cases && failing is .None && std.sys.Clock.now() < p.until {
@@ -114,20 +110,36 @@ pub fn Page.for_all(mut p: Page, what: str, cases: u64, body: (mut Page, mut Gen
             }
         }
     }
-    p.record.folder = folder
-    p.setup.live = live
-    p.steps = steps
+    p.unhush(quiet)
     let title = "for all: ${what}"
     if failing is .None {
         let result: Result<(), Fault> = if done == cases { .Ok(()) } else { .Err(Fault.new("only ${done} of ${cases} cases ran in the time the test had")) }
-        let _ = p.settle<()>("${title}, ${counted(done, "case")}", started, result)
+        let _ = p.proved<()>("${title}, ${counted(done, "case")}", started, result, what, "it held")
         return
     }
     let g = Gen.new(1, .Some(smallest))
     body(mut p, mut g)
     let why = match p.fault { .Some(f) => f.clone(), .None => Fault.new("a case failed, but not when it was run again: the system does not always do the same") }
     p.fault = .None
-    let _ = p.settle<()>(title, started, .Err(Fault { message: "case ${done} failed; the smallest that does is (${std.text.join(g.said, ", ")}): ${why.message}", ..why }))
+    let _ = p.proved<()>(title, started, .Err(Fault { message: "case ${done} failed; the smallest that does is (${std.text.join(g.said, ", ")}): ${why.message}", ..why }), what, "(${std.text.join(g.said, ", ")})")
+}
+
+/// What a test had written down before it went through many cases of one check.
+struct Quiet { folder: str, live: bool, steps: Vec<str>, proofs: Proofs }
+
+/// Writes nothing down until `unhush`.
+fn Page.hush(mut p: Page) -> Quiet {
+    let before = Quiet { folder: p.record.folder.clone(), live: p.setup.live, steps: p.steps.clone(), proofs: p.proofs.clone() }
+    p.record.folder = ""
+    p.setup.live = false
+    before
+}
+
+fn Page.unhush(mut p: Page, before: Quiet) {
+    p.record.folder = before.folder.clone()
+    p.setup.live = before.live
+    p.steps = before.steps.clone()
+    p.proofs = before.proofs.clone()
 }
 
 /// Simpler lists of choices to try, the ones that leave out most first.

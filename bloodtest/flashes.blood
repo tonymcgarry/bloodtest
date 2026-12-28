@@ -1,0 +1,93 @@
+/// States that are gone before the test looks. A page can end up right and still have shown the last customer's rows under
+/// the new customer's name for a moment. While a watch is on, what a rule is about is read at every change of the page
+/// and at every frame, and each state is kept with how long it lasted.
+///
+/// A state between two frames was in the page and nobody saw it. Where the page drew no frame for a while, that cannot be
+/// told, so the watch is then inconclusive and not passed.
+namespace bloodtest
+
+/// One state while the watch was on.
+@derive(std.Json)
+struct Glimpse { from: u64, to: u64, frames: u64, holds: bool, state: str }
+
+@derive(std.Json)
+struct Watched { glimpses: Vec<Glimpse>, gaps: Vec<Vec<u64>>, frames: u64, lost: u64 }
+
+/// Milliseconds without a frame from which on a page may have shown what was not seen.
+const LONGEST_FRAME: u64 = 100
+
+const WATCH: str = r#"((reads, holds, longest) => {
+  globalThis.__bloodtest_watch?.stop();
+  const began = performance.now(), at = () => Math.round(performance.now() - began), glimpses = [], gaps = [];
+  let frames = 0, lost = 0, drawn = 0, on = true;
+  const look = (frame) => {
+    let state, good;
+    try { state = reads(); good = !!holds(state); state = JSON.stringify(state) ?? ""; } catch (e) { state = `it could not be read: ${e.message}`; good = false; }
+    const last = glimpses.at(-1), now = at();
+    if (last) last.to = now;
+    if (last?.state === state) last.frames += frame;
+    else {
+      glimpses.push({ from: now, to: now, frames: frame, holds: good, state });
+      // Of a long watch, what is around the first fault is kept.
+      const first = glimpses.findIndex((g) => !g.holds), spare = first < 0 ? glimpses.length - 6 : first - 5;
+      if (spare > 0) { glimpses.splice(0, spare); lost += spare; }
+      if (glimpses.length > 40) { glimpses.length = 40; lost++; }
+    }
+  };
+  const seen = new MutationObserver(() => look(0));
+  seen.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
+  const frame = () => { if (!on) return; const now = at(); if (now - drawn > longest) gaps.push([drawn, now]); drawn = now; frames++; look(1); requestAnimationFrame(frame); };
+  requestAnimationFrame(frame);
+  look(0);
+  const stop = () => { on = false; seen.disconnect(); look(0); const now = at(); if (now - drawn > longest) gaps.push([drawn, now]); delete globalThis.__bloodtest_watch; return JSON.stringify({ glimpses, gaps, frames, lost }); };
+  Object.defineProperty(globalThis, "__bloodtest_watch", { value: { stop }, configurable: true });
+  return "";
+})"#
+
+/// Starts to watch. `reads` is a JavaScript function that gives what the rule is about, such as the heading together with
+/// whose rows are listed, and `holds` one that says whether that is as it should be. Nothing goes on across a new document.
+pub fn Page.watch(mut p: Page, reads: str, holds: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try { p.open()?; let _ = p.evaluate("${WATCH}((${reads}),(${holds}),${LONGEST_FRAME})", 5_000)?; .Ok(()) } catch { f => .Err(f) }
+    let _ = p.settle<()>("watch the page", started, result)
+}
+
+/// Ends the watch, and fails the test when the rule did not hold in a frame of it: with what was shown, for how long, and
+/// what came before and after.
+pub fn Page.expect_always(mut p: Page, what: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let title = "expect ${what}, all the while"
+    let got: Result<str, Fault> = try { .Ok(p.evaluate("globalThis.__bloodtest_watch?.stop() ?? ''", 5_000)?) } catch { f => .Err(f) }
+    let raw = match got { .Ok(text) => text.clone(), .Err(f) => { let _ = p.settle<()>(title, started, .Err(f.clone())); return } }
+    if raw.is_empty() { p.inconclusive("${what}: nothing was watching, as the page was replaced or the watch never began"); return }
+    let w = std.json.decode<Watched>(raw) ?? Watched { glimpses: [], gaps: [], frames: 0, lost: 0 }
+    p.keep_note("watch.json", raw)
+    match watched(w) {
+        .Held => { let _ = p.proved<()>(title, started, .Ok(()), what, "${counted(w.glimpses.len() + w.lost, "state")} in ${counted(w.frames, "frame")}${unseen(w)}") }
+        .Wrong { why, .. } => { let _ = p.proved<()>(title, started, .Err(Fault.new(why)), what, why) }
+        .Unclear { why } => p.inconclusive("${what}: ${why}")
+    }
+}
+
+fn watched(w: Watched) -> Sight {
+    let doubt = ""
+    for i in 0..w.glimpses.len() {
+        let g = w.glimpses[i]
+        if g.holds { continue }
+        if g.frames > 0 {
+            let before = if i > 0 { ". Before it: ${w.glimpses[i - 1].state}" } else { "" }
+            let after = if i + 1 < w.glimpses.len() { ". After it: ${w.glimpses[i + 1].state}" } else { "" }
+            return .Wrong { why: "from ${g.from} to ${g.to} ms, in ${counted(g.frames, "frame")}, the page showed ${g.state}${before}${after}", place: [] }
+        }
+        if doubt.is_empty() && w.gaps.any({ gap => g.from <= gap[1] && g.to >= gap[0] }) { doubt = "${g.state} was in the page at ${g.from} ms, while no frame was drawn for over ${LONGEST_FRAME} ms, so whether it was shown cannot be told" }
+    }
+    if w.frames == 0 { return .Unclear { why: "the page drew no frame" } }
+    if doubt.is_empty() { .Held } else { .Unclear { why: doubt } }
+}
+
+fn unseen(w: Watched) -> str {
+    for g in w.glimpses { if !g.holds { return "; ${g.state} was in the page at ${g.from} ms, and no frame showed it" } }
+    ""
+}

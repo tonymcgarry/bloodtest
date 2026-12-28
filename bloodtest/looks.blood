@@ -34,7 +34,7 @@ pub fn Page.expect_looks_like(mut p: Page, path: str, percent: f64) needs { Acce
         }
         .Ok(())
     } catch { f => .Err(f) }
-    let _ = p.settle<()>("expect it to look like ${file_name(path)}", started, result)
+    let _ = p.proved<()>("expect it to look like ${file_name(path)}", started, result, file_name(path), "")
 }
 
 fn Page.compare_picture(mut p: Page, path: str, now: str, percent: f64) needs { Access } fails { Fault } {

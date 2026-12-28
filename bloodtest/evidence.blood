@@ -79,13 +79,24 @@ fn Page.picture(mut p: Page, step: str, failed: bool, last: bool) needs { Access
 }
 
 /// Keeps a picture the test has in hand, such as the one a page should look like.
-fn Page.keep_picture(mut p: Page, step: str, png: Vec<u8>) needs { Access } {
+fn Page.keep_picture(mut p: Page, step: str, png: Vec<u8>) needs { Access } { p.keep(step, png, true) }
+
+/// Keeps a file of the test's own beside its evidence.
+fn Page.keep_note(mut p: Page, name: str, text: str) needs { Access } {
+    if !p.record.on() { return }
+    try { std.sys.write_text("${p.record.folder}/${name}", masked(text, p.setup.secrets))? } catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("${name} could not be kept: ${kind}") }
+}
+
+/// Keeps a picture of a moment that was as it should be.
+fn Page.keep_moment(mut p: Page, step: str, png: Vec<u8>) needs { Access } { p.keep(step, png, false) }
+
+fn Page.keep(mut p: Page, step: str, png: Vec<u8>, failed: bool) needs { Access } {
     if !p.record.on() { return }
     p.record.files += 1
     try { std.sys.Fs.write("${p.record.folder}/${p.record.files}.png", png)? } catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("no picture of ${step}: ${kind}"); return } }
     // The next picture of the page itself needs a file of its own again.
     p.record.newest = ""
-    p.record.pictures.push("{\"file\":\"${p.record.files}.png\",\"at\":${p.record.at()},\"step\":${quoted(step)},\"failed\":true}")
+    p.record.pictures.push("{\"file\":\"${p.record.files}.png\",\"at\":${p.record.at()},\"step\":${quoted(without(step, p.setup.secrets))},\"failed\":${failed}}")
 }
 
 /// Whether a step may have changed what the page shows, so that a picture of it says something new.

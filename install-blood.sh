@@ -20,4 +20,6 @@ if [[ "${found%% *}" != "$digest" ]]; then
   exit 1
 fi
 sh "$installer" --version "$version"
+# The packages bloodtest is built on, by the digests in package.lock, so the first suite compiles offline.
+( cd "$repo" && "$HOME/.blood/toolchains/v$version/blood" pkg fetch )
 command -v clang >/dev/null 2>&1 || echo "blood: Clang is not on PATH; compiling a suite needs Clang 16 or newer." >&2

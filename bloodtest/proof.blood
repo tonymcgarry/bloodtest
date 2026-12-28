@@ -1,0 +1,195 @@
+/// What a test proves: the case it belongs to, the rules that case is about, and a record of every check, passed or
+/// failed. A test that does everything a rule talks about and never checks the rule has only exercised it, and the
+/// report says so.
+namespace bloodtest
+
+/// Checks of one test that are written down one by one. Later ones are only counted.
+const MOST_CHECKS: u64 = 1_000
+
+/// The most of a value that a check's record keeps.
+const MOST_SEEN: u64 = 500
+
+/// How a case reaches the system, for the pairs of `suite.both`.
+const THROUGH_API: str = "api"
+const THROUGH_SCREEN: str = "screen"
+
+/// What a test is about. The id stays the same when the title is written anew, so a run can be compared with its plan.
+@derive(Eq, Show)
+pub struct Case {
+    pub id: str,
+    pub rules: Vec<str>,
+    /// "api" or "screen" for one half of a pair, empty for a test on its own.
+    pub through: str = "",
+    /// The checks that have to run, by what they say.
+    pub checks: Vec<str> = [],
+    /// What the test needs, such as "browser" or "downloads".
+    pub needs: Vec<str> = [],
+}
+
+/// A case by its id and the rules it is about: `bloodtest.case("ADD-1", ["BR-001"])`.
+pub fn case(id: str, rules: Vec<str>) -> Case { Case { id: id.clone(), rules: rules.clone() } }
+
+/// Names the checks that have to run, by what they say. A test that ends well without one of them is inconclusive.
+pub fn Case.checks(c: Case, names: Vec<str>) -> Case { Case { checks: names.clone(), ..c.clone() } }
+
+/// Names what the test needs beyond a page and the API, for whoever chooses where it runs.
+pub fn Case.needs(c: Case, what: Vec<str>) -> Case { Case { needs: what.clone(), ..c.clone() } }
+
+fn Case.none() -> Case { Case { id: "", rules: [] } }
+
+/// The checks one test made of one rule. An empty rule holds the checks that belong to none.
+struct Proof { rule: str, passed: u64, failed: u64 }
+
+/// What a test has checked so far.
+struct Proofs {
+    case: Case,
+    /// The rule the next checks are about, empty where the case has several and none was named.
+    rule: str,
+    /// What the check that is being settled wanted and saw.
+    next: Option<(str, str)>,
+    /// What the test did last, which is where a check's value came from.
+    source: str,
+    made: Vec<Proof>,
+    named: Vec<str>,
+    count: u64,
+    /// "blocked" or "inconclusive" for a test that ended without a verdict.
+    ending: str,
+    /// Whether the test's fault came from a check and not from a step on the way to it.
+    at_check: bool,
+    /// The behaviours the test says are not built yet.
+    awaited: Vec<str>,
+}
+
+fn Proofs.of(c: Case) -> Proofs {
+    Proofs { case: c.clone(), rule: if c.rules.len() == 1 { c.rules[0].clone() } else { "" }, next: .None, source: "", made: [], named: [], count: 0, ending: "", at_check: false, awaited: [] }
+}
+
+/// Says which of the case's rules the next checks are about. A case with one rule needs no telling.
+pub fn Page.about(mut p: Page, rule: str) needs { Access } {
+    if !p.ok() { return }
+    if p.proofs.case.rules.len() > 0 && !p.proofs.case.rules.contains(rule) { p.fail("${rule} is not a rule of case ${p.proofs.case.id}"); return }
+    p.proofs.rule = rule.clone()
+}
+
+/// Ends the test without a verdict because something it needs is not there: a system, an account, a program. It is not
+/// a failure of the product, and not a pass.
+pub fn Page.block(mut p: Page, why: str) needs { Access } { p.end_as("blocked", why) }
+
+/// Ends the test without a verdict because what it saw settles nothing.
+pub fn Page.inconclusive(mut p: Page, why: str) needs { Access } { p.end_as("inconclusive", why) }
+
+/// Writes something down among the test's steps, such as the version it ran against. It checks nothing, and proves nothing.
+pub fn Page.write_down(mut p: Page, what: str) needs { Access } { if p.ok() { p.note(what, 0, .None) } }
+
+/// Puts something to a person that the test cannot settle, in the run's report. It is neither a pass nor a fault.
+pub fn Page.ask_person(mut p: Page, question: str) { if p.ok() { p.questions.push(question.clone()) } }
+
+fn Page.end_as(mut p: Page, how: str, why: str) needs { Access } {
+    if !p.ok() { return }
+    p.proofs.ending = how.clone()
+    let _ = p.settle<()>("${how}: ${why}", std.perf.now_ns(), .Err(Fault.new(why)))
+}
+
+/// Checks a behaviour that is not built yet, in a test written before it: `page.not_built("cancelling an order") { p => … }`.
+/// A failure in here is expected until the behaviour is there. One outside is a fault like any other, so what the
+/// check needs first, such as an order to cancel, goes before it.
+pub fn Page.not_built(mut p: Page, what: str, body: (mut Page) -> ()) needs { Access } {
+    if !p.ok() { return }
+    p.proofs.awaited.push(what.clone())
+    let started = std.perf.now_ns()
+    let before = std.mem.take(mut p.steps)
+    body(mut p)
+    let inside = std.mem.replace(mut p.steps, before)
+    let ms = (std.perf.now_ns() - started) / 1_000_000
+    let failed = match p.fault { .Some(f) => ",\"status\":\"failed\",\"error\":${quoted(p.told(f))}", .None => ",\"status\":\"passed\"" }
+    let line = without("\"title\":${quoted(what)},\"durationMs\":${ms}${failed}", p.setup.secrets)
+    p.steps.push("{${line},\"steps\":[${std.text.join(inside, ",")}]}")
+}
+
+/// Settles a check that is made at once, from values the test already has.
+fn Page.held(mut p: Page, what: str, fault: Option<Fault>, wanted: str, seen: str) needs { Access } {
+    if !p.ok() { return }
+    p.proofs.next = .Some((wanted.clone(), seen.clone()))
+    match fault {
+        // It took no time and changed nothing, so it neither takes a picture nor counts as the last step.
+        .None => p.note(what, 0, .None)
+        .Some(f) => { let _ = p.settle<()>(what, std.perf.now_ns(), .Err(f.clone())) }
+    }
+}
+
+/// Settles a check that waited or compared.
+fn Page.proved<T>(mut p: Page, step: str, started: u64, move result: Result<T, Fault>, wanted: str, seen: str) -> Option<T> needs { Access } {
+    p.proofs.next = .Some((wanted.clone(), seen.clone()))
+    p.settle<T>(step, started, result)
+}
+
+/// Counts the check being settled and returns its record as a field of the step, or nothing when the step is no check.
+fn Page.proof_field(mut p: Page, step: str, passed: bool) -> str {
+    let (wanted, seen) = match p.proofs.next {
+        .Some(v) => v.clone()
+        .None => {
+            if p.fault is .None && !passed { p.proofs.at_check = false }
+            if passed { p.proofs.source = step.clone() }
+            return ""
+        }
+    }
+    p.proofs.next = .None
+    p.proofs.count += 1
+    if p.fault is .None && !passed { p.proofs.at_check = true }
+    if !p.proofs.named.contains(step) { p.proofs.named.push(step.clone()) }
+    let rule = p.proofs.rule.clone()
+    let known = false
+    for m in mut p.proofs.made {
+        if m.rule != rule { continue }
+        known = true
+        if passed { m.passed += 1 } else { m.failed += 1 }
+    }
+    if !known { p.proofs.made.push(Proof { rule: rule.clone(), passed: if passed { 1 } else { 0 }, failed: if passed { 0 } else { 1 } }) }
+    let id = p.proofs.case.id.clone()
+    ",\"check\":{\"case\":${quoted(id)},\"rule\":${quoted(rule)},\"wanted\":${quoted(p.short(wanted))},\"seen\":${quoted(p.short(seen))},\"from\":${quoted(p.proofs.source)}}"
+}
+
+/// A value as a record keeps it: masked, and not longer than is read.
+fn Page.short(p: Page, text: str) -> str {
+    let clean = masked(text, p.setup.secrets)
+    if clean.len() <= MOST_SEEN { return clean }
+    "${clean[0..std.text.floor_char_boundary(clean, MOST_SEEN)]}…"
+}
+
+/// How the test ended, and why where it is neither passed nor failed.
+fn Page.verdict(p: Page) -> (str, str) {
+    if !p.proofs.ending.is_empty() { return (p.proofs.ending.clone(), match p.fault { .Some(f) => f.message.clone(), .None => "" }) }
+    if p.fault is .Some(_) { return ("failed", "") }
+    let missing: Vec<str> = []
+    for name in p.proofs.case.checks { if !p.proofs.named.contains(name) { missing.push(name.clone()) } }
+    if missing.len() > 0 { return ("inconclusive", "it never checked: ${std.text.join(missing, "; ")}") }
+    ("passed", "")
+}
+
+/// The rules of the case that no check was about.
+fn Proofs.only_exercised(p: Proofs) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in p.case.rules { if !p.made.any({ m => m.rule == r }) { out.push(r.clone()) } }
+    out
+}
+
+/// The case and what was proved about it, as fields of the test's last line.
+fn Proofs.fields(p: Proofs) -> str {
+    let made: Vec<str> = []
+    for m in p.made { made.push("{\"rule\":${quoted(m.rule)},\"passed\":${m.passed},\"failed\":${m.failed}}") }
+    ",\"case\":${case_json(p.case)},\"checks\":${p.count},\"proofs\":[${std.text.join(made, ",")}],\"exercisedOnly\":${std.json.encode(p.only_exercised())},\"atCheck\":${p.at_check}${if p.awaited.len() == 0 { "" } else { ",\"awaited\":${std.json.encode(p.awaited)}" }}"
+}
+
+fn case_json(c: Case) -> str {
+    "{\"id\":${quoted(c.id)},\"rules\":${std.json.encode(c.rules)},\"through\":${quoted(c.through)},\"checks\":${std.json.encode(c.checks)},\"needs\":${std.json.encode(c.needs)}}"
+}
+
+/// States a test of a case. Its checks are recorded against the case's rules.
+pub fn Suite.test_case(mut s: Suite, c: Case, title: str, body: (mut Page) -> ()) needs { Access } { s.state(c, title, "", body) }
+
+/// States one case twice: through the API and through the screen, as two tests, so that a failure of one leaves the other
+/// free to tell its side. The report says for each pair whether the API was wrong, the screen, both or neither.
+pub fn Suite.both(mut s: Suite, c: Case, title: str, api: (mut Page) -> (), screen: (mut Page) -> ()) needs { Access } {
+    s.state(Case { through: THROUGH_API, ..c.clone() }, "${title} (API)", "", api)
+    s.state(Case { through: THROUGH_SCREEN, ..c.clone() }, "${title} (screen)", "", screen)
+}

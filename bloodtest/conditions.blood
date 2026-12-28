@@ -215,7 +215,7 @@ pub fn Page.tap(mut p: Page, at: Locator) needs { Access } {
     if !p.ok() { return }
     let started = std.perf.now_ns()
     let result: Result<(), Fault> = try {
-        let point = p.point(at)?
+        let point = p.point(at, 0)?
         let _ = p.send("Input.dispatchTouchEvent", "{\"type\":\"touchStart\",\"touchPoints\":[{${point.0}}]}", 5_000)?
         let _ = p.send("Input.dispatchTouchEvent", "{\"type\":\"touchEnd\",\"touchPoints\":[]}", 5_000)?
         .Ok(())

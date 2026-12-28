@@ -1,0 +1,145 @@
+/// Whether a person can see what a rule says they must. A model that sees pictures is asked a narrow question about one
+/// named moment, such as "the name registered at the bank", and is never told the answer: what it reads is compared here.
+/// It can be wrong, so what is not clear is inconclusive, and `expect_reader` measures it on examples first.
+///
+/// `BLOODTEST_JUDGE` holds the model's program and its arguments as a JSON list. It gets `{"picture": "<a PNG>",
+/// "labels": ["…"]}` as its last argument and prints `{"readings": [{"label": "…", "text": "…", "whole": "yes",
+/// "region": [x, y, width, height]}]}`. `whole` is "yes" when the text can be read in full, "no" when part of it is cut
+/// off or covered, and "unclear" otherwise. The picture is deleted once it has answered.
+///
+/// A picture says what is on the screen, not what was saved. Check that separately.
+namespace bloodtest
+
+/// What was read for one label.
+struct Reading { label: str, text: str, whole: str, place: Vec<u64> }
+
+/// What the readings come to: nothing wrong, a fault with where it is, or not clear.
+enum Sight { Held, Wrong { why: str, place: Vec<u64> }, Unclear { why: str } }
+
+/// Fails the test when the screen does not show each of these texts, in full, as what its label says:
+/// `page.expect_seen("before confirming", [("the name registered at the bank", "Eleanor Whitcombe-Hart")])`.
+/// Ask for the labels that could be mixed up together: two texts under each other's heading are then named as that.
+pub fn Page.expect_seen(mut p: Page, moment: str, wanted: Vec<(str, str)>) needs { Access } {
+    if !p.ok() { return }
+    if !can_see() { p.block("there is no model that sees pictures: BLOODTEST_JUDGE names its program"); return }
+    let started = std.perf.now_ns()
+    let title = "expect to see, ${moment}: ${std.text.join(wanted.map({ w => "${w.0} is ${w.1}" }), ", ")}"
+    let labels = wanted.map({ w => w.0.clone() })
+    let taken: Result<(str, Vec<u8>), Fault> = try {
+        p.open()?
+        let _ = p.evaluate(STILL, 15_000)?
+        let data = p.picture_of("\"format\":\"png\"")?
+        let _ = p.evaluate("document.getElementById('__bloodtest-still')?.remove(); ''", 5_000)?
+        let folder = scratch_folder()?
+        save_picture("${folder}/screen.png", data)?
+        .Ok((folder, std.enc.base64_decode_vec(std.bytes.of_str(data), std.enc.Base64.Standard) ?? []))
+    } catch { f => .Err(f) }
+    let (folder, png) = match move taken {
+        .Ok(t) => t
+        .Err(fault) => { let _ = p.settle<()>(title, started, .Err(fault)); return }
+    }
+    let readings = p.read_picture("${folder}/screen.png", labels)
+    clear_away(folder)
+    if !p.ok() { return }
+    let (w, h) = size_of(png)
+    let seen = std.text.join(readings.map({ r => "${r.label}: ${r.text}${if r.whole == "yes" { "" } else { " (whole: ${r.whole})" }}" }), ", ")
+    match judged(wanted, readings, w, h) {
+        .Held => { p.keep_moment(moment, png); let _ = p.proved<()>(title, started, .Ok(()), "each in full", seen) }
+        .Wrong { why, place } => { p.keep_picture("${moment}, with what is wrong framed", framed(png, place)); let _ = p.proved<()>(title, started, .Err(Fault.new(why)), "each in full", seen) }
+        .Unclear { why } => { p.keep_picture("${moment}, which is not clear", png); p.inconclusive("${moment}: ${why}") }
+    }
+}
+
+fn can_see() -> bool needs { Access } { list_from(std.sys.Env.var("BLOODTEST_JUDGE") ?? "").len() > 0 }
+
+/// What the model reads on a picture. One that breaks down has read nothing.
+fn Page.read_picture(mut p: Page, path: str, labels: Vec<str>) -> Vec<Reading> needs { Access } {
+    let args = list_from(std.sys.Env.var("BLOODTEST_JUDGE") ?? "")
+    args.push("{\"picture\":${quoted(path)},\"labels\":[${std.text.join(labels.map({ l => quoted(l) }), ",")}]}")
+    let ran = p.run(args)
+    if !p.ok() { return [] }
+    if ran.code != 0 { p.inconclusive("the model's program ended with ${ran.code}: ${last_lines(if ran.err.is_empty() { ran.out } else { ran.err }, 3)}"); return [] }
+    json_items(json_part(ran.out, "readings") ?? "[]").map({ r => Reading { label: json_text(r, "label") ?? "", text: json_text(r, "text") ?? "", whole: json_text(r, "whole") ?? "", place: std.json.decode<Vec<u64>>(json_part(r, "region") ?? "[]") ?? [] } })
+}
+
+/// Compares what was read with what should be there. A fault in one text counts even when another is not clear.
+fn judged(wanted: Vec<(str, str)>, readings: Vec<Reading>, width: u64, height: u64) -> Sight {
+    let doubts: Vec<str> = []
+    for (label, text) in wanted {
+        let of = readings.filter({ r => r.label == label })
+        if of.len() != 1 { doubts.push("nothing was read as ${label}"); continue }
+        let r = of[0]
+        let placed = r.place.len() == 4 && r.place[2] > 0 && r.place[3] > 0 && r.place[0] + r.place[2] <= width && r.place[1] + r.place[3] <= height
+        if !placed { doubts.push("where ${label} is was not said"); continue }
+        if r.whole == "no" { return .Wrong { why: "${label} cannot be read in full: only \"${r.text}\" can, and it is \"${text}\"", place: r.place.clone() } }
+        if r.whole != "yes" { doubts.push("whether ${label} can be read in full was not said"); continue }
+        if plainly(r.text) == plainly(text) { continue }
+        for (other, theirs) in wanted {
+            if other != label && plainly(theirs) == plainly(r.text) { return .Wrong { why: "\"${r.text}\" is shown as ${label}, and it is ${other}", place: r.place.clone() } }
+        }
+        return .Wrong { why: "\"${r.text}\" is shown as ${label}, not \"${text}\"", place: r.place.clone() }
+    }
+    if doubts.len() == 0 { .Held } else { .Unclear { why: std.text.join(doubts, ", and ") } }
+}
+
+/// A text without the case and the spaces that only its design gives it.
+fn plainly(text: str) -> str { std.text.join(text.lower().split(" ").filter({ w => !w.trim().is_empty() }), " ") }
+
+/// Holds the model to pictures people have looked at, before it is asked about others. Each row is a `picture`, a
+/// `label`, the text it is `wanted` to show, and whether it is `sound`, "yes" or "no". Rows of one picture belong
+/// together. Give it a correct screen, a harmless new design, texts under each other's headings and one that is cut off,
+/// and none that its question was written with. At most `missed` percent of the faulty pictures may pass, and at most
+/// `alarms` percent of the sound ones may fail. A picture that is not clear is neither, and is counted on its own.
+pub fn Page.expect_reader(mut p: Page, examples: Vec<DataRow>, missed: u64, alarms: u64) needs { Access } {
+    if !p.ok() { return }
+    if !can_see() { p.block("there is no model that sees pictures: BLOODTEST_JUDGE names its program"); return }
+    let started = std.perf.now_ns()
+    let pictures: Vec<str> = []
+    for row in examples { if !pictures.contains(row.get("picture")) { pictures.push(row.get("picture")) } }
+    let (sound, faulty, unclear) = (0u64, 0u64, 0u64)
+    let passed: Vec<Difference> = []
+    let alarmed: Vec<Difference> = []
+    for picture in pictures {
+        let rows = examples.filter({ r => r.get("picture") == picture })
+        let is_sound = rows.all({ r => r.get("sound") == "yes" })
+        if is_sound { sound += 1 } else { faulty += 1 }
+        let wanted: Vec<(str, str)> = rows.map({ r => (r.get("label"), r.get("wanted")) })
+        let readings = p.read_picture(picture, rows.map({ r => r.get("label") }))
+        if !p.ok() { return }
+        let (w, h) = size_of(std.sys.Fs.read(picture) ?? [])
+        match judged(wanted, readings, w, h) {
+            .Held => { if !is_sound { passed.push(Difference { record: file_name(picture), column: "", wanted: "a fault", got: "passed" }) } }
+            .Wrong { why, .. } => { if is_sound { alarmed.push(Difference { record: file_name(picture), column: "", wanted: "sound", got: why }) } }
+            .Unclear { .. } => unclear += 1
+        }
+    }
+    if sound == 0 || faulty == 0 { p.fail("a reader is measured on sound pictures and on faulty ones, not on ${sound} and ${faulty}"); return }
+    let title = "the reader misses at most ${missed}% of faults, with at most ${alarms}% false alarms"
+    let seen = "${passed.len()} of ${counted(faulty, "fault")} missed, ${alarmed.len()} of ${sound} sound pictures alarmed, ${unclear} not clear"
+    if passed.len() * 100 <= missed * faulty && alarmed.len() * 100 <= alarms * sound && unclear * 2 <= pictures.len() { let _ = p.proved<()>(title, started, .Ok(()), "at most ${missed}% and ${alarms}%", seen); return }
+    passed.append_move(move alarmed)
+    let names = std.text.join(passed.map({ d => d.said() }), "; ")
+    let _ = p.proved<()>(title, started, .Err(Fault.new("${seen}${if names.is_empty() { "" } else { ": ${names}" }}")), "at most ${missed}% and ${alarms}%", seen)
+}
+
+fn size_of(png: Vec<u8>) -> (u64, u64) {
+    try { let i = image.decode(png, image.Caps.default())?; (i.w.to_u64(), i.h.to_u64()) } catch { _ => (0u64, 0u64) }
+}
+
+/// A picture with a red frame round the region.
+fn framed(png: Vec<u8>, place: Vec<u64>) -> Vec<u8> {
+    try {
+        let picture = image.decode(png, image.Caps.default())?
+        let (x, y, w, h) = (place[0], place[1], place[2], place[3])
+        for row in y..y + h {
+            for col in x..x + w {
+                if row >= y + 3 && row + 3 < y + h && col >= x + 3 && col + 3 < x + w { continue }
+                let at = (row * picture.w.to_u64() + col) * 4
+                picture.pixels[at] = 220
+                picture.pixels[at + 1] = 0
+                picture.pixels[at + 2] = 0
+            }
+        }
+        image.png_encode(picture)?
+    } catch { _ => png.clone() }
+}

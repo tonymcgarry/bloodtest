@@ -9,15 +9,24 @@ namespace bloodtest
 const ENGINE: str = r#"(() => {
   if (globalThis.__bloodtest) return;
   const squash = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+  /** A regular expression; `(?i)` in front makes it look past capitals. */
+  const pattern = (s) => (s.startsWith("(?i)") ? new RegExp(s.slice(4), "i") : new RegExp(s));
   const fits = (text, m) => {
     const t = squash(text);
-    if (m.mode === "regex") return new RegExp(m.value).test(t);
+    if (m.mode === "regex") return pattern(m.value).test(t);
     const want = squash(m.value);
     return m.mode === "exact" ? t === want : t.toLowerCase().includes(want.toLowerCase());
   };
+  /** Inside a closed `<details>`, whose content keeps its box though nobody sees it. */
+  const folded = (el) => {
+    for (let child = el, e = el.parentElement ?? el.getRootNode().host; e; child = e, e = e.parentElement ?? e.getRootNode().host) {
+      if (e.tagName === "DETAILS" && !e.open && child !== e.querySelector(":scope > summary")) return true;
+    }
+    return false;
+  };
   const shown = (el) => {
     const box = el.getBoundingClientRect();
-    if (box.width <= 0 && box.height <= 0) return false;
+    if ((box.width <= 0 && box.height <= 0) || folded(el)) return false;
     const style = getComputedStyle(el);
     return style.visibility === "visible" && style.display !== "none";
   };
@@ -25,7 +34,7 @@ const ENGINE: str = r#"(() => {
     for (let e = el; e; e = e.parentElement ?? e.getRootNode().host) {
       if (e.getAttribute("aria-hidden") === "true" || getComputedStyle(e).display === "none") return true;
     }
-    return getComputedStyle(el).visibility !== "visible";
+    return getComputedStyle(el).visibility !== "visible" || folded(el);
   };
   const every = function* (root) {
     for (const el of root.querySelectorAll("*")) {
@@ -34,6 +43,7 @@ const ENGINE: str = r#"(() => {
     }
   };
   const select = (root, css) => {
+    if (css === "..") return root.parentElement ? [root.parentElement] : [];
     const found = [...root.querySelectorAll(css)];
     for (const el of every(root)) if (el.shadowRoot) found.push(...el.shadowRoot.querySelectorAll(css));
     return found;
@@ -150,22 +160,59 @@ const ENGINE: str = r#"(() => {
   };
   const within = (hit, el) => { for (let e = hit; e; e = e.parentNode ?? e.host) if (e === el) return true; return false; };
   const disabled = (el) => el.matches(":disabled") || !!el.closest("[aria-disabled=true]");
+  /** Scrolls an element to the middle. Blood Browser does not scroll to a shape inside a drawing, so it scrolls to the drawing, and then the rest of the way. */
+  const bring = (el) => {
+    const to = { block: "center", inline: "center", behavior: "instant" };
+    const off = () => { const b = el.getBoundingClientRect(), x = b.x + b.width / 2, y = b.y + b.height / 2; return x < 0 || y < 0 || x > innerWidth || y > innerHeight ? { x: x - innerWidth / 2, y: y - innerHeight / 2 } : null; };
+    el.scrollIntoView(to);
+    if (el.ownerSVGElement && off()) el.ownerSVGElement.scrollIntoView(to);
+    const by = el.ownerSVGElement && off();
+    if (by) scrollBy({ left: by.x, top: by.y, behavior: "instant" });
+  };
+  /** What a press on this element is for: a part of a button or a link presses all of it. */
+  const whole = (el) => el.closest("button, [role=button], a, [role=link]") ?? el;
   /** Where to click, or why the element cannot be clicked yet. */
   const usable = async (el) => {
     if (!shown(el)) return { why: "it is not visible" };
     if (disabled(el)) return { why: "it is disabled" };
     let at = place(el);
-    if (at.x < 0 || at.y < 0 || at.x > innerWidth || at.y > innerHeight) { el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" }); at = place(el); }
+    if (at.x < 0 || at.y < 0 || at.x > innerWidth || at.y > innerHeight) { bring(el); at = place(el); }
     if (moving(el)) { await frame(); const next = place(el); if (Math.abs(next.x - at.x) > 0.5 || Math.abs(next.y - at.y) > 0.5) return { why: "it is still moving" }; }
-    const hit = top(at.x, at.y), label = el.closest("label");
-    if (hit && !within(hit, el) && !(label && within(hit, label))) {
-      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    const hit = top(at.x, at.y), label = el.closest("label"), all = whole(el);
+    if (hit && !within(hit, all) && !(label && within(hit, label))) {
+      bring(el);
       at = place(el);
       const again = top(at.x, at.y);
-      if (again && !within(again, el)) return { why: `${say(again)} covers it` };
+      if (again && !within(again, all)) return { why: `${say(again)} covers it` };
     }
     return { at };
   };
+  // A page can move or redraw between the aim and the press, as when it scrolls smoothly. A press that then lands on
+  // something else is kept from the page, and the test aims again.
+  let met = null, aimed = null, aim = 0, presses = 0, missed = "", edited = null;
+  const guard = (e) => {
+    if (!aimed || !e.isTrusted) return;
+    met.events.push(e.type);
+    met.target ||= where(e.composedPath()[0]);
+    if (e.type === "pointerdown") {
+      const hit = e.composedPath()[0], label = aimed.closest("label");
+      if (!within(hit, whole(aimed)) && !(label && within(hit, label))) missed = say(hit);
+    }
+    if (missed) { e.preventDefault(); e.stopImmediatePropagation(); }
+    // The click comes after the pointer is up. A timer that comes late must not end the next aim.
+    if (e.type === "pointerup" && --presses <= 0) { const mine = aim; setTimeout(() => { if (aim === mine) aimed = null; }, 0); }
+  };
+  // Added at each aim, since a page written anew with `document.open` loses its listeners. Adding one twice adds one.
+  const take = (el, times) => {
+    for (const kind of ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"]) addEventListener(kind, guard, true);
+    const b = el.getBoundingClientRect();
+    met = { target: "", box: [b.x, b.y, b.width, b.height].map(Math.round), events: [] };
+    aimed = times ? el : null; aim++; presses = times; missed = "";
+  };
+  /** What the last press landed on in place of its element, or nothing when it landed well. The press is over by now, even where the timer that says so is late: what comes next is not kept from the page. */
+  const missedFor = () => { aimed = null; return missed; };
+  /** What the last press met: the element it landed on, the box of the one it was aimed at, and the events the page got. */
+  const pressed = () => (met ? JSON.stringify(met) : "");
   const setValue = (el, value) => {
     const proto = el.tagName === "SELECT" ? HTMLSelectElement.prototype : el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value);
@@ -183,35 +230,43 @@ const ENGINE: str = r#"(() => {
     if (what === "box") { const b = el.getBoundingClientRect(); return { x: b.x, y: b.y, width: b.width, height: b.height }; }
     throw new Error(`cannot read ${what}`);
   };
+  const secret = (el) => el.type === "password" || SECRET.test(`${el.name} ${el.id} ${el.autocomplete}`);
   const PLAIN_INPUTS = new Set(["text", "search", "email", "tel", "url", "password", "number", ""]);
   /** One try at an operation: `{v}` when done, `{why, got}` when it has to wait. */
   const attempt = async (s) => {
     if (s.op === "until") { const v = await (0, eval)(`(${s.key})`); const r = typeof v === "function" ? await v() : v; return r ? { v: r === true ? true : r } : { why: "it is not true yet" }; }
     if (s.op === "ready") return document.readyState === "loading" ? { why: "the page is still loading" } : { v: true };
-    if (s.op === "url") return fits(location.href, s) ? { v: true } : { why: "the address differs", got: location.href };
+    if (s.op === "url") return fits(location.href, s) ? { v: true, got: location.href } : { why: "the address differs", got: location.href };
     const all = find(s.at, [document]);
     if (s.op === "count") return { v: all.length };
+    if (s.op === "filled") return { v: edited?.isConnected || (all[0]?.value ?? all[0]?.textContent) === s.key };
     if (s.op === "is_visible") return { v: all.length > 0 && shown(all[0]) };
     if (s.op === "all") return { v: all.map((el) => read(el, s.what, s.key)) };
-    if (s.op === "expect_count") return all.length === s.n ? { v: true } : { why: "the number of elements differs", got: String(all.length) };
-    if (s.op === "hidden") return all.some(shown) ? { why: "it is still visible", got: "visible" } : { v: true };
+    if (s.op === "expect_count") return all.length === s.n ? { v: true, got: String(all.length) } : { why: "the number of elements differs", got: String(all.length) };
+    if (s.op === "present") return all.length ? { v: true, got: "there" } : { why: "no element matches" };
+    if (s.op === "eval_all") return { v: (await (0, eval)(`(${s.key})`)(all)) ?? "" };
+    if (s.op === "texts") { const got = all.map((el) => squash(el.textContent)); return got.length === s.value.length && got.every((t, i) => t === squash(s.value[i])) ? { v: true, got: got.join(" | ") } : { why: "the texts differ", got: got.join(" | ") }; }
+    if (s.op === "hidden") return all.some(shown) ? { why: "it is still visible", got: "visible" } : { v: true, got: "hidden" };
     if (all.length > 1) return { why: `it matches ${all.length} elements: ${all.slice(0, 3).map(say).join(", ")}` };
     const el = all[0];
     if (!el) return { why: "no element matches" };
-    if (s.op === "visible") return shown(el) ? { v: true } : { why: "it is not visible", got: "hidden" };
+    if (s.op === "visible") return shown(el) ? { v: true, got: "visible" } : { why: "it is not visible", got: "hidden" };
     if (s.op === "read") return { v: read(el, s.what, s.key) };
     if (s.op === "expect") {
       const got = String(read(el, s.what, s.key));
-      return fits(got, s) ? { v: true } : { why: `its ${s.what === "attr" || s.what === "css" ? s.key : s.what.replace("_", " ")} differs`, got: squash(got) };
+      const seen = s.what === "value" && secret(el) ? "(hidden)" : squash(got);
+      return fits(got, s) ? { v: true, got: seen } : { why: `its ${s.what === "attr" || s.what === "css" ? s.key : s.what.replace("_", " ")} differs`, got: seen };
     }
-    if (s.op === "eval") return { v: (await (0, eval)(`(${s.key})`)(el)) ?? null };
+    if (s.op === "eval") return { v: (await (0, eval)(`(${s.key})`)(el)) ?? "" };
     const u = await usable(el);
     if (!u.at) return u;
+    if (s.op === "point" && s.n) take(el, s.n);
     if (s.op === "point") return { v: { x: u.at.x, y: u.at.y, checked: !!read(el, "checked") } };
     if (s.op === "edit") {
       if (el.readOnly) return { why: "it is read only" };
       if (el.tagName === "INPUT" && !PLAIN_INPUTS.has(el.type)) { el.focus(); setValue(el, s.key); return { v: "set" }; }
       el.focus();
+      edited = el;
       if (el.select) el.select();
       else { const r = document.createRange(); r.selectNodeContents(el); const g = getSelection(); g.removeAllRanges(); g.addRange(r); }
       return { v: el.value === "" || el.textContent === "" && el.isContentEditable ? "empty" : "selected" };
@@ -278,11 +333,11 @@ const ENGINE: str = r#"(() => {
     let last = { why: "it was not tried" };
     for (let pause = 4; ; pause = Math.min(pause * 1.5, 50)) {
       try { last = await attempt(s); } catch (e) { return JSON.stringify({ error: String(e?.message ?? e) }); }
-      if ("v" in last) return JSON.stringify({ v: last.v ?? null });
+      if ("v" in last) return JSON.stringify({ v: last.v ?? "", got: last.got });
       const left = end - performance.now();
       if (left <= 0) return JSON.stringify({ wait: last.why, got: last.got });
       await wait(Math.min(pause, left));
     }
   };
-  Object.defineProperty(globalThis, "__bloodtest", { value: { run, cover, uncover, shown, ariaHidden, roleOf, nameOf, words, where, network }, enumerable: false });
+  Object.defineProperty(globalThis, "__bloodtest", { value: { run, missedFor, pressed, bring, cover, uncover, shown, ariaHidden, roleOf, nameOf, words, where, top, within, whole, frame, network }, enumerable: false });
 })()"#

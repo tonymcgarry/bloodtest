@@ -1,0 +1,61 @@
+/// What a suite shares with whatever runs it as one step of several: the hand-off it reads and writes, the test data it
+/// creates and the downstream effects it sees. The environment names a file for each.
+namespace bloodtest
+
+/// The value at a dotted path of the hand-off from the step before.
+pub fn Page.handed(mut p: Page, path: str) -> str needs { Access } {
+    if !p.ok() { return "" }
+    let file = std.sys.Env.var("BLOODTEST_HANDED") ?? ""
+    if file.is_empty() { p.fail("no step feeds this one, so there is no ${path}"); return "" }
+    let text = try { std.sys.Fs.read_text(file)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => { p.fail("the hand-off could not be read"); return "" } }
+    match json_at(text, path) {
+        .Some(value) => value
+        .None => { p.fail("the hand-off has no ${path}"); "" }
+    }
+}
+
+/// Hands JSON text on to the step after.
+pub fn Page.hand_on(mut p: Page, json: str) needs { Access } {
+    if !p.ok() { return }
+    let file = std.sys.Env.var("BLOODTEST_HAND_ON") ?? ""
+    try { std.sys.write_text(file, json)? } catch { std.sys.IoError { .. } => p.fail("the hand-off could not be written") }
+}
+
+/// Lists a piece of test data the step made, as a JSON object, so it can be cleared away.
+pub fn Page.created(mut p: Page, json: str) needs { Access } { p.add_line("BLOODTEST_CREATED", json) }
+
+/// Waits for a downstream effect: looks until `seen` says it is there, for as long as the environment
+/// allows, and records it, which makes the step verified. A look that fails counts as not yet.
+pub fn Page.await_effect(mut p: Page, effect: str, seen: (mut Page) -> bool) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let wait = std.text.parse_u64(std.sys.Env.var("BLOODTEST_EFFECT_TIMEOUT_MS") ?? "30000") ?? 30_000
+    let pause = std.text.parse_i64(std.sys.Env.var("BLOODTEST_EFFECT_INTERVAL_MS") ?? "500") ?? 500
+    let last = ""
+    while true {
+        let there = seen(mut p)
+        if p.ok() && there { break }
+        if !p.proofs.ending.is_empty() { return }
+        if p.fault is .Some(f) { last = f.message.clone() }
+        p.fault = .None
+        if (std.perf.now_ns() - started) / 1_000_000 >= wait {
+            let why = if last.is_empty() { "" } else { " (last look: ${last})" }
+            let _ = p.proved<()>("await ${effect}", started, .Err(Fault.new("downstream effect not observed within ${wait}ms${why}")), effect, last)
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(pause))
+    }
+    let _ = p.proved<()>("await ${effect}", started, .Ok(()), effect, effect)
+    p.add_line("BLOODTEST_EFFECTS", "{\"effect\":${quoted(effect)}}")
+}
+
+fn Page.add_line(mut p: Page, variable: str, json: str) needs { Access } {
+    if !p.ok() { return }
+    let file = std.sys.Env.var(variable) ?? ""
+    if file.is_empty() { return }
+    try {
+        let fd = std.sys.Fs.open(file, .Append)?
+        defer { let _ = try { std.sys.Fs.close(fd)?; true } catch { std.sys.IoError { .. } => false } }
+        std.sys.Fs.write_all(fd, std.bytes.of_str("${json}\n"))?
+    } catch { std.sys.IoError { .. } => p.fail("${variable} could not be written") }
+}

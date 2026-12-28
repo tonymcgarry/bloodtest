@@ -1,0 +1,184 @@
+/// The mouse and keyboard one movement at a time, for what `click`, `drag`, `fill` and `press` do not say.
+namespace bloodtest
+
+/// Moves the mouse to a point of the window, in `steps` movements.
+pub fn Page.mouse_move(mut p: Page, x: f64, y: f64, steps: u64) needs { Access } {
+    if p.ok() {
+        let started = std.perf.now_ns()
+        let result: Result<(), Fault> = try {
+            p.open()?
+            let from = p.mouse
+            for n in 1..steps + 1 {
+                let part = n.to_f64() / steps.to_f64()
+                p.mouse = (from.0 + (x - from.0) * part, from.1 + (y - from.1) * part)
+                p.mouse_event("mouseMoved", if p.mouse_down { "\"button\":\"left\",\"buttons\":1" } else { "\"button\":\"none\"" })?
+            }
+            .Ok(())
+        } catch { f => .Err(f) }
+        let _ = p.settle<()>("move the mouse to ${x}, ${y}", started, result)
+    }
+}
+
+/// Presses the left button where the mouse is, and holds it.
+pub fn Page.mouse_down(mut p: Page) needs { Access } {
+    if p.ok() {
+        let started = std.perf.now_ns()
+        let result: Result<(), Fault> = try {
+            p.open()?
+            p.mouse_down = true
+            p.mouse_event("mousePressed", "${LEFT_BUTTON}:1,\"buttons\":1")?
+            .Ok(())
+        } catch { f => .Err(f) }
+        let _ = p.settle<()>("press the mouse", started, result)
+    }
+}
+
+/// Lets the left button go.
+pub fn Page.mouse_up(mut p: Page) needs { Access } {
+    if p.ok() {
+        let started = std.perf.now_ns()
+        let result: Result<(), Fault> = try {
+            p.open()?
+            p.mouse_down = false
+            p.mouse_event("mouseReleased", "${LEFT_BUTTON}:1")?
+            .Ok(())
+        } catch { f => .Err(f) }
+        let _ = p.settle<()>("let the mouse go", started, result)
+    }
+}
+
+/// Turns the wheel where the mouse is. Down and right are above 0.
+pub fn Page.wheel(mut p: Page, x: f64, y: f64) needs { Access } {
+    if p.ok() {
+        let started = std.perf.now_ns()
+        let result: Result<(), Fault> = try {
+            p.open()?
+            p.mouse_event("mouseWheel", "\"deltaX\":${x},\"deltaY\":${y}")?
+            .Ok(())
+        } catch { f => .Err(f) }
+        let _ = p.settle<()>("turn the wheel by ${x}, ${y}", started, result)
+    }
+}
+
+fn Page.mouse_event(mut p: Page, kind: str, fields: str) needs { Access } fails { Fault } {
+    let _ = p.send("Input.dispatchMouseEvent", "{\"type\":\"${kind}\",\"modifiers\":${p.held_keys},\"x\":${p.mouse.0},\"y\":${p.mouse.1},${fields}}", p.setup.timeout_ms)?
+}
+
+/// Holds "Shift", "Control", "Alt" or "Meta" down, for the mouse to be used with, until `page.key_up`.
+pub fn Page.key_down(mut p: Page, key: str) needs { Access } { p.hold_key(key, true) }
+
+/// Lets go of a key that `page.key_down` holds.
+pub fn Page.key_up(mut p: Page, key: str) needs { Access } { p.hold_key(key, false) }
+
+fn Page.hold_key(mut p: Page, key: str, down: bool) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try {
+        let (bit, code): (u64, u64) = match key { "Alt" => (1, 18), "Control" => (2, 17), "Meta" => (4, 91), "Shift" => (8, 16), _ => fail Fault.new("only Shift, Control, Alt and Meta can be held, not ${key}") }
+        p.open()?
+        let was = p.held_keys / bit % 2 == 1
+        if was != down { p.held_keys = if down { p.held_keys + bit } else { p.held_keys - bit } }
+        let _ = p.send("Input.dispatchKeyEvent", "{\"type\":\"${if down { "rawKeyDown" } else { "keyUp" }}\",\"key\":\"${key}\",\"code\":\"${key}Left\",\"windowsVirtualKeyCode\":${code},\"modifiers\":${p.held_keys}}", p.setup.timeout_ms)?
+        .Ok(())
+    } catch { f => .Err(f) }
+    let _ = p.settle<()>("${if down { "hold" } else { "let go of" }} ${key}", started, result)
+}
+
+/// Types text key by key where the focus is, adding to what is there.
+pub fn Page.type_text(mut p: Page, words: str) needs { Access } {
+    if p.ok() {
+        let started = std.perf.now_ns()
+        let result: Result<(), Fault> = try {
+            p.open()?
+            for letter in letters(words) {
+                if letter.is_empty() { continue }
+                if letter == "\n" { p.press_key("Enter")? } else {
+                    let _ = p.link.post(p.session, "Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":${quoted(letter)},\"text\":${quoted(letter)}}")?
+                    let _ = p.send("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":${quoted(letter)}}", p.setup.timeout_ms)?
+                }
+            }
+            .Ok(())
+        } catch { f => .Err(f) }
+        let _ = p.settle<()>("type \"${words}\"", started, result)
+    }
+}
+
+/// Gives an element the focus without pressing it.
+pub fn Page.focus(mut p: Page, at: Locator) needs { Access } {
+    let _ = p.ask("focus ${at}", "\"op\":\"eval\",\"at\":${at.steps_json()},\"key\":\"(el) => { el.focus(); return true; }\"", p.setup.timeout_ms)
+}
+
+/// Gives an element the focus and presses a key there.
+pub fn Page.press_in(mut p: Page, at: Locator, keys: str) needs { Access } {
+    p.focus(at)
+    p.press(keys)
+}
+
+/// Brings an element into the window.
+pub fn Page.scroll_to(mut p: Page, at: Locator) needs { Access } {
+    let _ = p.ask("scroll to ${at}", "\"op\":\"eval\",\"at\":${at.steps_json()},\"key\":\"(el) => { globalThis.__bloodtest.bring(el); return true; }\"", p.setup.timeout_ms)
+}
+
+/// Sends an element an event of its own making, such as "pointercancel" with `{"pointerId":9}`.
+pub fn Page.dispatch(mut p: Page, at: Locator, event: str, fields: str) needs { Access } {
+    let make = "(el) => { const init = { bubbles: true, cancelable: true, composed: true, ...${if fields.is_empty() { "{}" } else { fields.clone() }} }, name = ${quoted(event)}; const Kind = name.startsWith('pointer') ? PointerEvent : /^(mouse|click|dblclick|contextmenu)/.test(name) ? MouseEvent : name.startsWith('key') ? KeyboardEvent : name.startsWith('drag') || name === 'drop' ? DragEvent : /^touch/.test(name) ? TouchEvent : Event; el.dispatchEvent(new Kind(name, init)); return true; }"
+    let _ = p.ask("dispatch ${event} on ${at}", "\"op\":\"eval\",\"at\":${at.steps_json()},\"key\":${quoted(make)}", p.setup.timeout_ms)
+}
+
+/// Lets time pass, for a check that something does not happen. To wait for something, expect it instead.
+pub fn Page.pause(mut p: Page, ms: u64) needs { Access } {
+    if p.ok() { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+}
+
+/// Gives a file field these files, by their paths.
+pub fn Page.set_files(mut p: Page, at: Locator, paths: Vec<str>) needs { Access } {
+    if p.ok() {
+        let started = std.perf.now_ns()
+        let result: Result<(), Fault> = try {
+            p.open()?
+            let _ = p.engine("\"op\":\"eval\",\"at\":${at.steps_json()},\"key\":\"(el) => { globalThis.__bloodtest_field = el; return true; }\"", p.setup.timeout_ms)?
+            let field = p.send("Runtime.evaluate", "{\"expression\":\"globalThis.__bloodtest_field\"}", 5_000)?
+            let id = json_text(json_part(field, "result") ?? "{}", "objectId") ?? ""
+            let files: Vec<str> = []
+            for path in paths { files.push(quoted(path)) }
+            let _ = p.send("DOM.setFileInputFiles", "{\"files\":[${std.text.join(files, ",")}],\"objectId\":${quoted(id)}}", 5_000)?
+            .Ok(())
+        } catch { f => .Err(f) }
+        let _ = p.settle<()>("give ${at} ${counted(paths.len(), "file")}", started, result)
+    }
+}
+
+/// Notes the field that asks for files, and keeps the browser's own dialog shut.
+const FILES_ASKED: str = r#"void (window.__bloodtest_asked = [], window.__bloodtest_asking || (window.__bloodtest_asking = true, ((asked) => {
+  document.addEventListener("click", (event) => { if (event.target.type === "file") { event.preventDefault(); asked(event.target); } }, true);
+  const click = HTMLInputElement.prototype.click;
+  HTMLInputElement.prototype.click = function () { if (this.type === "file") asked(this); else click.call(this); };
+  HTMLInputElement.prototype.showPicker = function () { asked(this); };
+})((field) => { window.__bloodtest_asked.push(field); })))"#
+
+/// Presses a button that opens the file dialog, and gives the field that asked these files, as a person choosing them
+/// does. The field gets them even when the page has drawn itself anew in between and dropped it.
+pub fn Page.give_files(mut p: Page, button: Locator, paths: Vec<str>) needs { Access } {
+    p.js(FILES_ASKED)
+    p.click(button)
+    p.wait_until("window.__bloodtest_asked.length > 0")
+    p.equal(p.js("window.__bloodtest_asked.length"), "1", "how often one press opened the file dialog")
+    if p.ok() {
+        let started = std.perf.now_ns()
+        let result: Result<(), Fault> = try {
+            let field = p.send("Runtime.evaluate", "{\"expression\":\"window.__bloodtest_asked[0]\"}", 5_000)?
+            let id = json_text(json_part(field, "result") ?? "{}", "objectId") ?? ""
+            let files: Vec<str> = []
+            for path in paths { files.push(quoted(path)) }
+            let _ = p.send("DOM.setFileInputFiles", "{\"files\":[${std.text.join(files, ",")}],\"objectId\":${quoted(id)}}", 5_000)?
+            .Ok(())
+        } catch { f => .Err(f) }
+        let _ = p.settle<()>("give it ${counted(paths.len(), "file")}", started, result)
+    }
+}
+
+fn letters(words: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in std.text.chars(words) { out.push(std.text.from_scalar(c)) }
+    out
+}

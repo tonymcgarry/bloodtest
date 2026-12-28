@@ -1,0 +1,84 @@
+/// Several people at work in one test at the same time, each on a machine of their own that stays as they left it, and a
+/// point at which all of them wait until the test lets them go together. Two buyers can both be at the last seat before
+/// either one's order reaches the system.
+namespace bloodtest
+
+/// Somebody on their own machine: their headers, and the browser context and tabs they have open.
+struct Actor { name: str, wearing: Vec<(str, str)>, session: str, context: str, tabs: Vec<str> }
+
+/// Goes on as this person, on the page where they were. Somebody new starts with an empty page of their own.
+pub fn Page.act_as(mut p: Page, who: Person) needs { Access } {
+    if !p.ok() { return }
+    p.stand_aside()
+    p.acting = who.name.clone()
+    p.wearing = who.headers.clone()
+    let rest: Vec<Actor> = []
+    for a in p.actors {
+        if a.name != who.name { rest.push(a.clone()); continue }
+        p.session = a.session.clone()
+        p.context = a.context.clone()
+        p.tabs = a.tabs.clone()
+    }
+    p.actors = rest
+    p.note("go on as ${who.name}", 0, .None)
+}
+
+/// Puts whoever is at the page aside, with everything they have open.
+fn Page.stand_aside(mut p: Page) {
+    p.actors.push(Actor { name: p.acting.clone(), wearing: p.wearing.clone(), session: p.session.clone(), context: p.context.clone(), tabs: p.tabs.clone() })
+    p.session = ""
+    p.context = ""
+    p.tabs = []
+}
+
+/// Whether a message comes from the page of somebody who stands aside.
+fn Page.aside(p: Page, session: str) -> bool { p.actors.any({ a => a.tabs.contains(session) }) }
+
+/// Lets several people do the same thing at once. Each takes the step `act`, such as pressing "Book", and the request it
+/// sends to an address with `part` in it waits. When everybody's is waiting, all are let go together. What each is told
+/// can then be read with `act_as`. The requests leave together; which one the system takes first is its own business.
+pub fn Page.release_together(mut p: Page, people: Vec<Person>, part: str, act: (mut Page) -> ()) needs { Access } {
+    if !p.ok() { return }
+    p.holding.push(part.clone())
+    for who in people {
+        p.act_as(who)
+        // Somebody whose page was open before has a browser that does not ask here yet.
+        p.intercepting = false
+        let ready: Result<(), Fault> = p.intercept()
+        if ready is .Err(f) { p.fail(f.message) }
+        let before = p.held.len()
+        act(mut p)
+        if !p.ok() { return }
+        let started = std.perf.now_ns()
+        let result: Result<(), Fault> = try {
+            let end = std.sys.Clock.now() + p.setup.timeout_ms * 1_000_000
+            while p.held.len() == before {
+                if std.sys.Clock.now() > end { fail Fault.new("${who.name} sent no request for ${part} in ${p.setup.timeout_ms} ms") }
+                let _ = p.evaluate("new Promise((done) => setTimeout(() => done(''), 5))", 5_000)?
+            }
+            .Ok(())
+        } catch { f => .Err(f) }
+        let _ = p.settle<()>("wait until ${who.name} is at ${part}", started, result)
+    }
+    p.release_requests(part)
+}
+
+/// Holds what people were told against what was stored, for something there are only `there_are` of. `told` has a name and
+/// whether that person saw a confirmation. Too many stored is an oversell; more told than stored is a confirmation that
+/// is not true, which is another fault in another place.
+pub fn Page.expect_shared_out(mut p: Page, what: str, there_are: u64, stored: u64, told: Vec<(str, bool)>) needs { Access } {
+    if !p.ok() { return }
+    let yes: Vec<str> = []
+    for t in told { if t.1 { yes.push(t.0.clone()) } }
+    let seen = "${stored} stored, and a confirmation for ${if yes.len() == 0 { "nobody" } else { std.text.join(yes, " and ") }}"
+    let why = shared_out(there_are, stored, yes.len())
+    p.held("expect ${counted(there_are, what)} shared out once", if why.is_empty() { .None } else { .Some(Fault.new("${why}: ${seen}")) }, "at most ${there_are} stored, and each told what is stored", seen)
+}
+
+fn shared_out(there_are: u64, stored: u64, told: u64) -> str {
+    if stored > there_are { return "an oversell, as ${stored} were stored of ${there_are}" }
+    if told > stored { return "a misleading confirmation, as ${told} were told they have it" }
+    if told < stored { return "a silent write, as only ${told} were told of ${stored} stored" }
+    if stored == 0 { return "nobody got it" }
+    ""
+}

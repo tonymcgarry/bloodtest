@@ -1,0 +1,6 @@
+/// What the test files share.
+namespace support
+
+pub fn order(mut page: bloodtest.Page, sku: str) -> bloodtest.Reply needs { bloodtest.Access } {
+    page.request("POST", "/api/orders", bloodtest.json([("sku", sku.clone())]))
+}

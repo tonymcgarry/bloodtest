@@ -1,0 +1,259 @@
+/// What the page does besides showing something: the calls it makes, the files it hands over, the dialogs it opens and
+/// the tabs. Each `expect_` runs the steps that should cause it, and waits.
+namespace bloodtest
+
+/// A call the page made.
+pub struct Called { pub method: str, pub url: str, pub sent: str, pub status: u64, pub body: str, id: str, done: bool }
+
+/// A field of the answer, at a dotted path, as text.
+pub fn Called.field(c: Called, path: str) -> str { json_at(c.body, path) ?? "" }
+
+/// Runs `cause` and waits until a call of this method, whose address holds `part`, has its answer.
+pub fn Page.expect_call(mut p: Page, method: str, part: str, cause: (mut Page) -> ()) -> Called needs { Access } {
+    let none = Called { method: "", url: "", sent: "", status: 0, body: "", id: "", done: false }
+    if !p.ok() { return none }
+    if p.ok() {
+        let started = std.perf.now_ns()
+        let result: Result<(), Fault> = try {
+            p.open()?
+            if !p.listening { let _ = p.send("Network.enable", "{\"maxPostDataSize\":1000000}", 5_000)? }
+            p.listening = true
+            .Ok(())
+        } catch { f => .Err(f) }
+        let _ = p.settle<()>("listen for calls", started, result)
+    }
+    let from = p.called.len()
+    cause(mut p)
+    if !p.ok() { return none }
+    let started = std.perf.now_ns()
+    let result: Result<Called, Fault> = try {
+        let found: Option<Called> = .None
+        let end = std.sys.Clock.now() + p.setup.timeout_ms * 1_000_000
+        while found is .None {
+            for i in from..p.called.len() { if found is .None && p.called[i].done && p.called[i].method == method && p.called[i].url.contains(part) { found = .Some(p.called[i].clone()) } }
+            if found is .Some(_) { break }
+            if std.sys.Clock.now() > end {
+                let others: Vec<str> = []
+                for i in from..p.called.len() { others.push("${p.called[i].method} ${p.called[i].url}") }
+                fail Fault.new("the page did not call it in ${p.setup.timeout_ms} ms${if others.is_empty() { "" } else { ", but it called ${std.text.join(others, ", ")}" }}")
+            }
+            // What the page reports comes in with the answer to anything.
+            let _ = p.evaluate("new Promise((done) => setTimeout(() => done(''), 5))", 3_000)?
+        }
+        let one = found ?? none
+        let answer = try { p.send("Network.getResponseBody", "{\"requestId\":${quoted(one.id)}}", 5_000)? } catch { Fault { .. } => "{}" }
+        one.body = json_text(answer, "body") ?? ""
+        if (json_part(answer, "base64Encoded") ?? "") == "true" { one.body = std.bytes.Bytes.from_vec(std.enc.base64_decode_vec(std.bytes.of_str(one.body), std.enc.Base64.Standard) ?? []).to_str() ?? "" }
+        .Ok(one)
+    } catch { f => .Err(f) }
+    let seen = if result is .Ok(c) { "${c.method} ${c.url} ${c.status}" } else { "" }
+    p.proved<Called>("expect the page to call ${method} ${part}", started, result, "${method} ${part}", seen) ?? none
+}
+
+fn Page.heard_call(mut p: Page, name: str, params: str) {
+    if name == "Network.requestWillBeSent" {
+        let request = json_part(params, "request") ?? "{}"
+        p.called.push(Called { method: json_text(request, "method") ?? "", url: json_text(request, "url") ?? "", sent: json_text(request, "postData") ?? "", status: 0, body: "", id: json_text(params, "requestId") ?? "", done: false })
+        return
+    }
+    if name != "Network.responseReceived" && name != "Network.loadingFinished" { return }
+    let id = json_text(params, "requestId") ?? ""
+    for c in mut p.called {
+        if c.id != id || c.done { continue }
+        if name == "Network.responseReceived" { c.status = std.text.parse_u64(json_part(json_part(params, "response") ?? "{}", "status") ?? "0") ?? 0 } else { c.done = true }
+    }
+}
+
+/// How the page's questions are answered from now on: yes or no, with `words` for one that asks for text. Without this they
+/// are all answered no.
+pub fn Page.answer_dialogs(mut p: Page, yes: bool, words: str) { p.dialog_answer = (yes, words.clone()) }
+
+/// What the dialogs the page opened said, in turn.
+pub fn Page.dialogs(mut p: Page) -> Vec<str> needs { Access } {
+    // What the page reports comes in with the answer to anything.
+    let _ = p.js("0")
+    p.dialogs_seen.clone()
+}
+
+/// A file the page handed over, kept until the test ends.
+pub struct Download { pub name: str, pub path: str, id: str, done: bool }
+
+/// The file's text.
+pub fn Page.text_of(mut p: Page, file: Download) -> str needs { Access } {
+    if !p.ok() { return "" }
+    try { std.sys.Fs.read_text(file.path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => { p.fail("${file.name} is not a text that can be read"); "" } }
+}
+
+/// Runs `cause` and waits until the page has handed over a file.
+pub fn Page.expect_download(mut p: Page, cause: (mut Page) -> ()) -> Download needs { Access } {
+    let none = Download { name: "", path: "", id: "", done: false }
+    let folder = p.folder()
+    if p.ok() {
+        let started = std.perf.now_ns()
+        let result: Result<(), Fault> = try {
+            p.open()?
+            let _ = p.send_browser("Browser.setDownloadBehavior", "{\"behavior\":\"allowAndName\",\"browserContextId\":${quoted(p.context)},\"downloadPath\":${quoted(folder)},\"eventsEnabled\":true}")?
+            .Ok(())
+        } catch { f => .Err(f) }
+        let _ = p.settle<()>("listen for downloads", started, result)
+    }
+    let from = p.downloads.len()
+    cause(mut p)
+    if !p.ok() { return none }
+    let started = std.perf.now_ns()
+    let result: Result<Download, Fault> = try {
+        let end = std.sys.Clock.now() + p.setup.timeout_ms * 1_000_000
+        while p.downloads.len() <= from || !p.downloads[from].done {
+            if std.sys.Clock.now() > end { fail Fault.new("no file came in ${p.setup.timeout_ms} ms") }
+            let _ = p.evaluate("new Promise((done) => setTimeout(() => done(''), 5))", 3_000)?
+        }
+        let one = p.downloads[from].clone()
+        one.path = "${folder}/${one.id}"
+        .Ok(one)
+    } catch { f => .Err(f) }
+    let seen = if result is .Ok(d) { d.name.clone() } else { "" }
+    p.proved<Download>("expect a download", started, result, "a file", seen) ?? none
+}
+
+/// Sends a command to the browser itself.
+fn Page.send_browser(mut p: Page, method: str, params: str) -> str needs { Access } fails { Fault } {
+    let id = p.link.post("", method, params)?
+    p.answer(id, method, 5_000)?
+}
+
+/// Takes in an event of the browser itself: downloads, and tabs the page opened.
+fn Page.heard_browser(mut p: Page, name: str, params: str) {
+    if name == "Browser.downloadWillBegin" { p.downloads.push(Download { name: json_text(params, "suggestedFilename") ?? "", path: "", id: json_text(params, "guid") ?? "", done: false }) }
+    if name == "Browser.downloadProgress" && (json_text(params, "state") ?? "") == "completed" {
+        let id = json_text(params, "guid") ?? ""
+        for d in mut p.downloads { if d.id == id { d.done = true } }
+    }
+    if name == "Target.targetCreated" {
+        let info = json_part(params, "targetInfo") ?? "{}"
+        if (json_text(info, "browserContextId") ?? "") == p.context && json_text(info, "openerId") is .Some(_) { p.opened.push(json_text(info, "targetId") ?? "") }
+    }
+}
+
+/// Opens another tab of the same person, with the same cookies and storage, and goes on there.
+pub fn Page.open_tab(mut p: Page) needs { Access } {
+    if p.ok() {
+        let started = std.perf.now_ns()
+        let result: Result<(), Fault> = try {
+            p.open()?
+            let target = json_text(p.send_browser("Target.createTarget", "{\"url\":\"about:blank\",\"browserContextId\":${quoted(p.context)},\"width\":${p.setup.width},\"height\":${p.setup.height}}")?, "targetId") ?? ""
+            p.attach(target)?
+            .Ok(())
+        } catch { f => .Err(f) }
+        let _ = p.settle<()>("open another tab", started, result)
+    }
+}
+
+/// Runs `cause`, waits for the tab it opens, and goes on there. That tab's first page is already loading by then, so what
+/// `before_load` and the like ask for holds from its next one.
+pub fn Page.expect_tab(mut p: Page, cause: (mut Page) -> ()) needs { Access } {
+    if p.ok() {
+        let started = std.perf.now_ns()
+        let result: Result<(), Fault> = try {
+            p.open()?
+            let _ = p.send_browser("Target.setDiscoverTargets", "{\"discover\":true}")?
+            .Ok(())
+        } catch { f => .Err(f) }
+        let _ = p.settle<()>("listen for tabs", started, result)
+    }
+    let from = p.opened.len()
+    cause(mut p)
+    if p.ok() {
+        let started = std.perf.now_ns()
+        let result: Result<(), Fault> = try {
+            p.open()?
+            let end = std.sys.Clock.now() + p.setup.timeout_ms * 1_000_000
+            while p.opened.len() <= from {
+                if std.sys.Clock.now() > end { fail Fault.new("none opened in ${p.setup.timeout_ms} ms") }
+                let _ = p.evaluate("new Promise((done) => setTimeout(() => done(''), 5))", 3_000)?
+            }
+            let _ = p.send_browser("Target.setDiscoverTargets", "{\"discover\":false}")?
+            let target = p.opened[from].clone()
+            p.attach(target)?
+            let _ = p.engine("\"op\":\"ready\"", p.setup.timeout_ms)?
+            .Ok(())
+        } catch { f => .Err(f) }
+        let _ = p.settle<()>("expect a tab to open", started, result)
+    }
+}
+
+/// Goes on in the tab at `n`, the first one being 0.
+pub fn Page.use_tab(mut p: Page, n: u64) needs { Access } {
+    if !p.ok() { return }
+    if n >= p.tabs.len() { p.fail("there is no tab ${n}, only ${p.tabs.len()}"); return }
+    let session = p.tabs[n].clone()
+    if p.ok() {
+        let started = std.perf.now_ns()
+        let result: Result<(), Fault> = try {
+            p.open()?
+            p.session = session
+            let _ = p.send("Page.bringToFront", "{}", 5_000)?
+            .Ok(())
+        } catch { f => .Err(f) }
+        let _ = p.settle<()>("go to tab ${n}", started, result)
+    }
+}
+
+/// A script that runs before the page's own, on every page the test opens from now on.
+pub fn Page.before_load(mut p: Page, script: str) needs { Access } {
+    p.under("run a script before each page", [Condition { key: "script ${p.conditions.len()}", method: "Page.addScriptToEvaluateOnNewDocument", params: "\"source\":${quoted(script)}" }])
+}
+
+/// Loads a script of the site into the page, and waits until it has run.
+pub fn Page.add_script(mut p: Page, path: str) needs { Access } { p.add("script", "script", "src", path) }
+
+/// Loads a style sheet of the site into the page.
+pub fn Page.add_stylesheet(mut p: Page, path: str) needs { Access } { p.add("style sheet", "link", "href", path) }
+
+fn Page.add(mut p: Page, what: str, tag: str, from: str, path: str) needs { Access } {
+    let said = p.js("new Promise((done) => { const el = Object.assign(document.createElement('${tag}'), { ${from}: ${std.json.encode(path)}, onload: () => done('loaded'), onerror: () => done('failed') }); if ('rel' in el) el.rel = 'stylesheet'; document.head.append(el); })")
+    if p.ok() && said != "loaded" { p.fail("the ${what} ${path} did not load") }
+}
+
+/// Runs this script as one of the page's own, so what it declares stays there for the next.
+pub fn Page.run_script(mut p: Page, script: str) needs { Access } {
+    let _ = p.js("void document.head.append(Object.assign(document.createElement('script'), { textContent: ${std.json.encode(script)} }))")
+}
+
+/// Adds these styles to the page.
+pub fn Page.add_style(mut p: Page, css: str) needs { Access } {
+    let _ = p.js("document.head.append(Object.assign(document.createElement('style'), { textContent: ${std.json.encode(css)} }))")
+}
+
+/// Shows this HTML in place of the page.
+pub fn Page.show(mut p: Page, html: str) needs { Access } {
+    if p.ok() {
+        let started = std.perf.now_ns()
+        let result: Result<(), Fault> = try {
+            p.open()?
+            let _ = p.evaluate("(document.open(), document.write(${quoted(html)}), document.close(), '')", p.setup.timeout_ms)?
+            let _ = p.engine("\"op\":\"ready\"", p.setup.timeout_ms)?
+            .Ok(())
+        } catch { f => .Err(f) }
+        let _ = p.settle<()>("show a page of the test's own", started, result)
+    }
+}
+
+/// Runs a step of the program that started this suite, by its name. It is for what a suite cannot
+/// do itself, such as letting a held answer go or looking at what a server in that program received. That program listens at
+/// `BLOODTEST_HOST` for a POST of `{"step":…,"value":…}`. Any status but 200 fails the test, with the answer as its message.
+pub fn Page.tell(mut p: Page, step: str) needs { Access } { let _ = p.tell_with(step, "") }
+
+/// The same with a value for the step, and returns what the step says.
+pub fn Page.tell_with(mut p: Page, step: str, value: str) -> str needs { Access } {
+    if !p.ok() { return "" }
+    let host = std.sys.Env.var("BLOODTEST_HOST") ?? ""
+    if host.is_empty() { p.fail("nobody listens for ${step}: BLOODTEST_HOST is not set"); return "" }
+    let started = std.perf.now_ns()
+    let limit = p.setup.timeout_ms + 5_000
+    let result: Result<str, Fault> = try {
+        let reply = exchange("", "POST", host, "{\"step\":${quoted(step)},\"value\":${quoted(value)}}", [("Content-Type", "application/json")], limit)?
+        if reply.status != 200 { fail Fault.new(reply.body) }
+        .Ok(reply.body)
+    } catch { f => .Err(f) }
+    p.settle<str>(step, started, result) ?? ""
+}

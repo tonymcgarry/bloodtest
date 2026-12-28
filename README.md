@@ -16,7 +16,7 @@ git clone https://github.com/tonymcgarry/bloodtest
 cd bloodtest && ./install-blood.sh
 ```
 
-That installs the version `workspace.blood` pins into `~/.blood`. Put it on your path:
+That installs the version `workspace.blood` pins into `~/.blood`, and fetches the packages bloodtest is built on. Put it on your path:
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
@@ -24,9 +24,39 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 You also need a browser: any Chromium or Chrome, or [Blood Browser](https://bloodbrowser.context.dev/), which is faster.
 
-## Write a suite
+## Write tests in your own project
 
-A suite is a program whose `main` states its tests one after another. Save this as `suites/payees.blood`:
+Keep the tests beside your code, in a folder with a file for each part of the system, and nothing else to set up:
+
+```
+tests/
+  specs/orders.spec.blood     tests                       namespace orders
+  specs/payees.spec.blood     tests                       namespace payees
+  support/shop.blood          what the test files share   namespace support
+```
+
+```blood
+namespace payees
+
+pub fn tests(mut t: bloodtest.Suite) needs { bloodtest.Access } {
+    t.test("a payee is added") { page =>
+        page.goto("/payees")
+        page.fill(bloodtest.label("Payee"), "Ada Lovelace")
+        page.click(bloodtest.role("button", "Add"))
+        page.expect_text(bloodtest.css("#payees li").last(), "Ada Lovelace")
+    }
+}
+```
+
+```bash
+/path/to/bloodtest/bloodtest/run-suite.sh tests --browser /path/to/chromium --base-url http://localhost:3000
+```
+
+The first run compiles for about ten seconds, the next for a second or two. `--check` before the folder compiles it and names its tests without running them, and `--only specs/payees.spec.blood` takes one file. The working example is [`test/suite`](test/suite), and [`GUIDE.md`](bloodtest/GUIDE.md) is all a person or a coding agent needs to write tests: the calls, the language, and what to do when something does not compile.
+
+## Write a suite as a program
+
+A suite can also be a program of its own, in this repository. It is a program whose `main` states its tests one after another. Save this as `suites/payees.blood`:
 
 ```blood
 namespace suites.payees
@@ -65,10 +95,14 @@ blood build suites.payees.main --dev -o payees
 | Option | What it does |
 | --- | --- |
 | `--browser PATH` | The browser to start. A suite that opens no page needs none |
+| `--config PATH` | Take the options that are not given from a JSON file, such as `{"workers": 4}` |
 | `--confirm PATH` | A second browser that repeats what failed. Its result counts |
+| `--compare PATH` | A second browser that runs every test too. Both results are kept, with the first step that differs |
 | `--ws URL` | Use a browser that is already running, by its DevTools WebSocket address |
 | `--base-url URL` | Where paths such as `/payees` start from |
 | `--grep TEXT` | Run only tests whose title holds this text |
+| `--cases A-1,A-2` | Run only the cases with these ids |
+| `--list`, `--list --json` | Say which tests there are, and run none |
 | `--workers N` | Tests at once. Without it, as many as the machine has room for |
 | `--shard 2/3` | Run one part of the suite, to split it across machines |
 | `--timeout MS` | The longest one test may take (30000) |
@@ -90,9 +124,11 @@ Set `BLOODTEST_HEADERS` to a JSON object to send those headers with every reques
 
 **Expect** with `expect_text`, `expect_exact_text`, `expect_match`, `expect_value`, `expect_attr`, `expect_count`, `expect_visible`, `expect_hidden`, `expect_enabled`, `expect_checked`, `expect_url` and `expect_no_errors`. Each waits until it holds. `count`, `texts`, `attrs` and `is_visible` answer at once.
 
-**Control the page** with `goto`, `reload`, `resize`, `js`, `wait_until`, `screenshot`, and `answer_requests`, which replies in place of the network.
+**Control the page** with `goto`, `reload`, `resize`, `js`, `wait_until`, `screenshot`, `answer_requests`, which replies in place of the network, `expect_download`, `set_files`, `expect_tab`, `use_tab` and `answer_dialogs`.
 
 **The first failure ends the test's work.** Later actions do nothing, so there is no error handling to write. A loop that waits on the page should also stop when `page.ok()` is false.
+
+**Say what kind of result it is.** `page.not_built("cancelling an order") { p => … }` checks behaviour that does not exist yet: its failure is marked as expected in the report. `t.accepted(title, why) { page => … }` is a known fault that is accepted, and fails the run the day it is gone. `page.block(why)` and `page.inconclusive(why)` end a test without a verdict. A case can also name the checks that have to run, `bloodtest.case("ADD-1", ["BR-001"]).checks(["the sum"])`: when one of them did not, the test is inconclusive and not a pass.
 
 ## Go further
 
@@ -105,6 +141,15 @@ Set `BLOODTEST_HEADERS` to a JSON object to send those headers with every reques
 - **Be several people:** `page.sign_in("ada", "/login", json)` or `bloodtest.person("ada", headers)`, then `page.request_as(ada, …)` or `page.become(ada)`. `page.expect_access(people, [bloodtest.only(["ada"], "GET", "/invoices/1", "")])` tries each request as everybody.
 - **Make up cases:** `page.for_all("the parts add up", 200) { p, gen => … }` with `gen.whole(0, 100)`, `gen.text(20)` and others. A failure is brought down to the smallest case that still fails. The cases are the same on every run; `BLOODTEST_SEED=7` makes others.
 - **Score answers that vary**, such as an AI system's: `page.score(cases, 3) { p, case => … }` runs each case three times, `page.expect_scores(scores, 90)` holds every slice to a score, and `page.expect_no_worse(scores, baseline, 5)` compares with an earlier version. `page.judge(rubric, question, answer)` asks the program in `BLOODTEST_JUDGE`.
+- **Check the API and the screen against each other:** `t.both(bloodtest.case("ADD-1", ["BR-001"]), "two and two make four", { page => … }, { page => … })` states one case twice, and the report says whether the API was wrong, the screen, or both.
+- **Try every order of answers:** `page.expect_any_order(what, answers, act, check)` lets the page's requests finish in each order, and names the first order that breaks it. A search that shows the result of an older question is found this way.
+- **Find the widths that break a page:** `page.expect_usable(button, 320, 1440)` says from which width to which the button cannot be pressed, and what is in front of it. `page.expect_readable` does the same for text.
+- **Try a rule at its limits:** `page.expect_rule(rule, [bloodtest.vary("seconds", ["120", "119", "121"]), …], wants, does)` runs the base case, then each change alone and in pairs.
+- **Catch what flashes by:** `page.watch(reads, holds)` looks at every frame, and `page.expect_always(what)` fails when the rule was broken in one of them.
+- **Act as several people at one moment:** `page.act_as(ada)` goes on as Ada in a browser context of her own. `page.release_together(people, "/book", { p => … })` lets everybody's request go at once, and `page.expect_shared_out(…)` tells an oversell from a false confirmation.
+- **Ask what a screen shows:** `page.expect_seen("before confirming", [("the name at the bank", "Eleanor Hart")])` sends a picture to the program in `BLOODTEST_JUDGE`, which can be a vision model. Measure it on pictures you know with `page.expect_reader` before you trust it.
+- **Follow a plan written as data:** `t.plan(json)` states the tests of a plan, and `bloodtest.plan_faults(json)` says what is wrong with one.
+- **Be one step of several:** `page.handed("order.id")` reads what the step before left, `page.hand_on(json)` leaves something for the next, `page.created(json)` lists test data to clear away, and `page.await_effect(what) { p => … }` waits for something to arrive in another system. The files are named by `BLOODTEST_HANDED`, `BLOODTEST_HAND_ON`, `BLOODTEST_CREATED` and `BLOODTEST_EFFECTS`.
 - **Run programs:** `page.run(["npm", "test"])` gives the exit code and output. `page.start([…])` keeps one running until the test ends, with `page.expect_up(url)`, `page.printed`, `page.stop` and `page.kill`. Arguments reach the program as they are, with no shell in between.
 - **Set the conditions:** `page.use_device(bloodtest.phone())`, `page.use_locale("de-DE")`, `page.use_time_zone("Asia/Tokyo")`, `page.prefer([("prefers-color-scheme", "dark")])`, `page.stand_at(52.5, 13.4)`, `page.go_offline()`, `page.go_online()`, `page.slow_network(400, 50)`, `page.set_clock("2026-04-30T12:00:00Z")`, `page.move_clock(60_000)`, `page.leave()`, `page.come_back()` and `page.tap(…)`.
 - **Compare how it looks:** `page.expect_looks_like("pictures/order.png", 0.1)` lets at most that percentage of points differ. Run once with `BLOODTEST_PICTURES=new` to make the pictures, and look at them before you keep them. Each browser and machine needs its own.
@@ -146,7 +191,7 @@ Compiling comes first and isn't in these times. Your own site's response time wi
 
 ## Not there yet
 
-- Frames, pop-up windows, downloads, uploads and video.
+- The insides of an `<iframe>`, and video of a test. It keeps pictures of its steps instead.
 - Firefox and Safari.
 - HTTPS calls with `page.request`. Blood's TLS isn't meant for production yet, so they are refused unless `BLOODTEST_RELAY` names a relay on your machine: it gets each call with the real address in `x-bloodtest-url`, and sends back the answer. Pages themselves load over HTTPS as usual.
 - Clicking an SVG line whose stroke is transparent, in Blood Browser 0.1.6. Chromium does it.
@@ -172,4 +217,4 @@ blood check && blood test
 node test/selftest.mjs /path/to/chromium
 ```
 
-The second needs Node 20 or newer. It runs `suites/selftest.blood` and `suites/tour.blood` in each browser you name and checks the report, including the tests that are meant to fail.
+The second needs Node 20 or newer. It runs `suites/selftest.blood`, `suites/tour.blood` and the folder `test/suite` in each browser you name and checks the report, including the tests that are meant to fail.

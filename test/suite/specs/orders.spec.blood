@@ -1,0 +1,14 @@
+/// Tests through the API: no browser starts for these.
+namespace orders
+
+pub fn tests(mut t: bloodtest.Suite) needs { bloodtest.Access } {
+    t.test("an order is taken") { page =>
+        let reply = support.order(mut page, "COFFEE")
+        page.expect_status(reply, 201)
+        page.equal(reply.field("order.sku"), "COFFEE", "the sku")
+    }
+    t.test("an order can be cancelled") { page =>
+        page.expect_status(support.order(mut page, "COFFEE"), 201)
+        page.not_built("cancelling an order") { p => p.expect_status(p.request("DELETE", "/api/orders", ""), 204) }
+    }
+}

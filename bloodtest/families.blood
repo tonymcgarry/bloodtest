@@ -1,0 +1,103 @@
+/// One rule as a family of tests. The rule is written down twice: as a function that says what should happen for some
+/// values, and as steps that say what does. The base case is tried first, then each value changed alone, then two at a
+/// time, so the first that goes wrong has as few changes as there can be.
+///
+/// Where the rule leaves a boundary open, its function gives an empty text. The case still runs, and what the system does
+/// there goes to a person as a question, not as a pass or a fault.
+namespace bloodtest
+
+/// The most cases of one family.
+const MOST_VARIANTS: u64 = 300
+
+/// A value of the rule: its base case first, then the ones at its limits.
+pub struct Vary { name: str, values: Vec<str> }
+
+pub fn vary(name: str, values: Vec<str>) -> Vary { Vary { name: name.clone(), values: values.clone() } }
+
+/// The values of one case.
+pub struct Variant { of: Vec<(str, str)>, changed: Vec<str>, tag: str }
+
+pub fn Variant.get(v: Variant, name: str) -> str {
+    for one in v.of { if one.0 == name { return one.1.clone() } }
+    ""
+}
+
+/// The value as a whole number, and 0 when it is none.
+pub fn Variant.whole(v: Variant, name: str) -> i64 { std.text.parse_i64(v.get(name)) ?? 0 }
+
+/// A short text no other case has, for data of its own.
+pub fn Variant.tag(v: Variant) -> str { v.tag.clone() }
+
+fn Variant.said(v: Variant) -> str {
+    if v.changed.len() == 0 { return "the base case (${std.text.join(v.of.map({ o => "${o.0} ${o.1}" }), ", ")})" }
+    std.text.join(v.changed.map({ n => "${n} ${v.get(n)}" }), " and ")
+}
+
+/// Tries a rule on its whole family. `wants` gives what should happen, or an empty text where the rule does not say;
+/// `does` takes the steps and gives what did. Give a rule about time the test's own clock, by `page.set_clock` for the
+/// page or by a request to a system that has one, so that 119 and 121 seconds are exactly that.
+pub fn Page.expect_rule(mut p: Page, rule: str, varies: Vec<Vary>, wants: (Variant) -> str, does: (mut Page, Variant) -> str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let title = "expect the rule: ${rule}"
+    let all = variants_of(varies)
+    if all.len() < 2 { let _ = p.settle<()>(title, started, .Err(Fault.new("a family needs a value that changes"))); return }
+    let quiet = p.hush()
+    let wrong: Vec<(Variant, str)> = []
+    let open: Vec<str> = []
+    let done = 0u64
+    let broke = ""
+    for v in all {
+        if std.sys.Clock.now() >= p.until { break }
+        let (got, fault) = p.variant(v, does)
+        done += 1
+        if !fault.is_empty() { broke = "${v.said()}: ${fault}"; break }
+        let want = wants(v)
+        if want.is_empty() { open.push("${v.said()} came to \"${got}\"") } else if want != got { wrong.push((v.clone(), "with ${v.said()} it came to \"${got}\", and the rule says \"${want}\"")) }
+    }
+    let again = if wrong.len() > 0 { let (got, _) = p.variant(wrong[0].0, does); got } else { "" }
+    p.unhush(quiet)
+    // The ones that change one value say what is open; two at a time only repeat it.
+    for i in 0..std.num.min(open.len(), MOST_NAMED) { p.questions.push("${rule}: the rule does not say what happens with ${open[i]}") }
+    if !broke.is_empty() { let _ = p.settle<()>(title, started, .Err(Fault.new("a case did not come to an end: ${broke}"))); return }
+    let seen = "${counted(done, "case")}, ${wrong.len()} wrong, ${open.len()} left open by the rule"
+    let result: Result<(), Fault> = if wrong.len() > 0 {
+        let steady = if wrong[0].1.contains("it came to \"${again}\"") { "" } else { " Run again, it came to \"${again}\": the system does not always do the same." }
+        let more = if wrong.len() > 1 { " ${wrong.len() - 1} more of ${counted(done, "case")} went wrong." } else { "" }
+        .Err(Fault.new("${wrong[0].1}, everything else as in ${all[0].said()}.${steady}${more}"))
+    } else if done < all.len() { .Err(Fault.new("only ${done} of ${all.len()} cases ran in the time the test had")) } else { .Ok(()) }
+    let _ = p.proved<()>(title, started, result, rule, seen)
+}
+
+/// Runs one case and gives what it came to, and what broke on the way.
+fn Page.variant(mut p: Page, v: Variant, does: (mut Page, Variant) -> str) -> (str, str) needs { Access } {
+    let v = v.clone()
+    v.tag = "v${std.enc.hex_str(std.sys.Random.bytes(4) ?? [])}"
+    let got = does(mut p, v)
+    let fault = match p.fault { .Some(f) => "${p.failed_step}: ${f.message}", .None => "" }
+    p.fault = .None
+    p.failed_step = ""
+    (got, fault)
+}
+
+/// The base case, each value changed alone, and then two at a time.
+fn variants_of(varies: Vec<Vary>) -> Vec<Variant> {
+    let base = Variant { of: varies.map({ v => (v.name.clone(), v.values[0].clone()) }), changed: [], tag: "" }
+    let out: Vec<Variant> = [base.clone()]
+    for v in varies { for i in 1..v.values.len() { out.push(base.with(v.name, v.values[i])) } }
+    for a in 0..varies.len() {
+        for b in a + 1..varies.len() {
+            for i in 1..varies[a].values.len() { for j in 1..varies[b].values.len() {
+                if out.len() < MOST_VARIANTS { out.push(base.with(varies[a].name, varies[a].values[i]).with(varies[b].name, varies[b].values[j])) }
+            } }
+        }
+    }
+    out
+}
+
+fn Variant.with(v: Variant, name: str, value: str) -> Variant {
+    let out = v.clone()
+    for one in mut out.of { if one.0 == name { one.1 = value.clone() } }
+    out.changed.push(name.clone())
+    out
+}

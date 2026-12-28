@@ -70,10 +70,18 @@ pub fn Locator.with_text(l: Locator, words: str) -> Locator {
     l.plus(Step { kind: "has_text", value: words.clone(), said: "with text \"${words}\"" })
 }
 
+/// Only the elements whose text matches a JavaScript regular expression.
+pub fn Locator.with_match(l: Locator, pattern: str) -> Locator {
+    l.plus(Step { kind: "has_text", value: pattern.clone(), how: .Regex, said: "with text /${pattern}/" })
+}
+
 /// Only the elements that hold a match of `inner`.
 pub fn Locator.with(l: Locator, inner: Locator) -> Locator {
     l.plus(Step { kind: "has", inner: inner.steps_json(), said: "with (${inner})" })
 }
+
+/// The element that holds each of them.
+pub fn Locator.parent(l: Locator) -> Locator { l.plus(Step { kind: "css", value: "..", said: "parent" }) }
 
 /// Only the elements that are visible.
 pub fn Locator.visible(l: Locator) -> Locator { l.plus(Step { kind: "visible", said: "visible" }) }

@@ -19,10 +19,18 @@ struct Options {
     ws: Option<str>,
     @cli.Command(help: "Second browser that repeats what failed; its result counts", value_name: "PATH")
     confirm: Option<str>,
+    @cli.Command(help: "Second browser that runs every test too; both results are kept and compared", value_name: "PATH")
+    compare: Option<str>,
     @cli.Command(long: "base-url", help: "Address that paths such as /orders start from", default: "http://127.0.0.1")
     base_url: str,
     @cli.Command(help: "Run only tests whose title holds this text", default: "")
     grep: str,
+    @cli.Command(help: "Run only the cases with these ids, such as ADD-1,ADD-2", default: "")
+    cases: str,
+    @cli.Command(help: "Say which tests there are, and run none")
+    list: bool,
+    @cli.Command(help: "With --list: as JSON, with each test's case, rules, needs and checks")
+    json: bool,
     @cli.Command(help: "Tests at once: as many as the machine has room for when 0", default: "0")
     workers: u64,
     @cli.Command(help: "Run one part of the suite, such as 2/3, to split it across machines", default: "")
@@ -37,7 +45,9 @@ struct Options {
     width: u64,
     @cli.Command(help: "Window height", default: "720")
     height: u64,
-    @cli.Command(help: "Write a JSON report in Playwright's format", value_name: "PATH")
+    @cli.Command(help: "Take options that are not given here from this JSON file", value_name: "PATH")
+    config: Option<str>,
+    @cli.Command(help: "Write a JSON report here", value_name: "PATH")
     report: Option<str>,
     @cli.Command(help: "Write a screenshot of each failure to this folder", value_name: "DIR")
     shots: Option<str>,
@@ -63,21 +73,62 @@ pub linear struct Suite {
     page: Page,
     seen: u64,
     picked: u64,
+    /// The file whose tests are being stated, for a suite of several files.
+    file: str,
+    /// Whether it only says which tests there are, and they are noted here.
+    listing: bool,
+    stated: Vec<Stated>,
+    /// What is wrong with the suite itself, such as with the plan it follows.
+    refused: Vec<str>,
 }
 
 /// Runs a suite and returns the program's exit code: 0 when every test passed, 1 when one failed, 2
-/// when the suite could not run.
+/// when the suite could not run, or not all of it did.
 pub fn run(body: (mut Suite) -> ()) -> u8 needs { RunnerAccess } {
-    let options = try { cli.parse<Options>(std.os.args())? } catch { usage => return cli.report(usage) }
+    let args = try { with_settings(std.os.args())? } catch { Fault { message, .. } => { std.sys.Stdio.eprintln(message); return 2 } }
+    let options = try { cli.parse<Options>(args)? } catch { usage => return cli.report(usage) }
     if !options.stand_in.is_empty() { return serve_stand_in(options.stand_in, options.stand_in_port.to_u16()) }
     if options.claims.is_empty() {
         if !options.shard.is_empty() && shard_of(options.shard) is .None {
             std.sys.Stdio.eprintln("--shard takes a part and a number of parts, such as 2/3")
             return 2
         }
-        return run_all(options)
+        let (stated, refused) = walk(options, body)
+        return if options.list { list(stated, refused, options) } else { run_all(options, stated, refused) }
     }
-    let setup = Setup {
+    let suite = Suite { options: options.clone(), page: Page.new(setup_of(options)), seen: 0, picked: 0, file: "", listing: false, stated: [], refused: [] }
+    body(mut suite)
+    let Suite { page, .. } = suite
+    page.close()
+    0
+}
+
+/// What a settings file may hold: how the tests run, and not which of them do.
+const SETTINGS: [str; 11] = ["base-url", "browser", "workers", "timeout", "action-timeout", "expect-timeout", "width", "height", "report", "shots", "evidence"]
+
+/// The program's arguments with what `--config` names behind them. What is given on the command line stays.
+fn with_settings(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let path = ""
+    for i in 0..args.len() {
+        if args[i].starts_with("--config=") { path = args[i]["--config=".len()..].clone() }
+        if args[i] == "--config" && i + 1 < args.len() { path = args[i + 1].clone() }
+    }
+    if path.is_empty() { return args.clone() }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => fail Fault.new("${path} cannot be read") }
+    if !text.trim().starts_with("{") { fail Fault.new("${path} is not a JSON object") }
+    let out = args.clone()
+    for name in json_keys(text) {
+        if !SETTINGS.any({ one => one == name }) { fail Fault.new("${path}: there is no setting ${name}; it may hold ${std.text.join(SETTINGS.to_vec(), ", ")}") }
+        // What the command line gives stays.
+        if args.any({ a => a == "--${name}" || a.starts_with("--${name}=") }) { continue }
+        out.push("--${name}")
+        out.push(json_at(text, name) ?? "")
+    }
+    out
+}
+
+fn setup_of(options: Options) -> Setup needs { std.sys.Env } {
+    Setup {
         base: options.base_url.clone(),
         timeout_ms: options.action_timeout,
         expect_ms: options.expect_timeout,
@@ -85,15 +136,11 @@ pub fn run(body: (mut Suite) -> ()) -> u8 needs { RunnerAccess } {
         width: options.width,
         height: options.height,
         live: options.live,
-        evidence: match options.evidence { .Some(folder) => folder.clone(), .None => "" },
+        traced: options.compare is .Some(_),
+        evidence: evidence_root(options),
         claims: options.claims.clone(),
         secrets: list_from(std.sys.Env.var("BLOODTEST_SECRETS") ?? ""),
     }
-    let suite = Suite { options, page: Page.new(setup), seen: 0, picked: 0 }
-    body(mut suite)
-    let Suite { page, .. } = suite
-    page.close()
-    0
 }
 
 /// Headers for every request, from a JSON object in the environment: an address or a header can hold
@@ -116,44 +163,68 @@ fn list_from(json: str) -> Vec<str> {
 }
 
 /// States a test. Its body gets a page nothing else has touched.
-pub fn Suite.test(mut s: Suite, title: str, body: (mut Page) -> ()) needs { Access } {
-    if !s.mine(title) { return }
+pub fn Suite.test(mut s: Suite, title: str, body: (mut Page) -> ()) needs { Access } { s.state(Case.none(), title, "", body) }
+
+/// States a test of something that is known to be wrong and accepted, and why. It is written as the rule says, so it has to
+/// fail; the day it passes, the run fails and says so.
+pub fn Suite.accepted(mut s: Suite, title: str, why: str, body: (mut Page) -> ()) needs { Access } { s.state(Case.none(), title, why, body) }
+
+/// Says which file the tests that follow are written in, for the report.
+pub fn Suite.in_file(mut s: Suite, name: str) { s.file = name.clone() }
+
+fn Suite.state(mut s: Suite, c: Case, title: str, accepted: str, body: (mut Page) -> ()) needs { Access } {
+    if !s.mine(c, title, "") { return }
     let index = s.seen - 1
-    say_worker("{\"kind\":\"begin\",\"index\":${index},\"title\":${quoted(title)}}")
+    say_worker("{\"kind\":\"begin\",\"index\":${index},\"title\":${quoted(title)},\"file\":${quoted(s.file)}}")
     let started = std.perf.now_ns()
     s.page.begin(title, std.sys.Clock.now() + s.options.timeout * 1_000_000)
+    s.page.proofs = Proofs.of(c)
     s.page.record.begin(s.page.setup.evidence, index)
     body(mut s.page)
     let ms = (std.perf.now_ns() - started) / 1_000_000
+    // One that finishes, but later than it may, has not passed.
+    if s.page.fault is .None && s.page.proofs.ending.is_empty() && std.sys.Clock.now() > s.page.until { s.page.fault = .Some(Fault { message: "the test did not finish in ${s.options.timeout} ms" }) }
+    let late = if s.page.fault is .Some(_) && std.sys.Clock.now() >= s.page.until { ",\"late\":true" } else { "" }
+    let known = if accepted.is_empty() { "" } else { ",\"accepted\":${quoted(accepted)}" }
     let shot = if s.page.fault is .Some(_) { s.page.shoot(s.options.shots, index) } else { "" }
     let evidence = s.page.finish_evidence()
-    say_worker("{\"kind\":\"end\",\"index\":${index},\"title\":${quoted(title)},\"ms\":${ms}${s.page.result_json()},\"shot\":${quoted(shot)},\"evidence\":${quoted(evidence)}}")
+    say_worker("{\"kind\":\"end\",\"index\":${index},\"title\":${quoted(title)},\"ms\":${ms}${late}${known}${s.page.result_json()},\"shot\":${quoted(shot)},\"evidence\":${quoted(evidence)}}")
     s.page.end()
 }
 
 /// States a test that does not run, and why.
 pub fn Suite.skip(mut s: Suite, title: str, reason: str) needs { Access } {
-    if !s.mine(title) { return }
+    if !s.mine(Case.none(), title, reason) { return }
     say_worker("{\"kind\":\"end\",\"index\":${s.seen - 1},\"title\":${quoted(title)},\"ms\":0,\"status\":\"skipped\",\"reason\":${quoted(reason)}}")
 }
 
 /// Counts a test and claims it, unless it is not picked or another worker has it. Making a folder
 /// either succeeds for one worker or fails, which is all a claim needs.
-fn Suite.mine(mut s: Suite, title: str) -> bool needs { Access } {
+fn Suite.mine(mut s: Suite, c: Case, title: str, skipped: str) -> bool needs { Access } {
     let index = s.seen
     s.seen += 1
-    if !s.options.grep.is_empty() && !title.contains(s.options.grep) { return false }
-    if shard_of(s.options.shard) is .Some(part) {
-        // Counted over the tests that are picked, so a grep leaves every part with its share.
-        s.picked += 1
-        if s.picked % part.1 != part.0 % part.1 { return false }
-    }
+    let picked = s.picks(c, title)
+    if s.listing { s.stated.push(Stated { index, title: title.clone(), file: s.file.clone(), case: c.clone(), skipped: skipped.clone(), picked }) }
+    if s.listing || !picked { return false }
     if !s.options.only.is_empty() && !",${s.options.only},".contains(",${index},") { return false }
     s.wait_for_room()
     try {
         std.sys.Fs.create_dir_mode("${s.options.claims}/${index}", 448)?
         true
     } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether the run's options pick this test.
+fn Suite.picks(mut s: Suite, c: Case, title: str) -> bool {
+    if !s.options.grep.is_empty() && !title.contains(s.options.grep) { return false }
+    let asked = cases_asked(s.options)
+    if asked.len() > 0 && !asked.contains(c.id) { return false }
+    if shard_of(s.options.shard) is .Some(part) {
+        // Counted over the tests that are picked, so a grep leaves every part with its share.
+        s.picked += 1
+        if s.picked % part.1 != part.0 % part.1 { return false }
+    }
+    true
 }
 
 /// Waits while the runner wants fewer workers than this one's number.
@@ -183,7 +254,8 @@ fn Page.new(move setup: Setup) -> Page {
     Page {
         link: Link { conn: .None, last_id: 0 },
         setup, session: "", context: "", title: "", fault: .None, failed_step: "",
-        page_errors: [], canned: [], steps: [], until: 0, most_rate: MOST_RATE, last_ms: 0, standing: [], serving: [], services_started: 0, wearing: [], conditions: [], agent: "", language: "", record: Record.none(), documents: 0,
+        page_errors: [], proofs: Proofs.of(Case.none()), observed: "", guard: .None, kept_back: [], canned: [], holding: [], held: [], acting: "", actors: [], staged: [], delivered: [], questions: [], wrote: false, apart: false, touched: "", intercepting: false, steps: [], until: 0, most_rate: MOST_RATE, last_ms: 0, standing: [], serving: [], services_started: 0, wearing: [], conditions: [], agent: "", language: "", record: Record.none(), documents: 0,
+        mouse: (0.0, 0.0), mouse_down: false, held_keys: 0, listening: false, called: [], dialog_answer: (false, ""), dialogs_seen: [], downloads: [], tabs: [], opened: [],
     }
 }
 
@@ -196,20 +268,45 @@ fn Page.begin(mut p: Page, title: str, until: u64) {
     p.failed_step = ""
     p.page_errors.clear()
     p.canned.clear()
+    p.guard = .None
+    p.kept_back.clear()
+    p.holding.clear()
+    p.held.clear()
+    p.staged.clear()
+    p.delivered.clear()
+    p.questions.clear()
+    p.wrote = false
+    p.apart = false
+    p.touched = ""
+    p.intercepting = false
     p.steps.clear()
     p.wearing.clear()
     p.conditions.clear()
     p.agent = ""
     p.language = ""
+    p.mouse = (0.0, 0.0)
+    p.mouse_down = false
+    p.listening = false
+    p.called.clear()
+    p.dialog_answer = (false, "")
+    p.dialogs_seen.clear()
+    p.downloads.clear()
+    p.opened.clear()
 }
 
 /// Throws the test's browser context away. Nothing waits for it, as the next test has its own.
 fn Page.end(mut p: Page) needs { Access } {
-    if !p.context.is_empty() {
-        try { let _ = p.link.post("", "Target.disposeBrowserContext", "{\"browserContextId\":${quoted(p.context)}}")? } catch { Fault { .. } => {} }
+    let open: Vec<str> = p.actors.map({ a => a.context.clone() })
+    open.push(p.context.clone())
+    for context in open {
+        if context.is_empty() { continue }
+        try { let _ = p.link.post("", "Target.disposeBrowserContext", "{\"browserContextId\":${quoted(context)}}")? } catch { Fault { .. } => {} }
     }
+    p.actors.clear()
+    p.acting = ""
     p.session = ""
     p.context = ""
+    p.tabs.clear()
 }
 
 fn Page.close(move p: Page) needs { Access } {
@@ -245,16 +342,22 @@ fn Page.shoot(mut p: Page, folder: Option<str>, index: u64) -> str needs { Acces
     }
 }
 
+/// What went wrong, after the step it went wrong in.
+fn Page.told(p: Page, f: Fault) -> str { if f.message.starts_with(p.failed_step) { f.message.clone() } else { "${p.failed_step}: ${f.message}" } }
+
 /// How the test went, as the fields of its last line.
 fn Page.result_json(p: Page) -> str {
     let steps = std.text.join(p.steps.clone(), ",")
+    let (status, why) = p.verdict()
+    let asks = if p.questions.len() == 0 { "" } else { ",\"questions\":${without(std.json.encode(p.questions), p.setup.secrets)}" }
+    let proved = "${p.proofs.fields()},\"wrote\":${p.wrote && !p.apart}${asks}"
+    if status != "passed" && status != "failed" { return ",\"status\":\"${status}\",\"reason\":${quoted(without(why, p.setup.secrets))}${proved},\"steps\":[${steps}]" }
     match p.fault {
-        .None => ",\"status\":\"passed\",\"steps\":[${steps}]"
+        .None => ",\"status\":\"passed\"${proved},\"steps\":[${steps}]"
         .Some(f) => {
-            let told = if f.message.starts_with(p.failed_step) { f.message.clone() } else { "${p.failed_step}: ${f.message}" }
-            let whole = Fault { message: told, expected: f.expected.clone(), actual: f.actual.clone() }
+            let whole = Fault { message: p.told(f), expected: f.expected.clone(), actual: f.actual.clone() }
             let errors = std.json.encode(p.page_errors)
-            ",\"status\":\"failed\"${fault_json(.Some(whole))},\"pageErrors\":${errors},\"steps\":[${steps}]"
+            ",\"status\":\"failed\"${without(fault_json(.Some(whole)), p.setup.secrets)}${proved},\"pageErrors\":${errors},\"steps\":[${steps}]"
         }
     }
 }

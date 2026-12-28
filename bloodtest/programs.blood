@@ -126,9 +126,9 @@ fn launch_all(claims: str, programs: Vec<Vec<str>>, until: u64) -> Vec<Ran> need
 }
 
 /// Runs programs at the same time and gives what each did, in their order.
-pub fn Page.run_together(mut p: Page, programs: Vec<Vec<str>>) -> Vec<Ran> needs { Access } { p.together("program", "run", programs) }
+pub fn Page.run_together(mut p: Page, programs: Vec<Vec<str>>) -> Vec<Ran> needs { Access } { p.ran_together("program", "run", programs) }
 
-fn Page.together(mut p: Page, kind: str, verb: str, programs: Vec<Vec<str>>) -> Vec<Ran> needs { Access } {
+fn Page.ran_together(mut p: Page, kind: str, verb: str, programs: Vec<Vec<str>>) -> Vec<Ran> needs { Access } {
     if !p.ok() { return [] }
     let started = std.perf.now_ns()
     let until = p.until

@@ -105,6 +105,12 @@ pub fn Page.expect_up(mut p: Page, path: str) needs { Access } {
     let _ = p.settle<()>("expect ${path} to be up", started, result)
 }
 
+/// Whether anything answers at an address now. No answer is not a fault, so a test can end as blocked without it.
+pub fn Page.is_up(mut p: Page, path: str) -> bool needs { Access } {
+    let reply = try { exchange(relay_address(), "GET", p.address(path), "", p.setup.headers.clone(), 2_000)? } catch { Fault { .. } => Reply { status: 0, body: "" } }
+    reply.status > 0
+}
+
 /// Waits until `seen` says that something is so, for as long as an expectation may take. A look that fails counts as not yet.
 pub fn Page.expect_soon(mut p: Page, what: str, seen: (mut Page) -> bool) needs { Access } {
     if !p.ok() { return }
@@ -114,16 +120,17 @@ pub fn Page.expect_soon(mut p: Page, what: str, seen: (mut Page) -> bool) needs 
     loop {
         let there = seen(mut p)
         if p.ok() && there { break }
+        if !p.proofs.ending.is_empty() { return }
         if p.fault is .Some(f) { last = f.message.clone() }
         p.fault = .None
         if std.sys.Clock.now() >= until {
             let why = if last.is_empty() { "" } else { " (last look: ${last})" }
-            let _ = p.settle<()>("expect ${what}", started, .Err(Fault.new("it did not come within ${p.setup.expect_ms} ms${why}")))
+            let _ = p.proved<()>("expect ${what}", started, .Err(Fault.new("it did not come within ${p.setup.expect_ms} ms${why}")), what, last)
             return
         }
         std.sys.Clock.sleep(std.time.millis(10))
     }
-    let _ = p.settle<()>("expect ${what}", started, .Ok(()))
+    let _ = p.proved<()>("expect ${what}", started, .Ok(()), what, what)
 }
 
 /// An empty folder for this test's files, which goes when the run ends.

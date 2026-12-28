@@ -49,3 +49,23 @@ pub fn json(fields: Vec<(str, str)>) -> str {
     for f in fields { out.push("${quoted(f.0)}:${quoted(f.1)}") }
     "{${std.text.join(out, ",")}}"
 }
+
+/// The items of a JSON list, each as JSON text.
+fn json_items(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    while json_item(text, "${out.len()}") is .Some(item) { out.push(item) }
+    out
+}
+
+/// The names of a JSON object's fields, in their order.
+fn json_keys(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = std.json.Cursor.new(std.bytes.of_str(text))
+    try {
+        while at.next_field()? is .Some(field) { out.push(std.text.from_utf8_lossy(field.key_raw)) }
+    } catch { std.json.Bad { .. } => {} }
+    out
+}
+
+/// A JSON list of texts.
+fn texts_of(list: Option<str>) -> Vec<str> { std.json.decode<Vec<str>>(list ?? "[]") ?? [] }

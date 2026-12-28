@@ -1,0 +1,11 @@
+/// Tests of a page.
+namespace payees
+
+pub fn tests(mut t: bloodtest.Suite) needs { bloodtest.Access } {
+    t.test("a payee is added") { page =>
+        page.goto("/payees")
+        page.fill(bloodtest.label("Payee"), "Ada Lovelace")
+        page.click(bloodtest.role("button", "Add"))
+        page.expect_text(bloodtest.css("#payees li").last(), "Ada Lovelace")
+    }
+}
