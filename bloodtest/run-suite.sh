@@ -99,6 +99,9 @@ if ! said="$(build)"; then
   if [[ -n "$said" ]]; then printf '%s\n' "$said" | sed 's#suite/\([A-Za-z0-9_./-]*\.blood\)#\1#g' >&2; exit 2; fi
 fi
 
+# The suite runs in its own directory. Resolve bundled helpers against the library.
+export BLOODTEST_REGRESSION_HELPER="${BLOODTEST_REGRESSION_HELPER:-$root/tools/regression.mjs}"
+export BLOODTEST_VISION_HELPER="${BLOODTEST_VISION_HELPER:-$root/tools/visual-outcome.mjs}"
 cd "$folder"
 if (( check )); then exec_with=(--list "$@"); else exec_with=("$@"); fi
 if [[ -n "${CHROME:-}" && " $* " != *" --browser "* ]]; then exec_with+=(--browser "$CHROME"); fi

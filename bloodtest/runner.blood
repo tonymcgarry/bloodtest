@@ -10,7 +10,7 @@ const ANY_NUMBER: u64 = 1_000_000
 /// Milliseconds a test may overrun before the runner stops its worker, for a body that never returns.
 const GRACE_MS: u64 = 5_000
 
-struct Outcome { index: u64, title: str, status: str, ms: u64, line: str, note: str }
+struct Outcome { index: u64, title: str, status: str, ms: u64, line: str, note: str, first_result: str = "" }
 
 /// `extra` is the time a load asked for beyond the test's own limit, in milliseconds.
 struct Running { index: u64, title: str, started: u64, extra: u64 }
@@ -34,36 +34,73 @@ struct Run {
     second: bool,
     most: u64,
     pace: Pace,
+    confirming: bool = false,
 }
 
-fn run_all(options: Options, stated: Vec<Stated>, refused: Vec<str>) -> u8 needs { RunnerAccess } {
+fn run_all(options: Options, inventory: Vec<Stated>, refused: Vec<str>) -> u8 needs { RunnerAccess } {
     let started = std.perf.now_ns()
+    let stated = inventory.clone()
     let wrong = wrong_with(stated, refused, options)
     if wrong.len() > 0 {
         if options.report is .Some(path) { let _ = try { std.sys.write_text(path, report_json(stated, [], wrong, [], 0))?; true } catch { std.sys.IoError { .. } => false } }
         return summary(stated, [], wrong, 0, 0)
     }
-    let tests: u64 = 0
-    for t in stated { if t.picked { tests += 1 } }
-    if options.live { say("${LIVE_MARK}{\"kind\":\"discovered\",\"totalTests\":${tests}}") }
     let folder = try { scratch_folder()? } catch { Fault { message, .. } => { std.sys.Stdio.eprintln(message); return 2 } }
-    let run = Run { options: options.clone(), folder: folder.clone(), path: options.browser.clone(), browser: .None, tests, outcomes: [], faults: [], compared: [], second: false, most: 0, pace: Pace { since: 0, done: 0, spent_ms: 0, before: .None, not_before: 0 } }
-    run.pass("first", "")
-    run.stop_browser()
-    if options.compare is .Some(second) { run.compare(second) } else if options.confirm is .Some(second) { run.confirm(second) }
+    let run = Run { options: options.clone(), folder: folder.clone(), path: options.browser.clone(), browser: .None, tests: 0, outcomes: [], faults: [], compared: [], second: false, most: 0, pace: Pace { since: 0, done: 0, spent_ms: 0, before: .None, not_before: 0 } }
+    let plan = ""
+    let choices: Vec<Choice> = []
+    if options.planned() {
+        try {
+            let catalog = stated.map({ t => Declaration { title: t.title.clone(), paths: t.paths.clone(), skipped: t.skip, case_id: t.case.id.clone() } })
+            plan = prepare_regression(options, folder, catalog)?
+            choices = std.json.decode<Vec<Choice>>(read_or_empty("${folder}/workers.json"))?
+            if choices.len() != catalog.len() { fail Fault.new("incomplete regression selection") }
+            // Check completeness against the selected inventory, preserving original test numbers.
+            for t in mut stated { t.picked = choices[t.index].picked }
+        } catch {
+            Fault { message, .. } => run.faults.push(message)
+            std.json.Bad { .. } => run.faults.push("invalid regression selection")
+        }
+    }
+    if run.faults.is_empty() {
+        for t in stated { if t.picked { run.tests += 1 } }
+    }
+    if options.live { say("${LIVE_MARK}{\"kind\":\"discovered\",\"totalTests\":${run.tests}}") }
+    if run.tests > 0 {
+        run.pass("first", "")
+        run.stop_browser()
+        if options.compare is .Some(second) { run.compare(second) } else if options.confirm is .Some(second) { run.confirm(second) }
+    }
     run.outcomes.sort_by { a, b => a.index.cmp(b.index) }
     run.compared.sort_by { a, b => a.index.cmp(b.index) }
-    for gap in missing_from(stated, run.outcomes) { run.faults.push(gap.clone()) }
+    if run.tests > 0 { for gap in missing_from(stated, run.outcomes) { run.faults.push(gap.clone()) } }
+    if options.planned() && run.faults.is_empty() && !selection_complete(choices, run.outcomes) {
+        run.faults.push("the executed tests do not match the regression selection")
+    }
     let ms = (std.perf.now_ns() - started) / 1_000_000
+    let incomplete = false
+    let coverage = ""
+    if options.requirements is .Some(_) && run.faults.is_empty() {
+        try {
+            coverage = assess_coverage(folder, stated, run.outcomes)?
+            incomplete = options.require_coverage && json_part(coverage, "complete") != .Some("true")
+            if options.live { say("${LIVE_MARK}{\"kind\":\"coverage\",\"coverage\":${coverage}}") }
+        } catch { Fault { message, .. } => run.faults.push(message) }
+    }
     if options.report is .Some(path) {
         folders_for(path)
-        let report = report_json(stated, run.outcomes, run.faults, run.compared, ms)
+        let report = report_json(stated, run.outcomes, run.faults, run.compared, ms, if options.regression { plan.clone() } else { "" }, coverage)
         try { std.sys.write_text(path, report)? } catch { std.sys.IoError { .. } => run.faults.push("the report could not be written to ${path}") }
+    }
+    if !incomplete && options.regression && options.since is .None && options.grep.is_empty() && options.cases.is_empty() && options.shard.is_empty() &&
+        run.faults.is_empty() && tally(run.outcomes, "failed") == 0 && !run.outcomes.any({ o => !o.first_result.is_empty() }) &&
+        (!run.outcomes.is_empty() || json_part(plan, "changed") != .Some("[]")) {
+        try { let _ = regression_helper(folder, "save")? } catch { Fault { message, .. } => run.faults.push(message) }
     }
     try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { .. } => {} }
     let code = summary(stated, run.outcomes, run.faults, ms, run.most)
     run.finish()
-    code
+    if incomplete && code == 0 { 1 } else { code }
 }
 
 /// Repeats what failed in a second browser, whose result counts.
@@ -75,6 +112,7 @@ fn Run.confirm(mut run: Run, second: str) needs { RunnerAccess } {
         if o.status == "failed" { only.push("${o.index}"); first.push(o.clone()) } else { kept.push(o.clone()) }
     }
     if only.len() == 0 { return }
+    run.confirming = true
     run.path = .Some(second.clone())
     run.options.ws = .None
     run.outcomes = []
@@ -82,6 +120,9 @@ fn Run.confirm(mut run: Run, second: str) needs { RunnerAccess } {
     run.pass("second", std.text.join(only, ","))
     run.stop_browser()
     for o in mut run.outcomes {
+        for original in first {
+            if original.index == o.index { o.first_result = attempt_json(original, 0); break }
+        }
         if o.status == "passed" { o.note = "failed in ${run.options.browser ?? "the first browser"}, passed in ${second}" }
     }
     // A test the second browser never got to keeps the result it had.
@@ -249,7 +290,7 @@ fn Run.lost(mut run: Run, mut w: Worker) -> bool needs { RunnerAccess } {
 fn Run.evidence_of(run: Run, index: u64) -> str needs { std.sys.Fs } {
     match run.options.evidence {
         .Some(first) => {
-            let root = if run.second { "${first}/second-browser" } else { first.clone() }
+            let root = if run.second { "${first}/second-browser" } else if run.confirming { "${first}/confirm" } else { first.clone() }
             let path = "${root}/${index}/evidence.json"; if std.sys.Fs.exists(path) ?? false { path } else { "" } }
         .None => ""
     }

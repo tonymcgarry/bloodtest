@@ -1,0 +1,14 @@
+/// A browser-free suite for test/regression.mjs. The fixture maps "third" in its JSON file.
+namespace suites.regression
+
+pub fn main() -> u8 {
+    provide { bloodtest.Host } {
+        bloodtest.run() { t =>
+            t.test_for("payee", ["src/payee/", "shared.txt"]) { page =>
+                page.check(std.sys.Env.var("FIXTURE_FAIL_PAYEE") != .Some("1"), "deliberate payee failure")
+            }
+            t.test_for("orders", ["src/orders/", "shared.txt"]) { _page => () }
+            t.test("third") { _page => () }
+        }
+    }
+}

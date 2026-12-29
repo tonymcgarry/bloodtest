@@ -96,10 +96,16 @@ blood build suites.payees.main --dev -o payees
 | --- | --- |
 | `--browser PATH` | The browser to start. A suite that opens no page needs none |
 | `--config PATH` | Take the options that are not given from a JSON file, such as `{"workers": 4}` |
-| `--confirm PATH` | A second browser that repeats what failed. Its result counts |
+| `--confirm PATH` | Repeat failures in a second browser and keep both attempts |
 | `--compare PATH` | A second browser that runs every test too. Both results are kept, with the first step that differs |
 | `--ws URL` | Use a browser that is already running, by its DevTools WebSocket address |
 | `--base-url URL` | Where paths such as `/payees` start from |
+| `--regression` | Run tests affected by changes since the last successful local regression run |
+| `--since REF` | With regression mode, compare the worktree to this Git revision instead |
+| `--regression-root DIR` | Top level of the Git project under test (defaults to the current directory) |
+| `--requirements PATH` | Link tests to a JSON inventory and report criterion coverage |
+| `--requirements-base PATH` | Compare to an earlier inventory with `--regression --since REF` |
+| `--require-coverage` | Fail if this run leaves any listed requirement unverified |
 | `--grep TEXT` | Run only tests whose title holds this text |
 | `--cases A-1,A-2` | Run only the cases with these ids |
 | `--list`, `--list --json` | Say which tests there are, and run none |
@@ -115,6 +121,22 @@ blood build suites.payees.main --dev -o payees
 | `--live` | Print each step as a JSON line while the suite runs |
 
 Set `BLOODTEST_HEADERS` to a JSON object to send those headers with every request, from the page and from `page.request`.
+
+## Run affected tests
+
+```bash
+./payees --browser /path/to/chromium --base-url http://localhost:3000 \
+  --regression --regression-root ../my-app --report report.json
+```
+
+Run this once to learn which files each test uses. Repeat after editing the app. An unchanged workspace starts no test workers. Add `--since origin/main` to compare with a Git revision. The report lists both selected and omitted tests with reasons. See [regression mode](REGRESSION.md) for automatic resource tracking, explicit dependencies and fallback rules.
+
+## Verify business requirements
+
+- [Trace each requirement to executed checks](REQUIREMENTS.md) with `page.check_requirement` and select tests when a rule changes.
+- [Review and pin AI criteria](VISUAL.md) for a screenshot checkpoint. A changed plan needs approval before it can pass.
+- [Measure which defects the suite detects](MUTATION.md) by changing one response at a time on a local fixture.
+- [Run a compiled suite in a GrailTest journey](https://github.com/tonymcgarry/grailtest-client/blob/main/shell/docs/BLOODTEST.md) through the host's opt-in segment runner.
 
 ## What a test can do
 
@@ -152,6 +174,7 @@ Set `BLOODTEST_HEADERS` to a JSON object to send those headers with every reques
 - **Be one step of several:** `page.handed("order.id")` reads what the step before left, `page.hand_on(json)` leaves something for the next, `page.created(json)` lists test data to clear away, and `page.await_effect(what) { p => … }` waits for something to arrive in another system. The files are named by `BLOODTEST_HANDED`, `BLOODTEST_HAND_ON`, `BLOODTEST_CREATED` and `BLOODTEST_EFFECTS`.
 - **Run programs:** `page.run(["npm", "test"])` gives the exit code and output. `page.start([…])` keeps one running until the test ends, with `page.expect_up(url)`, `page.printed`, `page.stop` and `page.kill`. Arguments reach the program as they are, with no shell in between.
 - **Set the conditions:** `page.use_device(bloodtest.phone())`, `page.use_locale("de-DE")`, `page.use_time_zone("Asia/Tokyo")`, `page.prefer([("prefers-color-scheme", "dark")])`, `page.stand_at(52.5, 13.4)`, `page.go_offline()`, `page.go_online()`, `page.slow_network(400, 50)`, `page.set_clock("2026-04-30T12:00:00Z")`, `page.move_clock(60_000)`, `page.leave()`, `page.come_back()` and `page.tap(…)`.
+- **Check what the customer can see.** `page.expect_visual("PAY-01", "The customer can see who was paid and the amount.")` derives acceptance criteria from business intent at runtime and checks the masked viewport. See [visual outcomes](VISUAL.md) for Claude Code, Codex and OpenRouter setup.
 - **Compare how it looks:** `page.expect_looks_like("pictures/order.png", 0.1)` lets at most that percentage of points differ. Run once with `BLOODTEST_PICTURES=new` to make the pictures, and look at them before you keep them. Each browser and machine needs its own.
 - **Check accessibility:** `page.expect_accessible()` checks names, labels, language, contrast, headings and what the keyboard reaches, each with its WCAG criterion. Rules find only part of what keeps people out, so also try the page with a keyboard and a screen reader. `page.expect_layout_fits()` finds text that is cut off.
 
@@ -165,7 +188,7 @@ A small suite finishes in well under a second, browser start included; [Speed](#
 - **Use an API call for set-up.** `page.request` needs no page, and a suite of API tests starts no browser.
 - **Answer slow third parties yourself** with `answer_requests`.
 - **Wait for what you need**, with an `expect_*` or `wait_until`, never for a length of time.
-- **Run Blood Browser first and Chromium second:** `--browser <Blood Browser> --confirm <Chromium>` repeats only the failures in Chromium. Don't use `--confirm` for tests that must not run twice.
+- **Run Blood Browser first and Chromium second:** `--browser <Blood Browser> --confirm <Chromium>` repeats only the failures in Chromium. The JSON report keeps both attempts. A recovery counts as flaky. Use this only when repeating the test is safe.
 
 ## How many at once
 
@@ -218,3 +241,13 @@ node test/selftest.mjs /path/to/chromium
 ```
 
 The second needs Node 20 or newer. It runs `suites/selftest.blood`, `suites/tour.blood` and the folder `test/suite` in each browser you name and checks the report, including the tests that are meant to fail.
+
+The [visual outcome tests](VISUAL.md) and [regression tests](REGRESSION.md) run offline by default.
+
+```bash
+node --test test/*.test.mjs
+node test/visual.mjs /path/to/chromium
+node test/regression.mjs
+node test/regression-web.mjs /path/to/chromium
+node test/requirements.mjs /path/to/chromium
+```

@@ -3,7 +3,7 @@
 namespace bloodtest
 
 /// One test as the suite states it.
-struct Stated { index: u64, title: str, file: str = "", case: Case, skipped: str, picked: bool }
+struct Stated { index: u64, title: str, file: str = "", case: Case, skipped: str, picked: bool, paths: Vec<str> = [], skip: bool = false }
 
 /// Walks through a suite without running its tests.
 fn walk(options: Options, body: (mut Suite) -> ()) -> (Vec<Stated>, Vec<str>) needs { RunnerAccess } {

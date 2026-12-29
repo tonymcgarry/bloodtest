@@ -36,7 +36,7 @@ fn Record.begin(mut r: Record, root: str, index: u64) needs { std.sys.Fs, std.sy
     if root.is_empty() { return }
     let folder = "${root}/${index}"
     try {
-        // A second browser repeats a test in the same place, and its evidence is the one that counts.
+        // Each attempt has its own root. Remove files left by a previous run of this attempt.
         if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
         std.sys.Fs.make_dir_all(folder)?
         r.folder = folder

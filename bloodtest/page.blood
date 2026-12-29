@@ -23,6 +23,7 @@ struct Setup {
     live: bool,
     /// Whether each press is written down with what it met, to compare two browsers.
     traced: bool,
+    regression: bool,
     evidence: str,
     /// The run's own folder, which goes when it ends.
     claims: str,
@@ -93,6 +94,7 @@ pub linear struct Page {
     /// The sessions of the test's tabs, and the tabs its pages opened themselves.
     tabs: Vec<str>,
     opened: Vec<str>,
+    resources: Vec<str>,
 }
 
 const MOVED_ON: str = "the page went on to another while its picture was taken"
@@ -145,18 +147,18 @@ pub fn Page.read_file(mut p: Page, path: str) -> str needs { Access } {
 pub fn Page.last_ms(p: Page) -> u64 { p.last_ms }
 
 /// Records how a step went and hands its value on. The first fault is the test's.
-fn Page.settle<T>(mut p: Page, step: str, started: u64, move result: Result<T, Fault>) -> Option<T> needs { Access } {
+fn Page.settle<T>(mut p: Page, step: str, started: u64, move result: Result<T, Fault>, visual: str = "", requirement: str = "") -> Option<T> needs { Access } {
     let ms = (std.perf.now_ns() - started) / 1_000_000
     p.last_ms = ms
     let checks = p.proofs.next is .Some(_)
     match move result {
         .Ok(value) => {
-            p.note(step, ms, .None)
+            p.note(step, ms, .None, visual, requirement)
             if p.fault is .None && !checks && changes_page(step) { p.picture(step, false, false) }
             .Some(value)
         }
         .Err(fault) => {
-            p.note(step, ms, .Some(fault.clone()))
+            p.note(step, ms, .Some(fault.clone()), visual, requirement)
             if p.fault is .None {
                 p.failed_step = step.clone()
                 p.fault = .Some(fault)
@@ -167,12 +169,14 @@ fn Page.settle<T>(mut p: Page, step: str, started: u64, move result: Result<T, F
     }
 }
 
-fn Page.note(mut p: Page, step: str, ms: u64, fault: Option<Fault>) needs { Access } {
+fn Page.note(mut p: Page, step: str, ms: u64, fault: Option<Fault>, visual: str = "", requirement: str = "") needs { Access } {
     let ending = p.proofs.ending.clone()
     let status = if fault is .None { "passed" } else if ending.is_empty() || p.fault is .Some(_) { "failed" } else { ending }
     let proof = p.proof_field(step, fault is .None)
-    if !proof.is_empty() && fault is .None && p.proofs.count > MOST_CHECKS { return }
+    if !proof.is_empty() && fault is .None && p.proofs.count > MOST_CHECKS && visual.is_empty() && requirement.is_empty() { return }
     let line = without("\"title\":${quoted(step)},\"durationMs\":${ms},\"status\":\"${status}\"${fault_json(fault)}${proof}${if p.touched.is_empty() { "" } else { ",\"on\":${p.touched}" }}", p.setup.secrets)
+    if !visual.is_empty() { line.push(",\"visual\":${visual}") }
+    if !requirement.is_empty() { line.push(",\"requirement\":${requirement}") }
     if p.setup.live { say("{\"kind\":\"step\",\"testTitle\":${quoted(p.title)},\"category\":\"bloodtest\",${line}}") }
     p.touched = ""
     p.steps.push("{${line}}")
@@ -293,6 +297,9 @@ fn Page.heard(mut p: Page, name: str, params: str, session: str) needs { Access 
         p.page_errors.push(json_text(thrown, "description") ?? (json_text(inside, "text") ?? details))
     }
     if name == "Page.frameNavigated" && session == p.session && json_part(json_part(params, "frame") ?? "{}", "parentId") is .None { p.documents += 1 }
+    if p.setup.regression && name == "Network.requestWillBeSent" {
+        p.observe_resource(json_at(params, "request.url") ?? "")
+    }
     if p.setup.traced && name == "Network.requestWillBeSent" && !reads_only(json_text(json_part(at, "request") ?? "{}", "method") ?? "GET") { p.wrote = true }
     if name.starts_with("Network.") {
         if p.listening { p.heard_call(name, params) }
@@ -346,7 +353,7 @@ fn Page.attach(mut p: Page, target: str) needs { Access } fails { Fault } {
     for c in p.conditions { p.apply(c)? }
     let headers: Vec<(str, str)> = []
     for h in merged(p.setup.headers, p.wearing) { if h.0.lower() != "cookie" { headers.push(h.clone()) } }
-    if headers.len() + p.wearing.len() > 0 || p.record.on() || p.listening || p.setup.traced { let _ = p.link.post(p.session, "Network.enable", "{\"maxPostDataSize\":1000000}")? }
+    if headers.len() + p.wearing.len() > 0 || p.record.on() || p.listening || p.setup.traced || p.setup.regression { let _ = p.link.post(p.session, "Network.enable", "{\"maxPostDataSize\":1000000}")? }
     if p.guard is .Some(_) { p.intercepting = true }
     if p.intercepting { let _ = p.send("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\"}]}", 5_000)? }
     if headers.len() > 0 { let _ = p.send("Network.setExtraHTTPHeaders", "{\"headers\":${json(headers)}}", 5_000)? }
@@ -371,7 +378,7 @@ pub fn Page.address(p: Page, path: str) -> str {
 pub fn Page.goto(mut p: Page, path: str) needs { Access } {
     if !p.ok() { return }
     let started = std.perf.now_ns()
-    let url = p.address(path)
+    let url = p.resource_address(path)
     let result: Result<(), Fault> = try {
         p.open()?
         let answer = p.send("Page.navigate", "{\"url\":${quoted(url)}}", p.setup.timeout_ms)?
@@ -853,10 +860,15 @@ fn Page.picture_of(mut p: Page, format: str) -> str needs { Access } fails { Fau
         let shown = p.documents
         let taken: Result<str, Fault> = try {
             let covered = p.evaluate("(${ENGINE},__bloodtest.cover(${std.json.encode(p.setup.secrets)}))", 15_000)?
-            let shot = p.link.post(p.session, "Page.captureScreenshot", "{${format}}")?
-            let answer = p.answer_from(shot, "Page.captureScreenshot", 15_000, .Some(shown))?
-            if covered != "0" { let _ = p.evaluate("__bloodtest.uncover()", 15_000)? }
-            .Ok(answer)
+            if (std.text.parse_u64(covered) ?? 0) == 0 && covered != "0" { fail Fault.new("the page did not confirm screenshot masking") }
+            let picture: Result<str, Fault> = try {
+                if shown != p.documents { fail Fault.new(MOVED_ON) }
+                let shot = p.link.post(p.session, "Page.captureScreenshot", "{${format}}")?
+                .Ok(p.answer_from(shot, "Page.captureScreenshot", 15_000, .Some(shown))?)
+            } catch { f => .Err(f) }
+            if covered != "0" && shown == p.documents { let _ = p.evaluate("__bloodtest.uncover()", 15_000)? }
+            if shown != p.documents { fail Fault.new(MOVED_ON) }
+            picture
         } catch { f => .Err(f) }
         match taken {
             .Ok(answer) => return json_text(answer, "data") ?? ""

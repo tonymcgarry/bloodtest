@@ -1,16 +1,20 @@
 /// The report, in the JSON format Playwright writes, which many tools read.
 namespace bloodtest
 
-fn report_json(stated: Vec<Stated>, outcomes: Vec<Outcome>, faults: Vec<str>, compared: Vec<Compared>, ms: u64) -> str {
+fn report_json(stated: Vec<Stated>, outcomes: Vec<Outcome>, faults: Vec<str>, compared: Vec<Compared>, ms: u64, regression: str = "", coverage: str = "") -> str {
     let errors: Vec<str> = []
     for f in faults { errors.push("{\"message\":${quoted(f)}}") }
-    let stats = "{\"expected\":${tally(outcomes, "passed")},\"unexpected\":${tally(outcomes, "failed")},\"skipped\":${tally(outcomes, "skipped") + tally(outcomes, "blocked") + tally(outcomes, "inconclusive")},\"flaky\":0,\"duration\":${ms}}"
+    let recovered = 0u64
+    for o in outcomes { if o.status == "passed" && !o.first_result.is_empty() { recovered += 1 } }
+    let stats = "{\"expected\":${tally(outcomes, "passed") - recovered},\"unexpected\":${tally(outcomes, "failed")},\"skipped\":${tally(outcomes, "skipped") + tally(outcomes, "blocked") + tally(outcomes, "inconclusive")},\"flaky\":${recovered},\"duration\":${ms}}"
     let picked: Vec<str> = []
     for t in stated { if t.picked { picked.push(stated_json(t)) } }
     let pairs: Vec<str> = []
     for p in pairs_of(stated, outcomes) { pairs.push(pair_json(p)) }
     let proved = "{\"complete\":${faults.len() == 0},\"tests\":[${std.text.join(picked, ",")}],\"pairs\":[${std.text.join(pairs, ",")}],\"rules\":[${rules_json(outcomes)}],\"questions\":${std.json.encode(questions_of(outcomes))}${if compared.len() == 0 { "" } else { ",\"browsers\":[${std.text.join(compared.map({ c => compared_json(c) }), ",")}]" }}}"
-    "{\"config\":{},\"suites\":[${suites_json(stated, outcomes)}],\"errors\":[${std.text.join(errors, ",")}],\"stats\":${stats},\"bloodtest\":${proved}}\n"
+    let selection = if regression.is_empty() { "" } else { "\"regression\":${regression}," }
+    if !coverage.is_empty() { selection.push("\"coverage\":${coverage},") }
+    "{${selection}\"config\":{},\"suites\":[${suites_json(stated, outcomes)}],\"errors\":[${std.text.join(errors, ",")}],\"stats\":${stats},\"bloodtest\":${proved}}\n"
 }
 
 /// The tests of each file, in the order the suite states them.
@@ -48,7 +52,7 @@ fn tally(outcomes: Vec<Outcome>, status: str) -> u64 {
 
 fn note_json(kind: str, text: str) -> str { "{\"type\":\"${kind}\",\"description\":${quoted(text)}}" }
 
-fn spec_json(o: Outcome) -> str {
+fn attempt_json(o: Outcome, retry: u64) -> str {
     let line = o.line.clone()
     let error = match json_text(line, "error") { .Some(why) => ",\"error\":{\"message\":${quoted(why)}}", .None => "" }
     let shot = json_text(line, "shot") ?? ""
@@ -62,6 +66,14 @@ fn spec_json(o: Outcome) -> str {
     let accepted = json_text(line, "accepted") ?? ""
     let failed = (o.status == "failed") != !accepted.is_empty()
     let status = if verdict == "skipped" { "skipped" } else if !failed { "passed" } else if json_part(line, "late") is .Some(_) { "timedOut" } else { "failed" }
+    "{\"retry\":${retry},\"status\":\"${status}\",\"duration\":${o.ms}${error},\"attachments\":[${attached}],\"steps\":${json_part(line, "steps") ?? "[]"},\"pageErrors\":${json_part(line, "pageErrors") ?? "[]"}}"
+}
+
+fn spec_json(o: Outcome) -> str {
+    let line = o.line.clone()
+    let accepted = json_text(line, "accepted") ?? ""
+    let retried = !o.first_result.is_empty()
+    let verdict = match o.status { "passed" => if retried { "flaky" } else { "expected" }, "failed" => "unexpected", _ => "skipped" }
     let told = if o.note.is_empty() { json_text(line, "reason") ?? "" } else { o.note.clone() }
     let notes: Vec<str> = []
     if !told.is_empty() { notes.push(note_json(if !o.note.is_empty() { "browser" } else if o.status == "skipped" { "skip" } else { o.status.clone() }, told)) }
@@ -71,9 +83,9 @@ fn spec_json(o: Outcome) -> str {
     if !id.is_empty() { notes.push(note_json("case", id)) }
     for r in std.json.decode<Vec<str>>(json_at(line, "case.rules") ?? "[]") ?? [] { notes.push(note_json("requirement", r)) }
     for r in std.json.decode<Vec<str>>(json_part(line, "exercisedOnly") ?? "[]") ?? [] { notes.push(note_json("exercised-only", r)) }
-    let result = "{\"status\":\"${status}\",\"duration\":${o.ms}${error},\"attachments\":[${attached}],\"steps\":${json_part(line, "steps") ?? "[]"},\"pageErrors\":${json_part(line, "pageErrors") ?? "[]"}}"
+    let result = if retried { "${o.first_result},${attempt_json(o, 1)}" } else { attempt_json(o, 0) }
     let expected = if accepted.is_empty() { "" } else { "\"expectedStatus\":\"failed\"," }
-    "{\"title\":${quoted(o.title)},\"ok\":${o.status != "failed"},\"tests\":[{${expected}\"status\":\"${verdict}\",\"annotations\":[${std.text.join(notes, ",")}],\"results\":[${result}]}]}"
+    "{\"index\":${o.index},\"title\":${quoted(o.title)},\"ok\":${o.status != "failed"},\"tests\":[{${expected}\"status\":\"${verdict}\",\"annotations\":[${std.text.join(notes, ",")}],\"results\":[${result}]}]}"
 }
 
 /// Prints how the run went and returns the program's exit code.

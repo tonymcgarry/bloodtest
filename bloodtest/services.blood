@@ -88,7 +88,7 @@ pub fn Page.expect_up(mut p: Page, path: str) needs { Access } {
     let started = std.perf.now_ns()
     let until = std.num.min(p.until, std.sys.Clock.now() + p.setup.timeout_ms * 1_000_000)
     let relay = relay_address()
-    let url = p.address(path)
+    let url = p.resource_address(path)
     let headers = p.setup.headers.clone()
     let last = "no answer"
     let up = false
@@ -107,7 +107,7 @@ pub fn Page.expect_up(mut p: Page, path: str) needs { Access } {
 
 /// Whether anything answers at an address now. No answer is not a fault, so a test can end as blocked without it.
 pub fn Page.is_up(mut p: Page, path: str) -> bool needs { Access } {
-    let reply = try { exchange(relay_address(), "GET", p.address(path), "", p.setup.headers.clone(), 2_000)? } catch { Fault { .. } => Reply { status: 0, body: "" } }
+    let reply = try { exchange(relay_address(), "GET", p.resource_address(path), "", p.setup.headers.clone(), 2_000)? } catch { Fault { .. } => Reply { status: 0, body: "" } }
     reply.status > 0
 }
 

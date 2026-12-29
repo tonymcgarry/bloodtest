@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "requirements": [
+    {
+      "id": "PAY-01",
+      "intent": "The customer can identify the Payees page.",
+      "tests": ["payees"],
+      "criteria": [{ "id": "heading", "text": "The page heading reads Payees." }]
+    },
+    {
+      "id": "STOCK-01",
+      "intent": "The inventory service returns the current item count.",
+      "tests": ["inventory API"],
+      "criteria": [
+        { "id": "available", "text": "The inventory request succeeds." },
+        { "id": "count", "text": "The seeded inventory has eight items." }
+      ]
+    }
+  ]
+}

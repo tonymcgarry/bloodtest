@@ -1,0 +1,18 @@
+/// Compile once. A caller such as GrailTest supplies the requirement at run time.
+/// In a journey, put expect_visual after the actions that reach the intended screen.
+namespace suites.visual
+
+pub fn main() -> u8 {
+    provide { bloodtest.Host } {
+        bloodtest.run() { t =>
+            t.test("the screen meets its business requirement") { page =>
+                let id = std.sys.Env.var_non_empty("BLOODTEST_REQUIREMENT_ID") ?? ""
+                let intent = std.sys.Env.var_non_empty("BLOODTEST_REQUIREMENT") ?? ""
+                page.check(!id.is_empty() && !intent.is_empty(), "Set BLOODTEST_REQUIREMENT_ID and BLOODTEST_REQUIREMENT.")
+                page.goto(std.sys.Env.var_non_empty("BLOODTEST_SCREEN") ?? "/")
+                page.expect_visible(bloodtest.css(std.sys.Env.var_non_empty("BLOODTEST_READY") ?? "main"))
+                page.expect_visual(id, intent)
+            }
+        }
+    }
+}

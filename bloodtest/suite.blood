@@ -31,6 +31,18 @@ struct Options {
     list: bool,
     @cli.Command(help: "With --list: as JSON, with each test's case, rules, needs and checks")
     json: bool,
+    @cli.Command(help: "Run only tests affected by changes since the last successful regression run")
+    regression: bool,
+    @cli.Command(help: "Versioned requirements and expected criteria", value_name: "PATH")
+    requirements: Option<str>,
+    @cli.Command(long: "requirements-base", help: "Previous requirements for --since", value_name: "PATH")
+    requirements_base: Option<str>,
+    @cli.Command(long: "require-coverage", help: "Fail if any listed requirement lacks passing evidence")
+    require_coverage: bool,
+    @cli.Command(help: "Compare with this Git revision instead of the local baseline", value_name: "REF")
+    since: Option<str>,
+    @cli.Command(long: "regression-root", help: "Top level of the Git project being tested", default: ".")
+    regression_root: str,
     @cli.Command(help: "Tests at once: as many as the machine has room for when 0", default: "0")
     workers: u64,
     @cli.Command(help: "Run one part of the suite, such as 2/3, to split it across machines", default: "")
@@ -80,6 +92,7 @@ pub linear struct Suite {
     stated: Vec<Stated>,
     /// What is wrong with the suite itself, such as with the plan it follows.
     refused: Vec<str>,
+    selection: Vec<Choice> = [],
 }
 
 /// Runs a suite and returns the program's exit code: 0 when every test passed, 1 when one failed, 2
@@ -93,10 +106,32 @@ pub fn run(body: (mut Suite) -> ()) -> u8 needs { RunnerAccess } {
             std.sys.Stdio.eprintln("--shard takes a part and a number of parts, such as 2/3")
             return 2
         }
+        if options.require_coverage && options.requirements is .None {
+            std.sys.Stdio.eprintln("--require-coverage requires --requirements")
+            return 2
+        }
+        if options.requirements_base is .Some(_) && (options.since is .None || options.requirements is .None) {
+            std.sys.Stdio.eprintln("--requirements-base requires --requirements and --since")
+            return 2
+        }
+        if !options.regression {
+            if options.since is .Some(_) || options.regression_root != "." {
+                std.sys.Stdio.eprintln("--since and --regression-root require --regression")
+                return 2
+            }
+        }
         let (stated, refused) = walk(options, body)
         return if options.list { list(stated, refused, options) } else { run_all(options, stated, refused) }
     }
-    let suite = Suite { options: options.clone(), page: Page.new(setup_of(options)), seen: 0, picked: 0, file: "", listing: false, stated: [], refused: [] }
+    if options.claims.ends_with("/second") {
+        if options.evidence is .Some(dir) { options.evidence = .Some("${dir}/confirm") }
+        if options.shots is .Some(dir) { options.shots = .Some("${dir}/confirm") }
+    }
+    let selection: Vec<Choice> = []
+    if options.planned() {
+        selection = std.json.decode<Vec<Choice>>(read_or_empty("${options.claims}/../workers.json")) ?? return 2
+    }
+    let suite = Suite { selection, options: options.clone(), page: Page.new(setup_of(options)), seen: 0, picked: 0, file: "", listing: false, stated: [], refused: [] }
     body(mut suite)
     let Suite { page, .. } = suite
     page.close()
@@ -136,6 +171,7 @@ fn setup_of(options: Options) -> Setup needs { std.sys.Env } {
         width: options.width,
         height: options.height,
         live: options.live,
+        regression: options.regression,
         traced: options.compare is .Some(_),
         evidence: evidence_root(options),
         claims: options.claims.clone(),
@@ -165,6 +201,11 @@ fn list_from(json: str) -> Vec<str> {
 /// States a test. Its body gets a page nothing else has touched.
 pub fn Suite.test(mut s: Suite, title: str, body: (mut Page) -> ()) needs { Access } { s.state(Case.none(), title, "", body) }
 
+/// States a test and the files or directories (ending in /) that affect it.
+pub fn Suite.test_for(mut s: Suite, title: str, paths: Vec<str>, body: (mut Page) -> ()) needs { Access } {
+    s.state(Case.none(), title, "", body, paths)
+}
+
 /// States a test of something that is known to be wrong and accepted, and why. It is written as the rule says, so it has to
 /// fail; the day it passes, the run fails and says so.
 pub fn Suite.accepted(mut s: Suite, title: str, why: str, body: (mut Page) -> ()) needs { Access } { s.state(Case.none(), title, why, body) }
@@ -172,8 +213,8 @@ pub fn Suite.accepted(mut s: Suite, title: str, why: str, body: (mut Page) -> ()
 /// Says which file the tests that follow are written in, for the report.
 pub fn Suite.in_file(mut s: Suite, name: str) { s.file = name.clone() }
 
-fn Suite.state(mut s: Suite, c: Case, title: str, accepted: str, body: (mut Page) -> ()) needs { Access } {
-    if !s.mine(c, title, "") { return }
+fn Suite.state(mut s: Suite, c: Case, title: str, accepted: str, body: (mut Page) -> (), paths: Vec<str> = []) needs { Access } {
+    if !s.mine(c, title, "", paths) { return }
     let index = s.seen - 1
     say_worker("{\"kind\":\"begin\",\"index\":${index},\"title\":${quoted(title)},\"file\":${quoted(s.file)}}")
     let started = std.perf.now_ns()
@@ -187,6 +228,7 @@ fn Suite.state(mut s: Suite, c: Case, title: str, accepted: str, body: (mut Page
     let late = if s.page.fault is .Some(_) && std.sys.Clock.now() >= s.page.until { ",\"late\":true" } else { "" }
     let known = if accepted.is_empty() { "" } else { ",\"accepted\":${quoted(accepted)}" }
     let shot = if s.page.fault is .Some(_) { s.page.shoot(s.options.shots, index) } else { "" }
+    if s.options.regression { s.page.save_resources(index) }
     let evidence = s.page.finish_evidence()
     say_worker("{\"kind\":\"end\",\"index\":${index},\"title\":${quoted(title)},\"ms\":${ms}${late}${known}${s.page.result_json()},\"shot\":${quoted(shot)},\"evidence\":${quoted(evidence)}}")
     s.page.end()
@@ -194,17 +236,19 @@ fn Suite.state(mut s: Suite, c: Case, title: str, accepted: str, body: (mut Page
 
 /// States a test that does not run, and why.
 pub fn Suite.skip(mut s: Suite, title: str, reason: str) needs { Access } {
-    if !s.mine(Case.none(), title, reason) { return }
+    if !s.mine(Case.none(), title, reason, [], true) { return }
     say_worker("{\"kind\":\"end\",\"index\":${s.seen - 1},\"title\":${quoted(title)},\"ms\":0,\"status\":\"skipped\",\"reason\":${quoted(reason)}}")
 }
 
 /// Counts a test and claims it, unless it is not picked or another worker has it. Making a folder
 /// either succeeds for one worker or fails, which is all a claim needs.
-fn Suite.mine(mut s: Suite, c: Case, title: str, skipped: str) -> bool needs { Access } {
+fn Suite.mine(mut s: Suite, c: Case, title: str, skipped: str, paths: Vec<str>, skip: bool = false) -> bool needs { Access } {
     let index = s.seen
     s.seen += 1
-    let picked = s.picks(c, title)
-    if s.listing { s.stated.push(Stated { index, title: title.clone(), file: s.file.clone(), case: c.clone(), skipped: skipped.clone(), picked }) }
+    let picked = if !s.listing && s.options.planned() {
+        index < s.selection.len() && s.selection[index].picked && s.selection[index].title == title && s.selection[index].skipped == skip
+    } else { s.picks(c, title) }
+    if s.listing { s.stated.push(Stated { index, title: title.clone(), file: s.file.clone(), case: c.clone(), skipped: skipped.clone(), paths: paths.clone(), skip, picked }) }
     if s.listing || !picked { return false }
     if !s.options.only.is_empty() && !",${s.options.only},".contains(",${index},") { return false }
     s.wait_for_room()
@@ -254,7 +298,7 @@ fn Page.new(move setup: Setup) -> Page {
     Page {
         link: Link { conn: .None, last_id: 0 },
         setup, session: "", context: "", title: "", fault: .None, failed_step: "",
-        page_errors: [], proofs: Proofs.of(Case.none()), observed: "", guard: .None, kept_back: [], canned: [], holding: [], held: [], acting: "", actors: [], staged: [], delivered: [], questions: [], wrote: false, apart: false, touched: "", intercepting: false, steps: [], until: 0, most_rate: MOST_RATE, last_ms: 0, standing: [], serving: [], services_started: 0, wearing: [], conditions: [], agent: "", language: "", record: Record.none(), documents: 0,
+        page_errors: [], proofs: Proofs.of(Case.none()), observed: "", guard: .None, kept_back: [], canned: [], holding: [], held: [], acting: "", actors: [], staged: [], delivered: [], questions: [], wrote: false, apart: false, touched: "", intercepting: false, steps: [], until: 0, most_rate: MOST_RATE, last_ms: 0, standing: [], serving: [], services_started: 0, wearing: [], conditions: [], agent: "", language: "", record: Record.none(), documents: 0, resources: [],
         mouse: (0.0, 0.0), mouse_down: false, held_keys: 0, listening: false, called: [], dialog_answer: (false, ""), dialogs_seen: [], downloads: [], tabs: [], opened: [],
     }
 }
@@ -280,6 +324,7 @@ fn Page.begin(mut p: Page, title: str, until: u64) {
     p.touched = ""
     p.intercepting = false
     p.steps.clear()
+    p.resources.clear()
     p.wearing.clear()
     p.conditions.clear()
     p.agent = ""

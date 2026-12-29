@@ -109,8 +109,8 @@ pub fn Page.together(mut p: Page, requests: Vec<(Person, str, str, str)>) -> Vec
     p.released("${counted(requests.len(), "request")} at once", requests.len(), calls)
 }
 
-fn Page.call_of(p: Page, headers: Vec<(str, str)>, method: str, path: str, body: str) -> Call needs { Access } {
-    Call { relay: relay_address(), method: method.clone(), url: p.address(path), body: body.clone(), headers: headers.clone(), limit_ms: p.setup.timeout_ms }
+fn Page.call_of(mut p: Page, headers: Vec<(str, str)>, method: str, path: str, body: str) -> Call needs { Access } {
+    Call { relay: relay_address(), method: method.clone(), url: p.resource_address(path), body: body.clone(), headers: headers.clone(), limit_ms: p.setup.timeout_ms }
 }
 
 fn Page.released(mut p: Page, step: str, count: u64, calls: Vec<Call>) -> Vec<Reply> needs { Access } {
@@ -252,7 +252,7 @@ fn Page.load_with(mut p: Page, users: bool, method: str, path: str, body: str, s
     p.until += seconds * 1_000_000_000
     say_worker("{\"kind\":\"longer\",\"ms\":${seconds * 1_000}}")
     let started = std.perf.now_ns()
-    let call = Call { relay: relay_address(), method: method.clone(), url: p.address(path), body: body.clone(), headers: p.setup.headers.clone(), limit_ms: p.setup.timeout_ms }
+    let call = Call { relay: relay_address(), method: method.clone(), url: p.resource_address(path), body: body.clone(), headers: p.setup.headers.clone(), limit_ms: p.setup.timeout_ms }
     let samples = Crowd.load(call, LoadPlan { users, stages: stages.clone(), times: if users { [] } else { times_of(stages) }, most_rate: std.num.max(p.most_rate, 1) })
     let load = Load { stages: stages.clone(), samples, seconds }
     p.saw_load("load ${method} ${path}, up to ${most} ${unit}", started, load)

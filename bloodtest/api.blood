@@ -36,7 +36,7 @@ fn Page.asked(mut p: Page, step: str, headers: Vec<(str, str)>, method: str, pat
     if !p.ok() { return Reply { status: 0, body: "" } }
     if !reads_only(method) { p.wrote = true }
     let started = std.perf.now_ns()
-    let url = p.address(path)
+    let url = p.resource_address(path)
     let limit = p.setup.timeout_ms
     let relay = relay_address()
     let result: Result<Reply, Fault> = try {

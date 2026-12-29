@@ -1,0 +1,19 @@
+/// Exercise the same target as regression_web, this time checking the stock value as well as the status.
+namespace suites.requirements
+
+pub fn main() -> u8 {
+    provide { bloodtest.Host } {
+        bloodtest.run() { t =>
+            t.test_for("payees", ["payees.html"]) { page =>
+                page.goto("/payees.html")
+                let headings = page.texts(bloodtest.css("h1"))
+                page.check_requirement("PAY-01", "heading", headings.len() == 1 && headings[0] == "Payees", "The Payees heading is missing or incorrect.")
+            }
+            t.test_case(bloodtest.case("stock", ["STOCK-01"]), "inventory API") { page =>
+                let response = page.request("GET", "/api/inventory", "")
+                page.check_requirement("STOCK-01", "available", response.status == 200, "Inventory request failed.")
+                page.check_requirement("STOCK-01", "count", response.field("count") == "8", "Expected eight items in stock.")
+            }
+        }
+    }
+}
