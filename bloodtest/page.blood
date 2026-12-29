@@ -88,17 +88,17 @@ pub fn Page.equal<T: Eq + Show>(mut p: Page, got: T, want: T, what: str) needs {
 pub fn Page.last_ms(p: Page) -> u64 { p.last_ms }
 
 /// Records how a step went and hands its value on. The first fault is the test's.
-fn Page.settle<T>(mut p: Page, step: str, started: u64, move result: Result<T, Fault>, visual: str = "") -> Option<T> needs { Access } {
+fn Page.settle<T>(mut p: Page, step: str, started: u64, move result: Result<T, Fault>, visual: str = "", requirement: str = "") -> Option<T> needs { Access } {
     let ms = (std.perf.now_ns() - started) / 1_000_000
     p.last_ms = ms
     match move result {
         .Ok(value) => {
-            p.note(step, ms, .None, visual)
+            p.note(step, ms, .None, visual, requirement)
             if p.fault is .None && changes_page(step) { p.picture(step, false, false) }
             .Some(value)
         }
         .Err(fault) => {
-            p.note(step, ms, .Some(fault.clone()), visual)
+            p.note(step, ms, .Some(fault.clone()), visual, requirement)
             if p.fault is .None {
                 p.failed_step = step.clone()
                 p.fault = .Some(fault)
@@ -109,9 +109,10 @@ fn Page.settle<T>(mut p: Page, step: str, started: u64, move result: Result<T, F
     }
 }
 
-fn Page.note(mut p: Page, step: str, ms: u64, fault: Option<Fault>, visual: str = "") needs { Access } {
+fn Page.note(mut p: Page, step: str, ms: u64, fault: Option<Fault>, visual: str = "", requirement: str = "") needs { Access } {
     let line = "\"title\":${quoted(step)},\"durationMs\":${ms},\"status\":\"${if fault is .None { "passed" } else { "failed" }}\"${fault_json(fault)}"
     if !visual.is_empty() { line.push(",\"visual\":${visual}") }
+    if !requirement.is_empty() { line.push(",\"requirement\":${requirement}") }
     if p.setup.live { say("{\"kind\":\"step\",\"testTitle\":${quoted(p.title)},\"category\":\"bloodtest\",${line}}") }
     p.steps.push("{${line}}")
 }

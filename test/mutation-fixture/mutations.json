@@ -1,0 +1,7 @@
+{
+  "root": "site",
+  "mutations": [
+    { "id": "wrong-heading", "requirementId": "PAY-01", "file": "payees.html", "find": "<h1>Payees</h1>", "replace": "<h1>Refunds</h1>" },
+    { "id": "wrong-count", "requirementId": "STOCK-01", "file": "api/inventory", "find": "\"count\": 8", "replace": "\"count\": 0" }
+  ]
+}

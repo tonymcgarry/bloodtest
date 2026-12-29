@@ -1,13 +1,16 @@
 /// The report, in the JSON format Playwright writes, so tools that read those reports read these.
 namespace bloodtest
 
-fn report_json(outcomes: Vec<Outcome>, faults: Vec<str>, ms: u64, regression: str = "") -> str {
+fn report_json(outcomes: Vec<Outcome>, faults: Vec<str>, ms: u64, regression: str = "", coverage: str = "") -> str {
     let specs: Vec<str> = []
     for o in outcomes { specs.push(spec_json(o)) }
     let errors: Vec<str> = []
     for f in faults { errors.push("{\"message\":${quoted(f)}}") }
-    let stats = "{\"expected\":${tally(outcomes, "passed")},\"unexpected\":${tally(outcomes, "failed")},\"skipped\":${tally(outcomes, "skipped")},\"flaky\":0,\"duration\":${ms}}"
+    let recovered = 0u64
+    for o in outcomes { if o.status == "passed" && !o.first_result.is_empty() { recovered += 1 } }
+    let stats = "{\"expected\":${tally(outcomes, "passed") - recovered},\"unexpected\":${tally(outcomes, "failed")},\"skipped\":${tally(outcomes, "skipped")},\"flaky\":${recovered},\"duration\":${ms}}"
     let selection = if regression.is_empty() { "" } else { "\"regression\":${regression}," }
+    if !coverage.is_empty() { selection.push("\"coverage\":${coverage},") }
     "{${selection}\"config\":{},\"suites\":[{\"title\":\"\",\"specs\":[${std.text.join(specs, ",")}],\"suites\":[]}],\"errors\":[${std.text.join(errors, ",")}],\"stats\":${stats}}\n"
 }
 
@@ -17,7 +20,7 @@ fn tally(outcomes: Vec<Outcome>, status: str) -> u64 {
     n
 }
 
-fn spec_json(o: Outcome) -> str {
+fn attempt_json(o: Outcome, retry: u64) -> str {
     let line = o.line.clone()
     let error = match json_text(line, "error") { .Some(why) => ",\"error\":{\"message\":${quoted(why)}}", .None => "" }
     let shot = json_text(line, "shot") ?? ""
@@ -26,11 +29,17 @@ fn spec_json(o: Outcome) -> str {
     let evidence = json_text(line, "evidence") ?? ""
     if !evidence.is_empty() { files.push("{\"name\":\"evidence\",\"contentType\":\"application/json\",\"path\":${quoted(evidence)}}") }
     let attached = std.text.join(files, ",")
-    let verdict = match o.status { "passed" => "expected", "skipped" => "skipped", _ => "unexpected" }
+    "{\"retry\":${retry},\"status\":\"${o.status}\",\"duration\":${o.ms}${error},\"attachments\":[${attached}],\"steps\":${json_part(line, "steps") ?? "[]"},\"pageErrors\":${json_part(line, "pageErrors") ?? "[]"}}"
+}
+
+fn spec_json(o: Outcome) -> str {
+    let line = o.line.clone()
+    let retried = !o.first_result.is_empty()
+    let verdict = match o.status { "passed" => if retried { "flaky" } else { "expected" }, "skipped" => "skipped", _ => "unexpected" }
     let told = if o.note.is_empty() { json_text(line, "reason") ?? "" } else { o.note.clone() }
     let notes = if told.is_empty() { "" } else { "{\"type\":\"${if o.note.is_empty() { "skip" } else { "browser" }}\",\"description\":${quoted(told)}}" }
-    let result = "{\"status\":\"${o.status}\",\"duration\":${o.ms}${error},\"attachments\":[${attached}],\"steps\":${json_part(line, "steps") ?? "[]"},\"pageErrors\":${json_part(line, "pageErrors") ?? "[]"}}"
-    "{\"title\":${quoted(o.title)},\"ok\":${o.status != "failed"},\"tests\":[{\"status\":\"${verdict}\",\"annotations\":[${notes}],\"results\":[${result}]}]}"
+    let result = if retried { "${o.first_result},${attempt_json(o, 1)}" } else { attempt_json(o, 0) }
+    "{\"index\":${o.index},\"title\":${quoted(o.title)},\"ok\":${o.status != "failed"},\"tests\":[{\"status\":\"${verdict}\",\"annotations\":[${notes}],\"results\":[${result}]}]}"
 }
 
 /// Prints how the run went and returns the program's exit code.

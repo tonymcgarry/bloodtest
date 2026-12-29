@@ -1,10 +1,11 @@
-// Two independent calls. The planner has no screenshot and the observer cannot
+// Planning and inspection stay independent. The planner has no screenshot and the observer cannot
 // edit the checks or choose the overall verdict. No model output is executed.
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { complete, ProviderError } from './vision-providers.mjs';
+import { resolvePlan, PlanError } from './visual-plans.mjs';
 
 const version = 'visual-v1';
 const providers = ['claude', 'codex', 'openrouter'];
@@ -48,8 +49,7 @@ function notes(values) {
   return values.map(x => line(x));
 }
 
-function derive(raw, requirement) {
-  const obj = parse(raw);
+function derive(obj, requirement) {
   requireValid(Array.isArray(obj.criteria) && obj.criteria.length <= 8);
   const seen = new Set();
   const criteria = obj.criteria.map(({ source, check, literal }, i) => {
@@ -94,7 +94,7 @@ function assess(raw, criteria) {
   });
 }
 
-export async function evaluateVisual({ requirement, provider, model, image, signal }, call = complete) {
+export async function evaluateVisual({ requirementId, requirement, provider, model, image, signal, clean = text => text }, call = complete) {
   const result = { version, provider, model: model || 'CLI default', criteria: [], outside: [], questions: [] };
   const uncertain = reason => ({ ...result, verdict: 'inconclusive', reason });
   if (!providers.includes(provider)) return uncertain('Set BLOODTEST_VISION to claude, codex or openrouter.');
@@ -102,16 +102,39 @@ export async function evaluateVisual({ requirement, provider, model, image, sign
   if (typeof requirement !== 'string' || !requirement.trim() || requirement.length > 12_000)
     return uncertain('Supply a requirement of 1 to 12000 characters.');
   if (requirement.includes('••••')) return uncertain('A required detail is masked. Use synthetic test data.');
-  let stage = 'deriving criteria';
+  result.intentSha256 = createHash('sha256').update(requirement).digest('hex');
+  let stage = 'loading the visual plan';
   try {
     signal?.throwIfAborted();
-    const draft = await call({ provider, model, prompt: planner + '\n' + JSON.stringify({ requirement }), signal });
+    // Check every parsed field before persistence or reuse, including values containing JSON escapes.
+    const validate = obj => {
+      const checks = derive(obj, requirement);
+      const fields = [result.model, ...checks.criteria.flatMap(c => [c.source, c.check, c.literal]),
+        ...checks.questions, ...checks.outside];
+      if (fields.some(value => value && clean(value) !== value))
+        throw new PlanError('A visual plan field contains a masked value. Use synthetic data.');
+      return checks;
+    };
+    const generate = async () => {
+      stage = 'deriving criteria';
+      const draft = await call({ provider, model, prompt: planner + '\n' + JSON.stringify({ requirement }), signal });
+      signal?.throwIfAborted();
+      stage = 'validating criteria and verbatim quotes';
+      const checks = validate(parse(draft));
+      stage = 'saving the visual plan';
+      return checks;
+    };
+    const { criteriaPlan: plan, plan: provenance } = requirementId
+      ? await resolvePlan({ requirementId, requirement, planner, provider, model: result.model, generate, validate })
+      : { criteriaPlan: await generate() };
     signal?.throwIfAborted();
-    stage = 'validating criteria and verbatim quotes';
-    const plan = derive(draft, requirement);
     Object.assign(result, plan);
+    if (provenance) result.plan = provenance;
     result.planId = createHash('sha256').update(JSON.stringify(plan)).digest('hex');
+    if (provenance?.status === 'pending')
+      return uncertain('Visual criteria changed. Review the proposed revision and explicitly accept it before use.');
     if (!plan.criteria.length) return uncertain('No visual acceptance criteria could be derived.');
+    if (provenance?.status === 'unresolved') return uncertain('Unresolved requirement — ' + plan.questions[0]);
     stage = 'reading the masked screenshot';
     const png = await image();
     requireValid(Buffer.isBuffer(png) && png.length >= 45 && png.length <= 10 * 1024 * 1024 &&
@@ -134,7 +157,7 @@ export async function evaluateVisual({ requirement, provider, model, image, sign
   } catch (error) {
     // Never forward provider stderr, a raw model reply or a credential into a report.
     const issue = signal?.aborted ? 'Time limit reached' : 'Could not complete visual check';
-    const hint = !signal?.aborted && error instanceof ProviderError ? ' ' + error.message : '';
+    const hint = !signal?.aborted && (error instanceof ProviderError || error instanceof PlanError) ? ' ' + error.message : '';
     return uncertain(`${issue} while ${stage}.${hint}`);
   }
 }
@@ -157,7 +180,7 @@ async function main(dir) {
     requireValid((await stat(path)).size <= 10 * 1024 * 1024);
     return readFile(path);
   };
-  const result = await evaluateVisual({ requirement: clean(requirement), provider, model, image,
+  const result = await evaluateVisual({ requirementId: meta.requirementId, requirement: clean(requirement), provider, model, image, clean,
     signal: AbortSignal.timeout(Math.min(timeoutMs, 300_000)) });
   // Redact free text before serialization. Replacing values in encoded JSON could corrupt its structure.
   for (const item of result.criteria) {

@@ -65,12 +65,15 @@ blood build suites.payees.main --dev -o payees
 | Option | What it does |
 | --- | --- |
 | `--browser PATH` | The browser to start. A suite that opens no page needs none |
-| `--confirm PATH` | A second browser that repeats what failed. Its result counts |
+| `--confirm PATH` | Repeat failures in a second browser and keep both attempts |
 | `--ws URL` | Use a browser that is already running, by its DevTools WebSocket address |
 | `--base-url URL` | Where paths such as `/payees` start from |
 | `--regression` | Run tests affected by changes since the last successful local regression run |
 | `--since REF` | With regression mode, compare the worktree to this Git revision instead |
 | `--regression-root DIR` | Top level of the Git project under test (defaults to the current directory) |
+| `--requirements PATH` | Link tests to a JSON inventory and report criterion coverage |
+| `--requirements-base PATH` | Compare to an earlier inventory with `--regression --since REF` |
+| `--require-coverage` | Fail if this run leaves any listed requirement unverified |
 | `--grep TEXT` | Run only tests whose title holds this text |
 | `--workers N` | Tests at once. Without it, as many as the machine has room for |
 | `--shard 2/3` | Run one part of the suite, to split it across machines |
@@ -93,6 +96,13 @@ Set `BLOODTEST_HEADERS` to a JSON object to send those headers with every reques
 ```
 
 Run this once to learn which files each test uses. Repeat after editing the app. An unchanged workspace starts no test workers. Add `--since origin/main` to compare with a Git revision. The report lists both selected and omitted tests with reasons. See [regression mode](REGRESSION.md) for automatic resource tracking, explicit dependencies and fallback rules.
+
+## Verify business requirements
+
+- [Trace each requirement to executed checks](REQUIREMENTS.md) with `page.check_requirement` and select tests when a rule changes.
+- [Review and pin AI criteria](VISUAL.md) for a screenshot checkpoint. A changed plan needs approval before it can pass.
+- [Measure which defects the suite detects](MUTATION.md) by changing one response at a time on a local fixture.
+- [Run a compiled suite in a GrailTest journey](https://github.com/tonymcgarry/grailtest-client/blob/feature/bloodtest-runner/shell/docs/BLOODTEST.md) through the host's opt-in segment runner.
 
 ## What a test can do
 
@@ -133,7 +143,7 @@ A small suite finishes in well under a second, browser start included; [Speed](#
 - **Use an API call for set-up.** `page.request` needs no page, and a suite of API tests starts no browser.
 - **Answer slow third parties yourself** with `answer_requests`.
 - **Wait for what you need**, with an `expect_*` or `wait_until`, never for a length of time.
-- **Run Blood Browser first and Chromium second:** `--browser <Blood Browser> --confirm <Chromium>` repeats only the failures in Chromium. Don't use `--confirm` for tests that must not run twice.
+- **Run Blood Browser first and Chromium second:** `--browser <Blood Browser> --confirm <Chromium>` repeats only the failures in Chromium. The JSON report keeps both attempts. A recovery counts as flaky. Use this only when repeating the test is safe.
 
 ## How many at once
 
@@ -194,4 +204,5 @@ node --test test/*.test.mjs
 node test/visual.mjs /path/to/chromium
 node test/regression.mjs
 node test/regression-web.mjs /path/to/chromium
+node test/requirements.mjs /path/to/chromium
 ```

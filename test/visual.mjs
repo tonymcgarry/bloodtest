@@ -19,6 +19,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), 'bloodtest-visual-'));
 const program = join(scratch, 'visual'), report = join(scratch, 'report.json');
 const stub = join(scratch, 'offline.mjs');
+const manifest = join(scratch, 'requirements.json');
 let wrong = false;
 const server = createServer((_, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -33,7 +34,8 @@ const server = createServer((_, res) => {
 async function run(expected, env, evidence = true) {
   wrong = expected === 'fail';
   const args = ['--browser', browser, '--base-url', 'http://127.0.0.1:' + server.address().port,
-    '--workers', '1', '--report', report, '--timeout', live ? '180000' : '15000', '--live'];
+    '--workers', '1', '--report', report, '--timeout', live ? '180000' : '15000', '--live',
+    '--requirements', manifest, '--require-coverage'];
   if (evidence) args.push('--evidence', join(scratch, 'evidence'));
   rmSync(report, { force: true });
   const child = spawn(program, args, { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -41,13 +43,18 @@ async function run(expected, env, evidence = true) {
   for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', data => { log += data; });
   const code = await new Promise((done, fail) => child.on('error', fail).on('close', done));
   const raw = readFileSync(report, 'utf8');
-  const result = JSON.parse(raw).suites[0].specs[0].tests[0].results[0];
+  const { suites, coverage } = JSON.parse(raw);
+  const result = suites[0].specs[0].tests[0].results[0];
   const step = result.steps.find(s => s.visual);
   assert.ok(step, log);
   const v = step.visual;
   if (live) console.log(JSON.stringify(v, null, 2));
   assert.equal(v.requirementId, 'DEMO-PAYEE-01');
   assert.equal(v.verdict, expected, log);
+  const status = { pass: 'verified', fail: 'failed', inconclusive: 'inconclusive' }[expected];
+  assert.equal(coverage.summary[status], 1, log);
+  assert.equal(coverage.complete, expected === 'pass');
+  assert.equal(coverage.requirements[0].criteria[0].evidence.length, 1);
   assert.equal(step.status, expected === 'pass' ? 'passed' : 'failed');
   assert.equal(result.status, step.status);
   assert.equal(code, expected === 'pass' ? 0 : 1);
@@ -75,10 +82,16 @@ async function run(expected, env, evidence = true) {
 try {
   execFileSync('blood', ['build', 'suites.visual.main', '--dev', '-o', program], { cwd: root, stdio: 'inherit' });
   await new Promise(done => server.listen(0, '127.0.0.1', done));
-  const env = { ...process.env, BLOODTEST_HEADERS: '{}', BLOODTEST_SECRETS: '[]',
+  const env = { ...process.env, BLOODTEST_VISUAL_PLANS: join(scratch, 'plans'), BLOODTEST_VISUAL_PLAN_MODE: 'reuse', BLOODTEST_HEADERS: '{}', BLOODTEST_SECRETS: '[]',
     BLOODTEST_REQUIREMENT_ID: 'DEMO-PAYEE-01', BLOODTEST_SCREEN: '/', BLOODTEST_READY: 'main',
     BLOODTEST_REQUIREMENT: 'After adding a payee, the customer can see that the save succeeded, identify the new payee as Northwind Bakery, and find a way back to Payees.' };
   delete env.BLOODTEST_VISION_HELPER;
+  delete env.BLOODTEST_VISUAL_PLAN_ID;
+  writeFileSync(manifest, JSON.stringify({ version: 1, requirements: [{
+    id: env.BLOODTEST_REQUIREMENT_ID, intent: env.BLOODTEST_REQUIREMENT,
+    tests: ['the screen meets its business requirement'],
+    criteria: [{ id: 'confirmation', kind: 'visual', text: 'Customer can verify the saved payee.' }],
+  }] }));
   if (live) {
     await run(flags.includes('--wrong') ? 'fail' : 'pass', env);
   } else {
@@ -91,7 +104,8 @@ try {
         const content = JSON.parse(init.body).messages[0].content;
         const mode = process.env.FIXTURE;
         let answer;
-        if (!planned) {
+        if (typeof content === 'string') {
+          assert.equal(planned, false);
           assert.equal(typeof content, 'string');
           assert.ok(content.includes('Northwind Bakery') && !content.includes('DEMO-PAYEE-01'));
           planned = true;

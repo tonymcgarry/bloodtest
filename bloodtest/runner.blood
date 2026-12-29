@@ -10,7 +10,7 @@ const ANY_NUMBER: u64 = 1_000_000
 /// Milliseconds a test may overrun before the runner stops its worker, for a body that never returns.
 const GRACE_MS: u64 = 5_000
 
-struct Outcome { index: u64, title: str, status: str, ms: u64, line: str, note: str }
+struct Outcome { index: u64, title: str, status: str, ms: u64, line: str, note: str, first_result: str = "" }
 
 /// `extra` is the time a load asked for beyond the test's own limit, in milliseconds.
 struct Running { index: u64, title: str, started: u64, extra: u64 }
@@ -29,6 +29,7 @@ struct Run {
     faults: Vec<str>,
     most: u64,
     pace: Pace,
+    confirming: bool = false,
 }
 
 fn run_all(options: Options, catalog: Vec<Declaration>) -> u8 needs { RunnerAccess } {
@@ -37,7 +38,7 @@ fn run_all(options: Options, catalog: Vec<Declaration>) -> u8 needs { RunnerAcce
     let run = Run { options: options.clone(), folder: folder.clone(), path: options.browser.clone(), browser: .None, outcomes: [], faults: [], most: 0, pace: Pace { since: 0, done: 0, spent_ms: 0, before: .None, not_before: 0 } }
     let plan = ""
     let choices: Vec<Choice> = []
-    if options.regression {
+    if options.planned() {
         try {
             plan = prepare_regression(options, folder, catalog)?
             choices = std.json.decode<Vec<Choice>>(read_or_empty("${folder}/workers.json"))?
@@ -47,29 +48,38 @@ fn run_all(options: Options, catalog: Vec<Declaration>) -> u8 needs { RunnerAcce
             std.json.Bad { .. } => run.faults.push("invalid regression selection")
         }
     }
-    if run.faults.is_empty() && (!options.regression || choices.any({ c => c.picked })) {
+    if run.faults.is_empty() && (!options.planned() || choices.any({ c => c.picked })) {
         run.pass("first", "")
         run.stop_browser()
         if options.confirm is .Some(second) { run.confirm(second) }
     }
     run.outcomes.sort_by { a, b => a.index.cmp(b.index) }
-    if options.regression && run.faults.is_empty() && !selection_complete(choices, run.outcomes) {
+    if options.planned() && run.faults.is_empty() && !selection_complete(choices, run.outcomes) {
         run.faults.push("the executed tests do not match the regression selection")
     }
     let ms = (std.perf.now_ns() - started) / 1_000_000
+    let incomplete = false
+    let coverage = ""
+    if options.requirements is .Some(_) && run.faults.is_empty() {
+        try {
+            coverage = assess_coverage(folder, run.outcomes)?
+            incomplete = options.require_coverage && json_part(coverage, "complete") != .Some("true")
+            if options.live { say("${LIVE_MARK}{\"kind\":\"coverage\",\"coverage\":${coverage}}") }
+        } catch { Fault { message, .. } => run.faults.push(message) }
+    }
     if options.report is .Some(path) {
-        let report = report_json(run.outcomes, run.faults, ms, plan)
+        let report = report_json(run.outcomes, run.faults, ms, if options.regression { plan.clone() } else { "" }, coverage)
         try { std.sys.write_text(path, report)? } catch { std.sys.IoError { .. } => run.faults.push("the report could not be written to ${path}") }
     }
-    if options.regression && options.since is .None && options.grep.is_empty() && options.shard.is_empty() &&
-        run.faults.is_empty() && tally(run.outcomes, "failed") == 0 &&
+    if !incomplete && options.regression && options.since is .None && options.grep.is_empty() && options.shard.is_empty() &&
+        run.faults.is_empty() && tally(run.outcomes, "failed") == 0 && !run.outcomes.any({ o => !o.first_result.is_empty() }) &&
         (!run.outcomes.is_empty() || json_part(plan, "changed") != .Some("[]")) {
         try { let _ = regression_helper(folder, "save")? } catch { Fault { message, .. } => run.faults.push(message) }
     }
     try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { .. } => {} }
     let code = summary(run.outcomes, run.faults, ms, run.most)
     run.finish()
-    code
+    if incomplete && code == 0 { 1 } else { code }
 }
 
 /// Repeats what failed in a second browser, whose result counts.
@@ -81,12 +91,16 @@ fn Run.confirm(mut run: Run, second: str) needs { RunnerAccess } {
         if o.status == "failed" { only.push("${o.index}"); first.push(o.clone()) } else { kept.push(o.clone()) }
     }
     if only.len() == 0 { return }
+    run.confirming = true
     run.path = .Some(second.clone())
     run.options.ws = .None
     run.outcomes = []
     run.pass("second", std.text.join(only, ","))
     run.stop_browser()
     for o in mut run.outcomes {
+        for original in first {
+            if original.index == o.index { o.first_result = attempt_json(original, 0); break }
+        }
         if o.status == "passed" { o.note = "failed in ${run.options.browser ?? "the first browser"}, passed in ${second}" }
     }
     // A test the second browser never got to keeps the result it had.
@@ -236,7 +250,7 @@ fn Run.lost(mut run: Run, mut w: Worker) -> bool needs { RunnerAccess } {
 /// What a test that stopped its program had written down by then.
 fn Run.evidence_of(run: Run, index: u64) -> str needs { std.sys.Fs } {
     match run.options.evidence {
-        .Some(root) => { let path = "${root}/${index}/evidence.json"; if std.sys.Fs.exists(path) ?? false { path } else { "" } }
+        .Some(root) => { let path = if run.confirming { "${root}/confirm/${index}/evidence.json" } else { "${root}/${index}/evidence.json" }; if std.sys.Fs.exists(path) ?? false { path } else { "" } }
         .None => ""
     }
 }

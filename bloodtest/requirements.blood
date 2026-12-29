@@ -1,0 +1,24 @@
+/// A named assertion is evidence for one criterion in a versioned requirement inventory.
+namespace bloodtest
+
+pub fn Page.check_requirement(mut p: Page, id: str, criterion: str, ok: bool, message: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let name = masked(id, p.setup.secrets)
+    let key = masked(criterion, p.setup.secrets)
+    if name.trim().is_empty() || key.trim().is_empty() { p.fail("Supply a requirement ID and criterion ID."); return }
+    let evidence = "{\"id\":${quoted(name)},\"criterionId\":${quoted(key)}}"
+    let result: Result<(), Fault> = if ok { .Ok(()) } else { .Err(Fault.new(masked(message, p.setup.secrets))) }
+    let _ = p.settle<()>("expect requirement ${name} / ${key}", started, result, "", evidence)
+}
+
+/// The evaluator only needs the executed results. Never carry passing evidence across runs.
+fn assess_coverage(folder: str, outcomes: Vec<Outcome>) -> str needs { RunnerAccess } fails { Fault } {
+    try { std.sys.write_text("${folder}/results.json", report_json(outcomes, [], 0))? } catch {
+        std.sys.IoError { .. } => fail Fault.new("could not write requirement outcomes")
+    }
+    let out = regression_helper(folder, "coverage")?
+    try { std.json.decode_value_bytes(std.bytes.of_str(out), 16)?.encode() } catch {
+        std.json.Bad { .. } => fail Fault.new("invalid coverage response")
+    }
+}

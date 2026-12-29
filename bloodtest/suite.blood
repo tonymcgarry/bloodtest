@@ -25,6 +25,12 @@ struct Options {
     grep: str,
     @cli.Command(help: "Run only tests affected by changes since the last successful regression run")
     regression: bool,
+    @cli.Command(help: "Versioned requirements and expected criteria", value_name: "PATH")
+    requirements: Option<str>,
+    @cli.Command(long: "requirements-base", help: "Previous requirements for --since", value_name: "PATH")
+    requirements_base: Option<str>,
+    @cli.Command(long: "require-coverage", help: "Fail if any listed requirement lacks passing evidence")
+    require_coverage: bool,
     @cli.Command(help: "Compare with this Git revision instead of the local baseline", value_name: "REF")
     since: Option<str>,
     @cli.Command(long: "regression-root", help: "Top level of the Git project being tested", default: ".")
@@ -83,13 +89,25 @@ pub fn run(body: (mut Suite) -> ()) -> u8 needs { RunnerAccess } {
             std.sys.Stdio.eprintln("--shard takes a part and a number of parts, such as 2/3")
             return 2
         }
+        if options.require_coverage && options.requirements is .None {
+            std.sys.Stdio.eprintln("--require-coverage requires --requirements")
+            return 2
+        }
+        if options.requirements_base is .Some(_) && (options.since is .None || options.requirements is .None) {
+            std.sys.Stdio.eprintln("--requirements-base requires --requirements and --since")
+            return 2
+        }
         if !options.regression {
             if options.since is .Some(_) || options.regression_root != "." {
                 std.sys.Stdio.eprintln("--since and --regression-root require --regression")
                 return 2
             }
-            return run_all(options, [])
+            if options.requirements is .None { return run_all(options, []) }
         }
+    }
+    if options.claims.ends_with("/second") {
+        if options.evidence is .Some(dir) { options.evidence = .Some("${dir}/confirm") }
+        if options.shots is .Some(dir) { options.shots = .Some("${dir}/confirm") }
     }
     let setup = Setup {
         base: options.base_url.clone(),
@@ -105,7 +123,7 @@ pub fn run(body: (mut Suite) -> ()) -> u8 needs { RunnerAccess } {
         secrets: list_from(std.sys.Env.var("BLOODTEST_SECRETS") ?? ""),
     }
     let selection: Vec<Choice> = []
-    if options.regression && !options.claims.is_empty() {
+    if options.planned() && !options.claims.is_empty() {
         selection = std.json.decode<Vec<Choice>>(read_or_empty("${options.claims}/../workers.json")) ?? return 2
     }
     let suite = Suite { options, page: Page.new(setup), seen: 0, picked: 0, catalog: [], selection }
@@ -173,7 +191,7 @@ fn Suite.mine(mut s: Suite, title: str, paths: Vec<str>, skipped: bool = false) 
         s.catalog.push(Declaration { title: title.clone(), paths: paths.clone(), skipped })
         return false
     }
-    if s.options.regression {
+    if s.options.planned() {
         // The controller already intersected affected tests with grep and then sharded the result.
         if index >= s.selection.len() || !s.selection[index].picked || s.selection[index].title != title || s.selection[index].skipped != skipped { return false }
     } else {

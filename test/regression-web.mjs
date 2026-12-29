@@ -44,7 +44,7 @@ async function run(label, expected, extra = {}) {
   seen.clear();
   const { stdout } = await promisify(execFile)(program, ['--regression', '--regression-root', repo,
     '--browser', browser, '--confirm', browser, '--expect-timeout', '800', '--base-url', 'http://127.0.0.1:' + server.address().port,
-    '--workers', '2', '--live', '--report', report], { cwd: root, env: { ...process.env, ...extra }, timeout: 30000 });
+    '--workers', '2', '--live', '--evidence', join(tmp, 'evidence'), '--shots', join(tmp, 'shots'), '--report', report], { cwd: root, env: { ...process.env, ...extra }, timeout: 30000 });
   const data = JSON.parse(readFileSync(report, 'utf8'));
   assert.deepEqual(data.regression.selected.map(row => row.title), expected, label);
   assert.deepEqual(data.suites[0].specs.map(s => s.title), expected, label);
@@ -86,6 +86,16 @@ try {
   write('public/orders.css', 'h1{color:blue}');
   await run('second browser repeats just the failed selection', ['orders']);
   assert.equal(orderRequests, 2);
+  const retry = JSON.parse(readFileSync(report, 'utf8'));
+  const result = retry.suites[0].specs[0].tests[0];
+  assert.equal(retry.stats.flaky, 1);
+  assert.equal(result.status, 'flaky');
+  assert.deepEqual(result.results.map(r => [r.retry, r.status]), [[0, 'failed'], [1, 'passed']]);
+  const evidence = result.results.map(r => r.attachments.find(a => a.name === 'evidence').path);
+  assert.notEqual(evidence[0], evidence[1]);
+  assert.deepEqual(evidence.map(file => JSON.parse(readFileSync(file, 'utf8')).status), ['failed', 'passed']);
+  assert.ok(readFileSync(join(tmp, 'shots/1.png')).length > 0);
+  await run('a recovered retry does not advance a clean baseline', ['orders']);
   await run('changed runtime intent', all, { BLOODTEST_REQUIREMENT: 'A new acceptance condition' });
 } finally {
   server.close();

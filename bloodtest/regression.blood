@@ -7,9 +7,12 @@ struct Declaration { title: str, paths: Vec<str>, skipped: bool }
 @derive(std.Json)
 struct Choice { title: str, picked: bool, skipped: bool }
 
+fn Options.planned(o: Options) -> bool { o.regression || o.requirements is .Some(_) }
+
 fn prepare_regression(o: Options, folder: str, catalog: Vec<Declaration>) -> str needs { RunnerAccess } fails { Fault } {
     let program = match std.sys.Env.arg0_bytes() { .Some(name) => std.text.from_utf8_lossy(name), .None => "" }
     let request = "{\"tests\":${std.json.encode(catalog)},\"program\":${quoted(program)},\"root\":${quoted(o.regression_root)},\"since\":${std.json.encode(o.since)},\"grep\":${quoted(o.grep)},\"shard\":${quoted(o.shard)}"
+    request.push(",\"regression\":${o.regression},\"requirements\":${std.json.encode(o.requirements)},\"requirementsBase\":${std.json.encode(o.requirements_base)}")
     request.push(",\"report\":${std.json.encode(o.report)},\"shots\":${std.json.encode(o.shots)},\"evidence\":${std.json.encode(o.evidence)}")
     request.push(",\"target\":[${quoted(o.base_url)},${std.json.encode(o.browser)},${std.json.encode(o.confirm)},${std.json.encode(o.ws)},${o.width},${o.height}]}")
     try { std.sys.write_text("${folder}/regression.json", request)? } catch {
@@ -19,7 +22,7 @@ fn prepare_regression(o: Options, folder: str, catalog: Vec<Declaration>) -> str
     let plan = try { std.json.decode_value_bytes(std.bytes.of_str(out), 12)?.encode() } catch {
         std.json.Bad { .. } => fail Fault.new("invalid regression plan")
     }
-    if o.live { say("${LIVE_MARK}{\"kind\":\"regression\",\"plan\":${plan}}") }
+    if o.regression && o.live { say("${LIVE_MARK}{\"kind\":\"regression\",\"plan\":${plan}}") }
     plan
 }
 

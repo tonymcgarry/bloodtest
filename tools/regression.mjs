@@ -7,8 +7,10 @@ import { delimiter, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { changedSince, gitDirectory, snapshot } from './regression-git.mjs';
 
+import { inventory, impacts, revisions, coverage, bindRuntime } from './requirements.mjs';
+
 const mapping = 'bloodtest.regression.json';
-const version = 1;
+const version = 2;
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const load = async file => JSON.parse(await readFile(file, 'utf8'));
 const write = (file, data) => writeFile(file, JSON.stringify(data), { mode: 0o600, flag: 'wx' });
@@ -59,7 +61,7 @@ function matches(pattern, file) {
 }
 
 // A reverse index avoids scanning every declaration for every changed file in a large merge.
-export function select({ tests, config = {}, learned = [], changed, full, grep = '', shard = '' }) {
+export function select({ tests, config = {}, learned = [], changed, full, byTitle = new Map(), grep = '', shard = '' }) {
   const cfg = settings(config, tests);
   const owners = new Map(), hits = new Map();
   const unmapped = new Set();
@@ -98,11 +100,11 @@ export function select({ tests, config = {}, learned = [], changed, full, grep =
   let position = 0;
   tests.forEach(({ title }, index) => {
     const row = { index, title };
-    let reason = full;
+    let reason = full || byTitle.get(title);
     if (!reason && cfg.always.includes(title)) reason = 'always run';
     if (!reason && hits.has(index)) reason = 'depends on ' + hits.get(index);
     if (!reason && unmapped.has(index) && changed.length > ignored.length) reason = 'test dependencies unknown';
-    if (!reason) omitted.push({ ...row, reason: changed.length ? 'no affected dependency' : 'no changes' });
+    if (!reason) omitted.push({ ...row, reason: (changed.length || byTitle.size) ? 'no affected dependency' : 'no changes' });
     else if (!title.includes(grep)) omitted.push({ ...row, reason: 'excluded by --grep' });
     else if (position++ % count !== part - 1) omitted.push({ ...row, reason: 'assigned to another shard' });
     else selected.push({ ...row, reason });
@@ -135,7 +137,7 @@ async function programPath(program) {
 
 function exclusions(input) {
   const skip = [];
-  for (const [path, dir] of [[input.program, false], [input.report, false], [input.shots, true], [input.evidence, true]]) {
+  for (const [path, dir] of [[input.program, false], [input.report, false], [input.requirements, false], [input.requirementsBase, false], [input.shots, true], [input.evidence, true]]) {
     if (!path) continue;
     const p = relative(input.root, path);
     if (!p || isAbsolute(p) || p === '..' || p.startsWith('../')) continue;
@@ -148,8 +150,10 @@ async function signature(input, config) {
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(input.program)) hash.update(chunk);
   // Never put headers, intent or target URLs in a baseline.
-  const env = ['REGRESSION_KEY', 'HEADERS', 'SEED', 'SCREEN', 'READY', 'REQUIREMENT_ID', 'REQUIREMENT',
-    'VISION', 'VISION_MODEL'].map(key => process.env['BLOODTEST_' + key]);
+  const keys = ['REGRESSION_KEY', 'HEADERS', 'SEED', 'SCREEN', 'READY',
+    'VISION', 'VISION_MODEL', 'VISUAL_PLANS', 'VISUAL_PLAN_MODE', 'VISUAL_PLAN_ID'];
+  if (!input.boundRequirement) keys.push('REQUIREMENT_ID', 'REQUIREMENT');
+  const env = keys.map(key => process.env['BLOODTEST_' + key]);
   return digest([version, input.tests, input.target, config, hash.digest('hex'), env]);
 }
 
@@ -167,6 +171,7 @@ async function readState(file) {
 async function context(folder) {
   const input = await load(join(folder, 'regression.json'));
   check(input.tests.length, 'Cannot select tests from an empty suite');
+  if (input.regression === false) return { input, config: {} };
   input.root = resolve(input.root);
   input.program = await programPath(input.program);
   let config = {};
@@ -183,24 +188,37 @@ async function context(folder) {
 async function plan(folder) {
   const { input, config, cache, exclude } = await context(folder);
   const { tests, root, grep, shard, since } = input;
-  let changed = [], full = '', learned = [];
-  if (since !== null) {
+  let changed = [], full = '', learned = [], prior = [], priorActive = {};
+  const rows = bindRuntime(await inventory(input.requirements, tests), input);
+  if (input.requirements) await write(join(folder, 'criteria.json'), rows);
+  const active = input.regression ? await revisions(rows) : {};
+  if (input.regression === false) full = 'coverage run';
+  else if (since !== null) {
     changed = await changedSince(root, since, exclude);
+    prior = await inventory(input.requirementsBase);
   } else {
     const [previous, files, key] = await Promise.all([readState(cache), snapshot(root, exclude), signature(input, config)]);
     if (!previous) full = 'no valid baseline';
     else {
+      prior = previous.requirements;
+      priorActive = previous.active;
       const names = new Set([...Object.keys(files), ...Object.keys(previous.files)]);
       changed = [...names].filter(name => previous.files[name] !== files[name]).sort();
       if (previous.key !== key || previous.learned.length !== tests.length) full = 'suite, target or configuration changed';
       else learned = previous.learned;
     }
-    if (!grep && !shard) await write(join(folder, 'pending.json'), { key, files, learned, prior: previous?.id ?? null });
+    if (!grep && !shard) await write(join(folder, 'pending.json'), { key, files, learned, requirements: rows, active, prior: previous?.id ?? null });
   }
-  const selection = select({ tests, config, learned, changed, full, grep, shard });
+  const impact = impacts(rows, prior, active, priorActive, input);
+  const selection = select({ tests, config, learned, changed, full: full || impact.full, byTitle: impact.byTitle, grep, shard });
+  selection.changedRequirements = impact.changes;
   const picked = new Set(selection.selected.map(t => t.index));
   await write(join(folder, 'workers.json'), tests.map(({ title, skipped }, index) => ({ title, skipped, picked: picked.has(index) })));
-  console.error('Regression — %d of %d selected, %d changed paths', picked.size, tests.length, changed.length);
+  if (input.regression === false) {
+    process.stdout.write('{}');
+    return;
+  }
+  console.error('Regression — %d of %d selected, %d changed paths, %d changed requirements', picked.size, tests.length, changed.length, impact.changes.length);
   for (const row of selection.selected.slice(0, 10)) console.error('  %s — %s', JSON.stringify(row.title), JSON.stringify(row.reason));
   process.stdout.write(JSON.stringify({ base: since ?? 'local', ...selection }));
 }
@@ -209,8 +227,12 @@ async function save(folder) {
   const { input, config, dir, cache, exclude } = await context(folder);
   const pending = await load(join(folder, 'pending.json'));
   const cfg = settings(config, input.tests);
+  const requirements = bindRuntime(await inventory(input.requirements, input.tests), input);
   const [files, key] = await Promise.all([snapshot(input.root, exclude), signature(input, config)]);
-  if (key !== pending.key || digest(files) !== digest(pending.files)) {
+  const active = await revisions(requirements);
+  const planMoved = Object.entries(pending.active).some(([id, before]) => before && active[id] !== before);
+  if (key !== pending.key || digest(files) !== digest(pending.files) || planMoved ||
+      digest(requirements) !== digest(pending.requirements)) {
     console.error('Regression baseline unchanged because inputs changed during execution.');
     return;
   }
@@ -232,8 +254,9 @@ async function save(folder) {
     console.error('Regression baseline unchanged because another run completed.');
     return;
   }
-  if (current && key === current.key && digest(files) === digest(current.files) && digest(learned) === digest(current.learned)) return;
-  const state = { version, id: randomUUID(), key, files, learned };
+  if (current && key === current.key && digest(requirements) === digest(current.requirements) &&
+      digest(active) === digest(current.active) && digest(files) === digest(current.files) && digest(learned) === digest(current.learned)) return;
+  const state = { version, id: randomUUID(), key, files, learned, requirements, active };
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const temp = cache + '.' + state.id;
   try {
@@ -247,6 +270,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     const [operation, folder] = process.argv.slice(2);
     if (operation === 'plan') await plan(folder);
     else if (operation === 'save') await save(folder);
+    else if (operation === 'coverage') {
+      const result = coverage(await load(join(folder, 'criteria.json')), await load(join(folder, 'results.json')));
+      console.error('Requirements — %d of %d verified, %d partial, %d failed, %d inconclusive, %d untested',
+        ...['verified', 'total', 'partial', 'failed', 'inconclusive', 'untested'].map(k => result.summary[k]));
+      process.stdout.write(JSON.stringify(result));
+    }
     else throw new Error('Unknown regression operation');
   } catch (err) {
     console.error(err.message);

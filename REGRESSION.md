@@ -1,6 +1,6 @@
 # Regression mode
 
-Run a compiled suite against the application’s Git worktree. With `--regression`, bloodtest finds changed files, selects the tests that depend on them and explains every inclusion and omission. Selection runs before the browser, test bodies or visual AI requests start. Normal runs are unchanged.
+Run a compiled suite against the application’s Git worktree. With `--regression`, bloodtest finds changed files and [business requirements](REQUIREMENTS.md), selects the tests that depend on them and explains every inclusion and omission. Selection runs before the browser, test bodies or visual AI requests start. Normal runs are unchanged.
 
 ## Local use
 
@@ -22,7 +22,7 @@ blood build suites.payees.main --dev -o payees
 
 Repeat the command after editing the app. The first local run exercises the whole suite. A successful run remembers the file contents it tested, including uncommitted edits. Repeating it with the same inputs runs zero tests unless you configured an always-run case. Rebuild the suite when its Blood source changes.
 
-The helper files [regression.mjs](tools/regression.mjs) and [regression-git.mjs](tools/regression-git.mjs) must stay together. When running the executable from another directory, set `BLOODTEST_REGRESSION_HELPER` to the absolute path of the trusted `regression.mjs` file.
+Keep the [tools directory](tools/) together. When running the executable from another directory, set `BLOODTEST_REGRESSION_HELPER` to the absolute path of the trusted `regression.mjs` file.
 
 ## How bloodtest finds dependencies
 
@@ -74,7 +74,7 @@ The [Chromium integration test](test/regression-web.mjs) exercises three ordinar
 | Source behind the inventory endpoint | Inventory API |
 | Unmapped file or changed dependency configuration | Whole suite |
 
-A test with no known dependencies is included whenever an actionable file changes. An unknown changed file widens selection to the whole suite. Changes to the suite executable, declaration inventory, browser target, viewport or configured runtime visual requirement also trigger a fresh local baseline. Use `BLOODTEST_REGRESSION_KEY` for additional external inputs such as the deployed service revision or fixture version.
+A test with no known dependencies is included whenever an actionable file changes. An unknown changed file widens selection to the whole suite. Changes to the suite executable, declaration inventory, browser target, viewport or unmapped runtime visual requirement also trigger a fresh local baseline. Use `BLOODTEST_REGRESSION_KEY` for additional external inputs such as the deployed service revision or fixture version.
 
 **Limits.** Resource observation covers requests seen in the tested journeys. It cannot infer all imports, server internals, late requests or remote deployments. Declare shared and indirect dependencies explicitly. Keep a periodic full run to check the map. The caller is responsible for serving the build that corresponds to the worktree.
 
@@ -88,9 +88,13 @@ A test with no known dependencies is included whenever an actionable file change
 
 `--since REF` compares the worktree directly with that revision, including staged, unstaged and nonignored untracked files. Both sides of a rename count. For a branch comparison from a common ancestor, supply the output of `git merge-base HEAD origin/main` from the application repository. The revision must exist locally. Explicit comparisons use declared dependencies and the JSON map without reading or updating local learning. Map backend and bundled app sources in `tests` or `test_for` for predictable CI selection.
 
-The top-level `regression` field of the JSON report includes `base`, `mode`, `changed`, `ignored`, `selected` and `omitted`. Each decision gives the original zero-based index, title and reason. The ordinary test results contain only selected declarations. A GrailTest reader should treat a selection of zero as **no tests executed**. Omitted cases provide no new pass evidence. The same plan appears as a `regression` event with `--live`.
+Use `--requirements PATH` to track intent, criteria, links and visual plans. Add `--requirements-base PATH` to compare inventories in CI. An empty Git diff still selects tests affected by external requirements. [See the selection rules and example](REQUIREMENTS.md#select-tests-when-the-business-changes).
+
+The top-level `regression` field of the JSON report includes `base`, `mode`, `changed`, `changedRequirements`, `ignored`, `selected` and `omitted`. Each decision gives the original zero-based index, title and reason. The ordinary test results contain only selected declarations. A GrailTest reader should treat a selection of zero as **no tests executed**. Omitted cases provide no new pass evidence. The same plan appears as a `regression` event with `--live`.
 
 Selection precedes `--grep`, then `--shard` splits the remaining ordered list. Workers preserve original test numbers for evidence and `--confirm` retries only selected failures. Keep test declarations deterministic and put actions inside test bodies. The controller enumerates the declarations once before starting workers.
+
+When a second browser runs, `tests[].results` retains retry 0 and retry 1. The second attempt stores its files under `confirm/` inside the evidence and screenshot directories. A successful retry is flaky and leaves the previous regression baseline intact. The final attempt determines the normal exit status. Strict requirement coverage treats recovery as inconclusive.
 
 ## Baseline rules
 
@@ -98,4 +102,4 @@ Each local suite executable path has a baseline in the worktree’s Git director
 
 A successful, unfiltered regression run advances its own baseline. A failed run, invalid selection, explicit Git comparison, filtered run, shard, or changed worktree during execution leaves the prior baseline intact. A missing or damaged baseline triggers a full run. To reset local learning, remove the suite’s cache file under `$(git rev-parse --absolute-git-dir)/bloodtest/` in the application repository.
 
-The current executable, report, shots folder and evidence folder are excluded from change detection. Keep these separate from source files. Git-ignored untracked files are outside the snapshot. Invalid Git roots, missing refs, invalid maps and helper errors return exit code 2. A failed selected test returns 1. A successful or empty selection returns 0.
+The current executable, report, requirement manifests, shots folder and evidence folder are excluded from change detection. Keep these separate from source files. Git-ignored untracked files are outside the snapshot. Invalid Git roots, missing refs, invalid maps and helper errors return exit code 2. A failed selected test returns 1. A successful or empty selection returns 0.
