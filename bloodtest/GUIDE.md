@@ -70,6 +70,24 @@ pub fn order(mut page: bloodtest.Page, who: bloodtest.Person, quantity: i64) -> 
 - Every `page.expect_…` about the page waits until it holds. `page.equal`, `page.check` and `page.expect_status` compare what
   the test already has. Never wait for a length of time.
 
+## Groups, hooks and what is made once
+
+- `t.group("checkout @smoke") { g => g.test("pays by card") { page => … } }` names its tests `checkout @smoke › pays by card`.
+  A word that starts with `@`, in a group's name or a test's, is a tag: `--tag smoke`, `--not-tag slow`.
+- What comes before and after each test goes around the tests: `t.each({ page => page.goto("/cart") }, { page => … }) { g => … }`,
+  or `t.before_each(before) { g => … }` and `t.after_each(after) { g => … }`. What comes after runs when the test failed too.
+  There is no hook stated once for a whole file: put the tests inside its braces.
+- `t.before_all("the shop is seeded", { page => … }) { g => … }` runs once for the run, whatever the number of workers, before the
+  tests inside it. `t.after_all("the seed is cleared") { page => … }` runs once when every test has ended.
+- `page.once("an account") { p => … a text … }` gives the same text to every test that asks, and makes it once.
+  `page.sign_in_once("ada", "/login", json)` is `page.sign_in` made once. `page.save_state()` gives the browser's cookies and
+  local storage as a text, and `page.use_state(text)` puts them back: with `page.once`, a sign-in through pages happens once.
+- `page.in_frame(bloodtest.css("iframe")) { frame => frame.fill(bloodtest.label("Card number"), "…") }` works inside an
+  iframe, of another site too, and of a frame inside a frame. `goto` belongs outside it.
+- `page.step("pay") { p => … }` names a part of a test in the reports. `page.soft { p => p.expect_text(…) }` is an
+  expectation whose failure lets the test go on; the test fails at its end, naming each.
+- `page.breakpoint()` stops a test there under `bloodtest run --debug`, and does nothing in any other run.
+
 ## A rule over a range: a property
 
 ```blood
@@ -125,9 +143,9 @@ written as the rule says, has to fail, and is reported the day it passes.
 ## Check it
 
 ```bash
-bloodtest/run-suite.sh --check FOLDER
+bloodtest list FOLDER
 ```
 
 compiles the suite and names its tests; it runs nothing. The first time takes about ten seconds and the next about one. An error names
-the file, the line and often what to write instead. `--only specs/orders.spec.blood` leaves the other test files out. Without
-`--check`, and with `--base-url http://…`, the tests run.
+the file, the line and often what to write instead. `--only specs/orders.spec.blood` leaves the other test files out.
+`bloodtest run FOLDER --base-url http://…` runs the tests, and `bloodtest watch FOLDER` runs them again on every save.

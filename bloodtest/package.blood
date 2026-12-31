@@ -1,8 +1,10 @@
 Package {
     name: "bloodtest"
-    version: "0.1.0"
+    version: "0.2.0"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "image", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
     ]
 }

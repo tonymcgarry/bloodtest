@@ -6,7 +6,7 @@
 namespace bloodtest
 
 /// What `main` provides to a suite.
-pub bundle Host = { std.sys.Host, std.tasks.PoolTasks, CrowdOfThreads, http.DnsLookup }
+pub bundle Host = { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, CrowdOfThreads, http.DnsLookup }
 
 /// What the runner itself needs, beside what tests may use.
 pub bundle RunnerAccess = { Access }
@@ -67,6 +67,34 @@ struct Options {
     evidence: Option<str>,
     @cli.Command(help: "Print each step as a JSON line while the suite runs")
     live: bool,
+    @cli.Command(help: "Run only tests whose title or group holds one of these tags, such as smoke,checkout", default: "")
+    tag: str,
+    @cli.Command(long: "not-tag", help: "Leave out tests whose title or group holds one of these tags", default: "")
+    not_tag: str,
+    @cli.Command(help: "Run a failed test again, up to this many times; one that then passes is flaky", default: "0")
+    retries: u64,
+    @cli.Command(help: "JSON list of tests whose failures do not fail the run, each with a reason", value_name: "PATH")
+    quarantine: Option<str>,
+    @cli.Command(help: "Write one HTML file with every test's steps, pictures and calls", value_name: "PATH")
+    html: Option<str>,
+    @cli.Command(help: "Write a JUnit XML report here", value_name: "PATH")
+    junit: Option<str>,
+    @cli.Command(help: "Write Allure results into this folder", value_name: "DIR")
+    allure: Option<str>,
+    @cli.Command(long: "no-sandbox", help: "Start Chromium without its sandbox, as a container run as root needs")
+    no_sandbox: bool,
+    @cli.Command(help: "Show the browser's window")
+    headed: bool,
+    @cli.Command(help: "Show the window, run one test at a time and wait at each step for Enter")
+    debug: bool,
+    @cli.Command(help: "Record what you do in a browser as a test in this file, and run nothing", value_name: "PATH")
+    record: Option<str>,
+    @cli.Command(help: "Open a browser and print the locator of each element you click, and run nothing")
+    pick: bool,
+    @cli.Command(help: "With --record or --pick: the address to open, the base address when not given", default: "")
+    at: str,
+    @cli.Command(help: "Used by the runner: run what is stated to come after all tests")
+    teardown: bool,
     @cli.Command(help: "Used by the runner: the folder where tests are claimed", default: "")
     claims: str,
     @cli.Command(help: "Used by the runner: the numbers of the only tests to run", default: "")
@@ -93,6 +121,20 @@ pub linear struct Suite {
     /// What is wrong with the suite itself, such as with the plan it follows.
     refused: Vec<str>,
     selection: Vec<Choice> = [],
+    /// The tests this worker has tried to claim, which it need not try again.
+    taken: Set<u64>,
+    /// The groups the tests being stated are in, outermost first.
+    groups: Vec<str> = [],
+    /// For tests inside hooks: how the worker is walking through them, the test it found to run, and the hooks that test is in.
+    mode: u64 = 0,
+    due: Option<Due> = .None,
+    due_index: u64 = 0,
+    due_path: Vec<u64> = [],
+    /// The hooks being stated, each by its number in the walk.
+    serial: u64 = 0,
+    path: Vec<u64> = [],
+    /// How many times something was stated to come after all tests.
+    teardowns: u64 = 0,
 }
 
 /// Runs a suite and returns the program's exit code: 0 when every test passed, 1 when one failed, 2
@@ -101,6 +143,11 @@ pub fn run(body: (mut Suite) -> ()) -> u8 needs { RunnerAccess } {
     let args = try { with_settings(std.os.args())? } catch { Fault { message, .. } => { std.sys.Stdio.eprintln(message); return 2 } }
     let options = try { cli.parse<Options>(args)? } catch { usage => return cli.report(usage) }
     if !options.stand_in.is_empty() { return serve_stand_in(options.stand_in, options.stand_in_port.to_u16()) }
+    if options.record is .Some(_) || options.pick {
+        let browser = match options.browser { .Some(b) => b.clone(), .None => { std.sys.Stdio.eprintln("name a browser with --browser"); return 2 } }
+        let at = if options.at.is_empty() { options.base_url.clone() } else if options.at.starts_with("/") { "${options.base_url}${options.at}" } else { options.at.clone() }
+        return match options.record { .Some(out) => record(browser, at, out, options.base_url), .None => pick(browser, at) }
+    }
     if options.claims.is_empty() {
         if !options.shard.is_empty() && shard_of(options.shard) is .None {
             std.sys.Stdio.eprintln("--shard takes a part and a number of parts, such as 2/3")
@@ -120,18 +167,20 @@ pub fn run(body: (mut Suite) -> ()) -> u8 needs { RunnerAccess } {
                 return 2
             }
         }
-        let (stated, refused) = walk(options, body)
-        return if options.list { list(stated, refused, options) } else { run_all(options, stated, refused) }
+        let (stated, refused, teardowns) = walk(options, body)
+        return if options.list { list(stated, refused, options) } else { run_all(options, stated, refused, teardowns) }
     }
-    if options.claims.ends_with("/second") {
-        if options.evidence is .Some(dir) { options.evidence = .Some("${dir}/confirm") }
-        if options.shots is .Some(dir) { options.shots = .Some("${dir}/confirm") }
+    let pass = file_name(options.claims)
+    let aside = if pass == "second" { "confirm" } else if pass.starts_with("retry") { pass.clone() } else { "" }
+    if !aside.is_empty() {
+        if options.evidence is .Some(dir) { options.evidence = .Some("${dir}/${aside}") }
+        if options.shots is .Some(dir) { options.shots = .Some("${dir}/${aside}") }
     }
     let selection: Vec<Choice> = []
     if options.planned() {
         selection = std.json.decode<Vec<Choice>>(read_or_empty("${options.claims}/../workers.json")) ?? return 2
     }
-    let suite = Suite { selection, options: options.clone(), page: Page.new(setup_of(options)), seen: 0, picked: 0, file: "", listing: false, stated: [], refused: [] }
+    let suite = Suite { taken: Set.new<u64>(), selection, options: options.clone(), page: Page.new(setup_of(options)), seen: 0, picked: 0, file: "", listing: false, stated: [], refused: [] }
     body(mut suite)
     let Suite { page, .. } = suite
     page.close()
@@ -139,7 +188,7 @@ pub fn run(body: (mut Suite) -> ()) -> u8 needs { RunnerAccess } {
 }
 
 /// What a settings file may hold: how the tests run, and not which of them do.
-const SETTINGS: [str; 11] = ["base-url", "browser", "workers", "timeout", "action-timeout", "expect-timeout", "width", "height", "report", "shots", "evidence"]
+const SETTINGS: [str; 18] = ["base-url", "browser", "workers", "timeout", "action-timeout", "expect-timeout", "width", "height", "report", "shots", "evidence", "retries", "html", "junit", "allure", "quarantine", "tag", "not-tag"]
 
 /// The program's arguments with what `--config` names behind them. What is given on the command line stays.
 fn with_settings(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
@@ -172,7 +221,9 @@ fn setup_of(options: Options) -> Setup needs { std.sys.Env } {
         height: options.height,
         live: options.live,
         regression: options.regression,
-        traced: options.compare is .Some(_),
+        traced: options.compare is .Some(_) || options.retries > 0,
+        // What comes after all tests is tidying, which nobody steps through.
+        debug: options.debug && !options.teardown,
         evidence: evidence_root(options),
         claims: options.claims.clone(),
         secrets: list_from(std.sys.Env.var("BLOODTEST_SECRETS") ?? ""),
@@ -213,16 +264,40 @@ pub fn Suite.accepted(mut s: Suite, title: str, why: str, body: (mut Page) -> ()
 /// Says which file the tests that follow are written in, for the report.
 pub fn Suite.in_file(mut s: Suite, name: str) { s.file = name.clone() }
 
-fn Suite.state(mut s: Suite, c: Case, title: str, accepted: str, body: (mut Page) -> (), paths: Vec<str> = []) needs { Access } {
+fn Suite.state(mut s: Suite, c: Case, name: str, accepted: str, body: (mut Page) -> (), paths: Vec<str> = []) needs { Access } {
+    let title = s.titled(name)
+    if s.mode == RUNNING {
+        // Inside hooks, on the walk that runs the one test that is due.
+        let index = s.seen
+        s.seen += 1
+        if index == s.due_index { body(mut s.page) }
+        return
+    }
     if !s.mine(c, title, "", paths) { return }
     let index = s.seen - 1
+    if s.mode == CLAIMING {
+        s.due = .Some(Due { index, title, case: c.clone(), accepted: accepted.clone(), path: s.path.clone() })
+        return
+    }
+    let began = s.begin_test(index, title, c)
+    body(mut s.page)
+    s.page.settle_soft()
+    s.end_test(index, title, accepted, began)
+}
+
+/// Starts a test this worker has claimed, and returns when: by the wall clock, and by the one that only counts.
+fn Suite.begin_test(mut s: Suite, index: u64, title: str, c: Case) -> (u64, u64) needs { Access } {
     say_worker("{\"kind\":\"begin\",\"index\":${index},\"title\":${quoted(title)},\"file\":${quoted(s.file)}}")
-    let started = std.perf.now_ns()
+    let began = (epoch_ms(), std.perf.now_ns())
     s.page.begin(title, std.sys.Clock.now() + s.options.timeout * 1_000_000)
     s.page.proofs = Proofs.of(c)
     s.page.record.begin(s.page.setup.evidence, index)
-    body(mut s.page)
-    let ms = (std.perf.now_ns() - started) / 1_000_000
+    began
+}
+
+/// Ends a test and tells the runner how it went.
+fn Suite.end_test(mut s: Suite, index: u64, title: str, accepted: str, began: (u64, u64)) needs { Access } {
+    let ms = (std.perf.now_ns() - began.1) / 1_000_000
     // One that finishes, but later than it may, has not passed.
     if s.page.fault is .None && s.page.proofs.ending.is_empty() && std.sys.Clock.now() > s.page.until { s.page.fault = .Some(Fault { message: "the test did not finish in ${s.options.timeout} ms" }) }
     let late = if s.page.fault is .Some(_) && std.sys.Clock.now() >= s.page.until { ",\"late\":true" } else { "" }
@@ -230,12 +305,14 @@ fn Suite.state(mut s: Suite, c: Case, title: str, accepted: str, body: (mut Page
     let shot = if s.page.fault is .Some(_) { s.page.shoot(s.options.shots, index) } else { "" }
     if s.options.regression { s.page.save_resources(index) }
     let evidence = s.page.finish_evidence()
-    say_worker("{\"kind\":\"end\",\"index\":${index},\"title\":${quoted(title)},\"ms\":${ms}${late}${known}${s.page.result_json()},\"shot\":${quoted(shot)},\"evidence\":${quoted(evidence)}}")
+    say_worker("{\"kind\":\"end\",\"index\":${index},\"title\":${quoted(title)},\"ms\":${ms},\"startedAt\":${began.0}${late}${known}${s.page.result_json()},\"shot\":${quoted(shot)},\"evidence\":${quoted(evidence)}}")
     s.page.end()
 }
 
 /// States a test that does not run, and why.
-pub fn Suite.skip(mut s: Suite, title: str, reason: str) needs { Access } {
+pub fn Suite.skip(mut s: Suite, name: str, reason: str) needs { Access } {
+    let title = s.titled(name)
+    if s.mode == RUNNING { s.seen += 1; return }
     if !s.mine(Case.none(), title, reason, [], true) { return }
     say_worker("{\"kind\":\"end\",\"index\":${s.seen - 1},\"title\":${quoted(title)},\"ms\":0,\"status\":\"skipped\",\"reason\":${quoted(reason)}}")
 }
@@ -249,7 +326,11 @@ fn Suite.mine(mut s: Suite, c: Case, title: str, skipped: str, paths: Vec<str>, 
         index < s.selection.len() && s.selection[index].picked && s.selection[index].title == title && s.selection[index].skipped == skip
     } else { s.picks(c, title) }
     if s.listing { s.stated.push(Stated { index, title: title.clone(), file: s.file.clone(), case: c.clone(), skipped: skipped.clone(), paths: paths.clone(), skip, picked }) }
-    if s.listing || !picked { return false }
+    if s.listing || !picked || s.options.teardown { return false }
+    // Inside hooks one test is found at a time; the rest wait for the next walk.
+    if s.mode == CLAIMING && s.due is .Some(_) { return false }
+    if s.taken.contains(index) { return false }
+    s.taken.insert(index)
     if !s.options.only.is_empty() && !",${s.options.only},".contains(",${index},") { return false }
     s.wait_for_room()
     try {
@@ -261,6 +342,7 @@ fn Suite.mine(mut s: Suite, c: Case, title: str, skipped: str, paths: Vec<str>, 
 /// Whether the run's options pick this test.
 fn Suite.picks(mut s: Suite, c: Case, title: str) -> bool {
     if !s.options.grep.is_empty() && !title.contains(s.options.grep) { return false }
+    if !tags_allow(title, s.options.tag, s.options.not_tag) { return false }
     let asked = cases_asked(s.options)
     if asked.len() > 0 && !asked.contains(c.id) { return false }
     if shard_of(s.options.shard) is .Some(part) {
@@ -337,6 +419,12 @@ fn Page.begin(mut p: Page, title: str, until: u64) {
     p.dialogs_seen.clear()
     p.downloads.clear()
     p.opened.clear()
+    p.softs.clear()
+    p.frames.clear()
+    p.worlds.clear()
+    p.kin.clear()
+    p.attaching = false
+    p.nested = 0
 }
 
 /// Throws the test's browser context away. Nothing waits for it, as the next test has its own.
@@ -400,7 +488,7 @@ fn Page.result_json(p: Page) -> str {
     match p.fault {
         .None => ",\"status\":\"passed\"${proved},\"steps\":[${steps}]"
         .Some(f) => {
-            let whole = Fault { message: p.told(f), expected: f.expected.clone(), actual: f.actual.clone() }
+            let whole = Fault { message: p.told(f), expected: f.expected.clone(), actual: f.actual.clone(), locator: f.locator.clone() }
             let errors = std.json.encode(p.page_errors)
             ",\"status\":\"failed\"${without(fault_json(.Some(whole)), p.setup.secrets)}${proved},\"pageErrors\":${errors},\"steps\":[${steps}]"
         }

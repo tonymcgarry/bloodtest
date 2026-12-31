@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      # GitHub's Ubuntu runners do not let a browser make its sandbox.
+      BLOODTEST_NO_SANDBOX: ${{ matrix.os == 'ubuntu-24.04' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workspace.blood', 'package.lock', 'install-blood.sh') }}
+      - name: Install Clang
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+      - name: Install Blood and build the command
+        run: |
+          ./install.sh --here
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+      - name: Find Chrome
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then echo "CHROME=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" >> "$GITHUB_ENV"; else echo "CHROME=$(command -v google-chrome)" >> "$GITHUB_ENV"; fi
+      - run: bloodtest doctor
+      - name: Check and unit tests
+        run: blood check && blood test
+      - name: Tests of the helpers
+        run: node --test test/*.test.mjs
+      - name: Suites against a browser
+        run: |
+          node test/selftest.mjs "$CHROME"
+          node test/structure.mjs "$CHROME"
+          node test/authoring.mjs "$CHROME"
+      - name: Regression and requirement suites
+        run: |
+          node test/regression.mjs
+          node test/regression-web.mjs "$CHROME"
+          node test/requirements.mjs "$CHROME"
+          node test/visual.mjs "$CHROME"
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image and run the example in it
+        run: |
+          docker build -t bloodtest:ci .
+          docker run --rm bloodtest:ci doctor
+          docker run --rm --entrypoint bash bloodtest:ci -c 'cd /tmp/warm && bloodtest list tests'

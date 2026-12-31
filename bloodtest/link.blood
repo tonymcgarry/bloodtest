@@ -21,14 +21,23 @@ const WORKER_MARK: str = "@@BLOODTEST@@"
 /// reading it from standard input. Only the first test that needs a browser pays for one.
 fn Link.connect(mut l: Link) needs { Access } fails { Fault } {
     if l.conn is .Some(_) { return }
-    let url = try {
-        std.sys.Stdio.write_out("${WORKER_MARK}{\"kind\":\"browser\"}\n")?
-        let read = std.bytes.Bytes.new()
-        while !(read.to_str() ?? "").contains("\n") {
-            if std.sys.Stdio.read_in(mut read)? == 0 { break }
-        }
-        (read.to_str() ?? "").trim()
-    } catch { std.sys.IoError { kind, .. } => "the runner could not be asked for a browser: ${kind}" }
+    let url = try { ask_runner("{\"kind\":\"browser\"}")? } catch { std.sys.IoError { kind, .. } => "the runner could not be asked for a browser: ${kind}" }
+    l.connect_to(url)?
+}
+
+/// Asks the runner something on standard output and waits for its one line of answer on standard input.
+fn ask_runner(line: str) -> str needs { Access } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${WORKER_MARK}${line}\n")?
+    let read = std.bytes.Bytes.new()
+    while !(read.to_str() ?? "").contains("\n") {
+        if std.sys.Stdio.read_in(mut read)? == 0 { break }
+    }
+    (read.to_str() ?? "").trim()
+}
+
+/// Connects to a browser by its DevTools WebSocket address.
+fn Link.connect_to(mut l: Link, url: str) needs { Access } fails { Fault } {
+    if l.conn is .Some(_) { return }
     if !url.starts_with("ws") { fail Fault.new(if url.is_empty() { "there is no browser to connect to" } else { url }) }
     let client = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE_BYTES, max_message_bytes: MAX_MESSAGE_BYTES }
     let conn = try { http.WsConn.connect(url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true, client })? } catch {

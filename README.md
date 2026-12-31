@@ -2,7 +2,15 @@
 
 A browser and API test runner written in [Blood](https://github.com/anomalyco/blood). A suite compiles to one program, which starts the browser, runs the tests side by side and writes the report.
 
-It is early: version 0.1, on Blood 0.0.23. See [what it can't do yet](#not-there-yet).
+It is early: version 0.2, on Blood 0.0.28, a language that is itself pre-alpha. See [what it can't do yet](#not-there-yet), the [changelog](CHANGELOG.md), and [what a version promises](COMPATIBILITY.md) when Blood changes. MIT licensed.
+
+| | |
+| --- | --- |
+| [Cookbook](docs/COOKBOOK.md) | How do I… with a piece to paste |
+| [Coming from Playwright or Cypress](docs/MIGRATING.md) | The two side by side |
+| [Guide](bloodtest/GUIDE.md) | Every call, and the Blood a test needs |
+| [CI](docs/CI.md) | GitHub Actions, GitLab, Jenkins, Azure DevOps, Docker, TestRail, Xray, Allure |
+| [Editor](docs/EDITOR.md) | Completion for `page.` and errors as you type |
 
 ## Set up
 
@@ -13,20 +21,27 @@ git clone https://github.com/tonymcgarry/bloodtest
 ```
 
 ```bash
-cd bloodtest && ./install-blood.sh
+cd bloodtest && ./install.sh
 ```
 
-That installs the version `workspace.blood` pins into `~/.blood`, and fetches the packages bloodtest is built on. Put it on your path:
+That installs the Blood version `workspace.blood` pins into `~/.blood`, and the `bloodtest` command with its library into `~/.bloodtest`. Put it on your path, and ask it what the machine has:
 
 ```bash
-export PATH="$HOME/.blood/bin:$PATH"
+export PATH="$HOME/.bloodtest/bin:$PATH"
+bloodtest doctor
 ```
 
-You also need a browser: any Chromium or Chrome, or [Blood Browser](https://bloodbrowser.context.dev/), which is faster.
+You also need a browser: any Chromium, Chrome or Edge, which `bloodtest` finds by itself, or [Blood Browser](https://bloodbrowser.context.dev/), which is faster.
+
+On Windows and on Intel Macs, use the [Docker image](docs/CI.md#docker): Blood's Windows support is experimental.
 
 ## Write tests in your own project
 
-Keep the tests beside your code, in a folder with a file for each part of the system, and nothing else to set up:
+```bash
+bloodtest init tests
+```
+
+makes the folder with one example in it. Keep the tests beside your code, with a file for each part of the system:
 
 ```
 tests/
@@ -49,10 +64,22 @@ pub fn tests(mut t: bloodtest.Suite) needs { bloodtest.Access } {
 ```
 
 ```bash
-/path/to/bloodtest/bloodtest/run-suite.sh tests --browser /path/to/chromium --base-url http://localhost:3000
+bloodtest run tests --base-url http://localhost:3000
 ```
 
-The first run compiles for about ten seconds, the next for a second or two. `--check` before the folder compiles it and names its tests without running them, and `--only specs/payees.spec.blood` takes one file. The working example is [`test/suite`](test/suite), and [`GUIDE.md`](bloodtest/GUIDE.md) is all a person or a coding agent needs to write tests: the calls, the language, and what to do when something does not compile.
+The first run compiles for about ten seconds, the next for a second or two. The address and other options can live in `tests/bloodtest.json` instead.
+
+| Command | What it does |
+| --- | --- |
+| `bloodtest run [FOLDER]` | Compile and run. `--only specs/payees.spec.blood` takes one file |
+| `bloodtest list [FOLDER]` | Compile and name the tests, and run none |
+| `bloodtest watch [FOLDER]` | Run, and run again each time a file changes |
+| `bloodtest record FILE --at /login` | Do it in a browser, and have it written down as a test. Alt+click an element to expect its text |
+| `bloodtest pick [URL]` | Click an element and read the locator that finds it |
+| `bloodtest editor [FOLDER]` | Make the folder a workspace that Blood's language server understands |
+| `bloodtest init [FOLDER]`, `doctor`, `version` | |
+
+A compile error names the file and the line, and says what to do about it in a test writer's words; for a Playwright or Cypress call written from habit, it says what bloodtest has instead. The working example is [`test/suite`](test/suite), and [`GUIDE.md`](bloodtest/GUIDE.md) is all a person or a coding agent needs to write tests: the calls, the language, and what to do when something does not compile.
 
 ## Write a suite as a program
 
@@ -84,13 +111,7 @@ pub fn main() -> u8 {
 
 ## Run it
 
-```bash
-blood build suites.payees.main --dev -o payees
-```
-
-```bash
-./payees --browser /path/to/chromium --base-url http://localhost:3000
-```
+`bloodtest run` takes these options, and so does a suite built as a program (`blood build suites.payees.main --dev -o payees`, then `./payees --browser /path/to/chromium`).
 
 | Option | What it does |
 | --- | --- |
@@ -115,6 +136,15 @@ blood build suites.payees.main --dev -o payees
 | `--action-timeout MS` | How long an action waits for its element (10000) |
 | `--expect-timeout MS` | How long an expectation waits to hold (5000) |
 | `--width N`, `--height N` | The window (1280 by 720) |
+| `--tag smoke`, `--not-tag slow` | Run only, or leave out, tests with these `@tags` in their title or group |
+| `--retries N` | Run a failed test again. One that then passes is **flaky**, and the report says what differed |
+| `--quarantine PATH` | A JSON list of tests whose failure does not fail the run, each with a reason and an end date |
+| `--html PATH` | One HTML file with every test's timeline, step pictures, calls and failing locator |
+| `--junit PATH` | A JUnit XML report, for CI and test management |
+| `--allure DIR` | Allure results |
+| `--headed` | Show the browser's window |
+| `--debug` | Show the window, run one test at a time and wait at each step for Enter |
+| `--no-sandbox` | Start Chromium without its sandbox, as a container run as root needs. Also `BLOODTEST_NO_SANDBOX=1` |
 | `--report PATH` | Write a JSON report in Playwright's format |
 | `--shots DIR` | Write a screenshot of each failure |
 | `--evidence DIR` | Keep what every test did: pictures, and each call with its answer |
@@ -147,6 +177,10 @@ Run this once to learn which files each test uses. Repeat after editing the app.
 **Expect** with `expect_text`, `expect_exact_text`, `expect_match`, `expect_value`, `expect_attr`, `expect_count`, `expect_visible`, `expect_hidden`, `expect_enabled`, `expect_checked`, `expect_url` and `expect_no_errors`. Each waits until it holds. `count`, `texts`, `attrs` and `is_visible` answer at once.
 
 **Control the page** with `goto`, `reload`, `resize`, `js`, `wait_until`, `screenshot`, `answer_requests`, which replies in place of the network, `expect_download`, `set_files`, `expect_tab`, `use_tab` and `answer_dialogs`.
+
+**Work inside an iframe** with `page.in_frame(locator) { frame => … }`: frames of other sites and frames in frames too.
+
+**Give a suite structure** with `t.group`, `t.each(before, after)`, `t.before_all`, `t.after_all`, `page.step` and `page.soft`; make something once for the whole run with `page.once` and `page.sign_in_once`. The [cookbook](docs/COOKBOOK.md) shows each.
 
 **The first failure ends the test's work.** Later actions do nothing, so there is no error handling to write. A loop that waits on the page should also stop when `page.ok()` is false.
 
@@ -194,6 +228,18 @@ A small suite finishes in well under a second, browser start included; [Speed](#
 
 The runner starts with one test for each core and looks at the machine ten times a second. While processor and memory stand idle it runs more, up to eight for each core. When the machine is overloaded it eases off, to half the cores for a busy processor and to a single test when memory runs out. Easing off only delays the next test; one that is running finishes. On macOS the number stays at one for each core.
 
+## Reports
+
+`--html report.html` writes one file you can open, attach to a ticket or keep as a CI artifact. For each test it has a timeline, the steps with a picture of the page after each, every network and API call with its answer, and for a failure what was wanted and what was there. When a locator found nothing, it shows each part of the locator with how many elements were left after it, so you can see which part stopped matching. A flaky test shows both attempts and what differed between them.
+
+`--junit` and `--allure` write the same results for [CI systems and test management](docs/CI.md).
+
+## Flaky tests
+
+With `--retries 2` a failed test runs again, up to twice. One that then passes is reported as flaky and does not fail the run. bloodtest keeps both attempts and compares them: the first step that went differently, a call that answered 503 in one run and 200 in the other or took far longer, a call made in only one of them, a page error. The reasons are in the summary, in every report, and in `bloodtest.flaky` of the JSON.
+
+`--quarantine quarantine.json` names tests that are known to fail, each with a reason and a date. They run and are reported, but do not fail the run until the date has passed.
+
 ## Evidence
 
 With `--evidence DIR` every test, passed or failed, leaves a folder: a picture after each step that can change the page, and `evidence.json` with the steps and each API call, page request, query and program with its answer. When a picture comparison fails, it also has the picture that was wanted and the differences in red. A picture takes 2 to 7 ms on four cores.
@@ -214,33 +260,34 @@ Compiling comes first and isn't in these times. Your own site's response time wi
 
 ## Not there yet
 
-- The insides of an `<iframe>`, and video of a test. It keeps pictures of its steps instead.
-- Firefox and Safari.
-- HTTPS calls with `page.request`. Blood's TLS isn't meant for production yet, so they are refused unless `BLOODTEST_RELAY` names a relay on your machine: it gets each call with the real address in `x-bloodtest-url`, and sends back the answer. Pages themselves load over HTTPS as usual.
+- **Firefox and Safari.** bloodtest drives the browser over the Chrome DevTools Protocol, so it runs Chromium, Chrome, Edge and Blood Browser. Firefox and Safari need a second driver that speaks WebDriver BiDi; none of it is written.
+- **Windows** without WSL or Docker.
+- **Video** of a test. It keeps a picture of each step instead.
+- **Hooks declared once for a whole file.** Tests go inside the hook's braces, because Blood does not let a suite keep a function for later.
+- **Watch mode that runs only what a change affects.** `bloodtest watch` runs the folder again; `--regression` selects by Git changes.
+- Recording inside iframes, and of drags and uploads.
 - Clicking an SVG line whose stroke is transparent, in Blood Browser 0.1.6. Chromium does it.
 
-Chromium is started with `--no-sandbox`, so point suites only at sites you trust.
+HTTPS calls from `page.request` use Blood's built-in AWS-LC TLS 1.3 (`tls.awslc`) directly, with no relay. Older TLS 1.2-only hosts still need a relay named with `BLOODTEST_RELAY`. Pages load over HTTPS as usual.
 
-## Roadmap
-
-None of this is built yet. In the order planned:
-
-1. **Watch mode** that reruns only the tests a change affects, aiming for under a second.
-2. **Suggested fixes** when an element can no longer be found.
-3. **Reasons for flaky tests**: what differed between the run that passed and the one that failed.
-4. **Tests from a recorded session**, written as a suite you can edit.
+Chromium keeps its sandbox. Where it cannot have one, as in a container run as root, `--no-sandbox` or `BLOODTEST_NO_SANDBOX=1` starts it without: point such a run only at sites you trust.
 
 ## Work on bloodtest
 
 ```bash
+./install.sh --here      # builds bin/bloodtest in the checkout
 blood check && blood test
 ```
 
 ```bash
 node test/selftest.mjs /path/to/chromium
+node test/structure.mjs /path/to/chromium
+node test/authoring.mjs /path/to/chromium
 ```
 
-The second needs Node 20 or newer. It runs `suites/selftest.blood`, `suites/tour.blood` and the folder `test/suite` in each browser you name and checks the report, including the tests that are meant to fail.
+These need Node 20 or newer. The first runs `suites/selftest.blood`, `suites/tour.blood` and the folder `test/suite` in each browser you name and checks the report, including the tests that are meant to fail. The second does the same for groups, hooks, frames, retries, quarantine and the HTML, JUnit and Allure reports; the third for recording, picking and stepping. The page of the HTML report is [`tools/viewer.html`](tools/viewer.html); after changing it, `python3 tools/make-viewer.py`.
+
+[RELEASING.md](RELEASING.md) says how a version is made.
 
 The [visual outcome tests](VISUAL.md) and [regression tests](REGRESSION.md) run offline by default.
 

@@ -250,6 +250,7 @@ const ENGINE: str = r#"(() => {
     if (all.length > 1) return { why: `it matches ${all.length} elements: ${all.slice(0, 3).map(say).join(", ")}` };
     const el = all[0];
     if (!el) return { why: "no element matches" };
+    if (s.op === "frame") return el.tagName === "IFRAME" || el.tagName === "FRAME" ? { v: true } : { why: "it is not a frame" };
     if (s.op === "visible") return shown(el) ? { v: true, got: "visible" } : { why: "it is not visible", got: "hidden" };
     if (s.op === "read") return { v: read(el, s.what, s.key) };
     if (s.op === "expect") {
@@ -328,6 +329,18 @@ const ENGINE: str = r#"(() => {
     for (const [el, style] of coveredNow.splice(0).reverse()) { if (style === null) { el.setAttribute("style", ""); el.removeAttribute("style"); } else el.setAttribute("style", style); }
     return "";
   };
+  /** How far a locator gets: each of its steps with how many elements are left after it. */
+  const trail = (s) => {
+    if (!Array.isArray(s.at)) return undefined;
+    const out = [];
+    let scopes = [document];
+    for (const one of s.at) {
+      try { scopes = step(scopes, one); } catch { break; }
+      out.push({ step: one.said ?? one.kind, found: scopes.length });
+    }
+    return out;
+  };
+  const one = (steps) => find(steps, [document])[0] ?? null;
   const run = async (s) => {
     const end = performance.now() + s.ms;
     let last = { why: "it was not tried" };
@@ -335,9 +348,9 @@ const ENGINE: str = r#"(() => {
       try { last = await attempt(s); } catch (e) { return JSON.stringify({ error: String(e?.message ?? e) }); }
       if ("v" in last) return JSON.stringify({ v: last.v ?? "", got: last.got });
       const left = end - performance.now();
-      if (left <= 0) return JSON.stringify({ wait: last.why, got: last.got });
+      if (left <= 0) return JSON.stringify({ wait: last.why, got: last.got, trail: trail(s) });
       await wait(Math.min(pause, left));
     }
   };
-  Object.defineProperty(globalThis, "__bloodtest", { value: { run, missedFor, pressed, bring, cover, uncover, shown, ariaHidden, roleOf, nameOf, words, where, top, within, whole, frame, network }, enumerable: false });
+  Object.defineProperty(globalThis, "__bloodtest", { value: { run, one, find, missedFor, pressed, bring, cover, uncover, shown, ariaHidden, roleOf, nameOf, words, where, top, within, whole, frame, network }, enumerable: false });
 })()"#

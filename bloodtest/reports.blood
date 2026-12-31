@@ -1,0 +1,254 @@
+/// Reports for people and for other tools, beside the JSON one: a single HTML file that shows every test's steps,
+/// pictures and calls, JUnit XML for CI servers and test management, and results for Allure.
+namespace bloodtest
+
+/// One attempt of a test, as the JSON report holds it, with what the test left behind.
+struct Attempt { json: str, evidence: str, folder: str }
+
+/// Milliseconds since 1970, from the wall clock.
+fn epoch_ms() -> u64 needs { std.sys.Clock } {
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    if now.len() < 19 { return 0 }
+    let (year, month, day) = (digits(now, 0, 4), digits(now, 5, 7), digits(now, 8, 10))
+    // Days since 1970-01-01 of a date in the Gregorian calendar.
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * shifted + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146_097 + doe - 719_468
+    let part = if now.len() >= 23 && now[19..20] == "." { digits(now, 20, 23) } else { 0 }
+    ((days * 24 + digits(now, 11, 13)) * 60 + digits(now, 14, 16)) * 60_000 + digits(now, 17, 19) * 1_000 + part
+}
+
+fn digits(text: str, from: u64, to: u64) -> u64 { std.text.parse_u64(text[from..to]) ?? 0 }
+
+/// A text as XML holds it, in an attribute or between tags.
+fn xml(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == 38 { out.push("&amp;") } else if c == 60 { out.push("&lt;") } else if c == 62 { out.push("&gt;") } else if c == 34 { out.push("&quot;") } else if c == 10 { out.push("&#10;") } else if c < 32 && c != 9 { out.push(" ") } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+/// Seconds with three decimals, from milliseconds.
+fn seconds(ms: u64) -> str {
+    let part = ms % 1_000
+    "${ms / 1_000}.${if part < 10 { "00" } else if part < 100 { "0" } else { "" }}${part}"
+}
+
+/// The attempts of a test, the last one last.
+fn attempts_of(o: Outcome) -> Vec<Attempt> {
+    let all: Vec<str> = if o.first_result.is_empty() { [attempt_json(o, 0)] } else { json_items("[${o.first_result},${attempt_json(o, o.tries)}]") }
+    let out: Vec<Attempt> = []
+    for a in all {
+        let evidence = ""
+        for file in json_items(json_part(a, "attachments") ?? "[]") { if (json_text(file, "name") ?? "") == "evidence" { evidence = json_text(file, "path") ?? "" } }
+        let folder = if evidence.is_empty() { "" } else { evidence[0..evidence.rfind("/") ?? 0].clone() }
+        out.push(Attempt { json: a.clone(), evidence, folder })
+    }
+    out
+}
+
+/// The steps of a test as lines of text, those inside a step set in from it.
+fn steps_text(steps: Vec<str>, indent: str) -> str {
+    let out = ""
+    for s in steps {
+        let status = json_text(s, "status") ?? ""
+        out.push("${indent}${if status == "failed" { "✗" } else { "✓" }} ${json_text(s, "title") ?? ""} (${json_number(s, "durationMs")} ms)\n")
+        if json_text(s, "error") is .Some(why) { if status == "failed" { out.push("${indent}    ${why}\n") } }
+        out.push(steps_text(json_items(json_part(s, "steps") ?? "[]"), "${indent}  "))
+    }
+    out
+}
+
+/// Writes the reports that were asked for. One that cannot be written is a fault of the run.
+fn Run.write_reports(mut run: Run, stated: Vec<Stated>, ms: u64) needs { RunnerAccess } {
+    if run.options.junit is .Some(path) {
+        folders_for(path)
+        try { std.sys.write_text(path, junit_xml(stated, run.outcomes, run.faults, ms))? } catch { std.sys.IoError { .. } => run.faults.push("the JUnit report could not be written to ${path}") }
+    }
+    if run.options.allure is .Some(dir) {
+        try { write_allure(dir, stated, run.outcomes)? } catch { Fault { message, .. } => run.faults.push(message) }
+    }
+    if run.options.html is .Some(path) {
+        folders_for(path)
+        let report = report_json(stated, run.outcomes, run.faults, run.compared, ms)
+        try { std.sys.write_text(path, html_report(report, run.outcomes))? } catch { std.sys.IoError { .. } => run.faults.push("the HTML report could not be written to ${path}") }
+    }
+}
+
+/// The run as JUnit XML: a suite for each file, a failure for a test that failed, an error for one that ended without a
+/// verdict, and the earlier attempts of a flaky test as Maven Surefire writes them. A case id goes out as `test_key`
+/// and `test_id`, and its rules as `requirements`, which Xray and TestRail read.
+fn junit_xml(stated: Vec<Stated>, outcomes: Vec<Outcome>, faults: Vec<str>, ms: u64) -> str needs { std.sys.Clock } {
+    let files: Vec<str> = []
+    for t in stated { if t.picked && !files.contains(t.file) { files.push(t.file.clone()) } }
+    if files.len() == 0 { files.push("") }
+    let suites = ""
+    let (tests, failures, errors, skipped) = (0u64, 0u64, 0u64, 0u64)
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    for file in files {
+        let cases = ""
+        let (n, failed, broken, left, took) = (0u64, 0u64, 0u64, 0u64, 0u64)
+        for o in outcomes {
+            if file_of(stated, o.index) != file { continue }
+            n += 1
+            took += o.ms
+            let line = o.line.clone()
+            let class = if file.is_empty() { "bloodtest" } else { file.replace(".spec.blood", "").replace(".blood", "").replace("/", ".") }
+            let props = ""
+            let id = json_at(line, "case.id") ?? ""
+            if !id.is_empty() { props.push("<property name=\"test_key\" value=\"${xml(id)}\"/><property name=\"test_id\" value=\"${xml(id)}\"/>") }
+            let rules = texts_of(json_at(line, "case.rules"))
+            if rules.len() > 0 { props.push("<property name=\"requirements\" value=\"${xml(std.text.join(rules, ","))}\"/>") }
+            let tags = tags_of(o.title)
+            if tags.len() > 0 { props.push("<property name=\"tags\" value=\"${xml(std.text.join(tags, ","))}\"/>") }
+            let inside = if props.is_empty() { "" } else { "<properties>${props}</properties>" }
+            let attempts = attempts_of(o)
+            let last = attempts[attempts.len() - 1].json.clone()
+            let why = json_at(last, "error.message") ?? (json_text(line, "reason") ?? "")
+            let said = steps_text(json_items(json_part(last, "steps") ?? "[]"), "")
+            match o.status {
+                "failed" => {
+                    failed += 1
+                    let kind = if (json_text(last, "status") ?? "") == "timedOut" { "timedOut" } else { "failed" }
+                    let told = if why.is_empty() { "it was written to fail, and passed" } else { why.clone() }
+                    inside.push("<failure message=\"${xml(told)}\" type=\"${kind}\">${xml("${told}\n\n${said}")}</failure>")
+                }
+                "blocked" | "inconclusive" => { broken += 1; inside.push("<error message=\"${xml("${o.status}: ${why}")}\" type=\"${o.status}\">${xml(said)}</error>") }
+                "skipped" => { left += 1; inside.push("<skipped message=\"${xml(why)}\"/>") }
+                "quarantined" => { left += 1; inside.push("<skipped message=\"${xml("${o.note}; it failed: ${why}")}\"/>") }
+                _ => {}
+            }
+            if o.status == "passed" {
+                for i in 0..attempts.len() - 1 {
+                    let before = json_at(attempts[i].json, "error.message") ?? "it failed"
+                    inside.push("<flakyFailure message=\"${xml(before)}\" type=\"failed\">${xml("${before}\n\n${steps_text(json_items(json_part(attempts[i].json, "steps") ?? "[]"), "")}${std.text.join(o.differences, "\n")}")}</flakyFailure>")
+                }
+            }
+            let out = said.clone()
+            for a in attempts { if !a.evidence.is_empty() { out.push("[[ATTACHMENT|${a.evidence}]]\n") } }
+            let shot = json_text(line, "shot") ?? ""
+            if !shot.is_empty() { out.push("[[ATTACHMENT|${shot}]]\n") }
+            inside.push("<system-out>${xml(out)}</system-out>")
+            cases.push("<testcase name=\"${xml(o.title)}\" classname=\"${xml(class)}\" time=\"${seconds(o.ms)}\"${if file.is_empty() { "" } else { " file=\"${xml(file)}\"" }}>${inside}</testcase>\n")
+        }
+        tests += n
+        failures += failed
+        errors += broken
+        skipped += left
+        suites.push("<testsuite name=\"${xml(if file.is_empty() { "bloodtest" } else { file })}\" tests=\"${n}\" failures=\"${failed}\" errors=\"${broken}\" skipped=\"${left}\" time=\"${seconds(took)}\" timestamp=\"${xml(now)}\">\n${cases}</testsuite>\n")
+    }
+    if faults.len() > 0 {
+        // What went wrong with the run itself has no test to stand under.
+        let cases = ""
+        for f in faults { cases.push("<testcase name=\"${xml(brief(f))}\" classname=\"bloodtest.run\" time=\"0.000\"><error message=\"${xml(f)}\" type=\"run\">${xml(f)}</error></testcase>\n") }
+        tests += faults.len()
+        errors += faults.len()
+        suites.push("<testsuite name=\"the run\" tests=\"${faults.len()}\" failures=\"0\" errors=\"${faults.len()}\" skipped=\"0\" time=\"0.000\" timestamp=\"${xml(now)}\">\n${cases}</testsuite>\n")
+    }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"bloodtest\" tests=\"${tests}\" failures=\"${failures}\" errors=\"${errors}\" skipped=\"${skipped}\" time=\"${seconds(ms)}\">\n${suites}</testsuites>\n"
+}
+
+/// A name for a file of this run that no other has.
+fn fresh_name() -> str needs { std.sys.Random } { std.enc.hex_str(std.sys.Random.bytes(16) ?? []) }
+
+/// The steps of an attempt as Allure wants them. `from` is when the test began, in milliseconds since 1970.
+fn allure_steps(steps: Vec<str>, from: u64) -> str {
+    let out: Vec<str> = []
+    for s in steps {
+        let end = from + json_number(s, "at")
+        let took = json_number(s, "durationMs")
+        let status = if (json_text(s, "status") ?? "") == "failed" { "failed" } else { "passed" }
+        let details = match json_text(s, "error") { .Some(why) => ",\"statusDetails\":{\"message\":${quoted(why)}}", .None => "" }
+        out.push("{\"name\":${quoted(json_text(s, "title") ?? "")},\"status\":\"${status}\",\"stage\":\"finished\",\"start\":${if end > took { end - took } else { from }},\"stop\":${end}${details},\"steps\":[${allure_steps(json_items(json_part(s, "steps") ?? "[]"), from)}]}")
+    }
+    std.text.join(out, ",")
+}
+
+/// Writes a result file for each test into a folder that `allure generate` reads, with its pictures and calls beside it.
+fn write_allure(dir: str, stated: Vec<Stated>, outcomes: Vec<Outcome>) needs { RunnerAccess } fails { Fault } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => fail Fault.new("the Allure results could not be written to ${dir}") }
+    for o in outcomes {
+        let line = o.line.clone()
+        let attempts = attempts_of(o)
+        let last = attempts[attempts.len() - 1]
+        let file = file_of(stated, o.index)
+        let began = json_number(line, "startedAt")
+        let why = json_at(last.json, "error.message") ?? (json_text(line, "reason") ?? "")
+        let status = match o.status { "passed" => "passed", "failed" => "failed", "blocked" | "inconclusive" => "broken", _ => "skipped" }
+        let flaky = o.status == "passed" && attempts.len() > 1
+        let told = if o.note.is_empty() { why.clone() } else if why.is_empty() { o.note.clone() } else { "${o.note}: ${why}" }
+        let trace = std.text.join(o.differences, "\n")
+        let labels: Vec<str> = ["{\"name\":\"framework\",\"value\":\"bloodtest\"}", "{\"name\":\"language\",\"value\":\"blood\"}", "{\"name\":\"suite\",\"value\":${quoted(if file.is_empty() { "bloodtest" } else { file })}}"]
+        for tag in tags_of(o.title) { labels.push("{\"name\":\"tag\",\"value\":${quoted(tag)}}") }
+        let links: Vec<str> = []
+        let id = json_at(line, "case.id") ?? ""
+        if !id.is_empty() { links.push("{\"type\":\"tms\",\"name\":${quoted(id)},\"url\":\"\"}") }
+        for r in texts_of(json_at(line, "case.rules")) { links.push("{\"type\":\"issue\",\"name\":${quoted(r)},\"url\":\"\"}") }
+        let files: Vec<str> = []
+        if !last.evidence.is_empty() {
+            let kept = read_or_empty(last.evidence)
+            let pictures = json_items(json_part(kept, "pictures") ?? "[]")
+            let seen: Vec<str> = []
+            for pic in pictures {
+                let name = json_text(pic, "file") ?? ""
+                // The one a failure left, and the last one of a test that passed.
+                let wanted = (json_part(pic, "failed") ?? "") == "true" || name == (json_text(pictures[pictures.len() - 1], "file") ?? "")
+                if !wanted || seen.contains(name) { continue }
+                seen.push(name.clone())
+                let source = "${fresh_name()}-attachment.${if name.ends_with(".png") { "png" } else { "jpg" }}"
+                let copied = try { std.sys.Fs.write("${dir}/${source}", std.sys.Fs.read("${last.folder}/${name}")?)?; true } catch { std.sys.IoError { .. } => false }
+                if copied { files.push("{\"name\":${quoted(json_text(pic, "step") ?? "picture")},\"source\":\"${source}\",\"type\":\"${if name.ends_with(".png") { "image/png" } else { "image/jpeg" }}\"}") }
+            }
+            let source = "${fresh_name()}-attachment.json"
+            let copied = try { std.sys.write_text("${dir}/${source}", kept)?; true } catch { std.sys.IoError { .. } => false }
+            if copied { files.push("{\"name\":\"steps and calls\",\"source\":\"${source}\",\"type\":\"application/json\"}") }
+        }
+        let details = "{\"message\":${quoted(told)},\"trace\":${quoted(trace)},\"flaky\":${flaky}}"
+        let result = "{\"uuid\":\"${fresh_name()}\",\"historyId\":\"${seed_of("${file} ${o.title}")}\",\"name\":${quoted(o.title)},\"fullName\":${quoted("${file}#${o.title}")},\"status\":\"${status}\",\"statusDetails\":${details},\"stage\":\"finished\",\"start\":${began},\"stop\":${began + o.ms},\"labels\":[${std.text.join(labels, ",")}],\"links\":[${std.text.join(links, ",")}],\"steps\":[${allure_steps(json_items(json_part(last.json, "steps") ?? "[]"), began)}],\"attachments\":[${std.text.join(files, ",")}]}"
+        try { std.sys.write_text("${dir}/${fresh_name()}-result.json", result)? } catch { std.sys.IoError { .. } => fail Fault.new("the Allure results could not be written to ${dir}") }
+    }
+}
+
+/// A file as a `data:` address, empty when it cannot be read.
+fn data_address(path: str) -> str needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return "" }
+    "data:${if path.ends_with(".png") { "image/png" } else { "image/jpeg" }};base64,${std.enc.base64_str(bytes, std.enc.Base64.Standard)}"
+}
+
+/// The whole run as one HTML file: the JSON report, and for every attempt what it left behind. A test that did not
+/// pass keeps every picture; one that passed keeps its last, so the file stays small enough to send.
+fn html_report(report: str, outcomes: Vec<Outcome>) -> str needs { RunnerAccess } {
+    let all = (std.sys.Env.var("BLOODTEST_HTML_PICTURES") ?? "") == "all"
+    let tests: Vec<str> = []
+    for o in outcomes {
+        let attempts = attempts_of(o)
+        let tries: Vec<str> = []
+        for n in 0..attempts.len() {
+            let a = attempts[n]
+            let kept = if a.evidence.is_empty() { "" } else { read_or_empty(a.evidence) }
+            let pictures = json_items(json_part(kept, "pictures") ?? "[]")
+            let whole = all || o.status != "passed" || n + 1 < attempts.len()
+            let files: Vec<str> = []
+            let seen: Vec<str> = []
+            for i in 0..pictures.len() {
+                let name = json_text(pictures[i], "file") ?? ""
+                if (!whole && i + 1 < pictures.len()) || seen.contains(name) { continue }
+                seen.push(name.clone())
+                let data = data_address("${a.folder}/${name}")
+                if !data.is_empty() { files.push("${quoted(name)}:${quoted(data)}") }
+            }
+            let shot = ""
+            for file in json_items(json_part(a.json, "attachments") ?? "[]") { if (json_text(file, "name") ?? "") == "screenshot" { shot = data_address(json_text(file, "path") ?? "") } }
+            tries.push("{\"evidence\":${if kept.is_empty() { "null" } else { kept }},\"files\":{${std.text.join(files, ",")}},\"shot\":${quoted(shot)}}")
+        }
+        tests.push("{\"index\":${o.index},\"attempts\":[${std.text.join(tries, ",")}]}")
+    }
+    let data = "{\"made\":${quoted(std.time.format_rfc3339(std.sys.Clock.wall()))},\"report\":${report.trim()},\"tests\":[${std.text.join(tests, ",")}]}"
+    // Nothing in the data may end the element it is written into.
+    "${VIEWER_HEAD}${data.replace("</", "<\\/").replace("<!--", "<\\u0021--")}${VIEWER_TAIL}"
+}

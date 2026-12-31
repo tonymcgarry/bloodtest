@@ -1,6 +1,6 @@
 /**
  * Builds suites/selftest.blood and suites/tour.blood, serves what they test and checks what bloodtest reports: every test passes except
- * those titled "[fails]", which must fail and say why. Then it runs the folder of tests in test/suite with run-suite.sh.
+ * those titled "[fails]", which must fail and say why. Then it runs the folder of tests in test/suite with the bloodtest command (./install.sh --here builds it).
  *
  *   node test/selftest.mjs <browser> [<browser> …]
  *
@@ -123,7 +123,7 @@ try {
     check(await run(tour, browser, ["--evidence", evidence], env), 19, `tour, ${browser}`);
     assert.ok(readdirSync(evidence, { recursive: true }).some((name) => name.endsWith(".png")), "the evidence has no picture of the difference");
     const report = join(scratch, "folder.json"), folder = join(root, "test/suite");
-    await new Promise((done, fail) => spawn(join(root, "bloodtest/run-suite.sh"), [folder, "--browser", browser, "--base-url", url, "--report", report], { stdio: "ignore" }).on("error", fail).on("close", done));
+    await new Promise((done, fail) => spawn(join(root, "bin/bloodtest"), ["run", folder, "--browser", browser, "--base-url", url, "--report", report], { stdio: "ignore" }).on("error", fail).on("close", done));
     const files = JSON.parse(readFileSync(report, "utf8")).suites.map((suite) => [suite.file, suite.specs.map((spec) => spec.tests[0].results.at(-1).status)]);
     // Cancelling an order is not built, and its test says so.
     assert.deepEqual(files, [["specs/orders.spec.blood", ["passed", "failed"]], ["specs/payees.spec.blood", ["passed"]]]);

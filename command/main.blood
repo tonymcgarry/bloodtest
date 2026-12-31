@@ -1,0 +1,560 @@
+/// The `bloodtest` command: makes a folder of tests, compiles and runs it, runs it again when a file changes, records a
+/// test in a browser and picks locators. It is the one thing to install; what it compiles a suite with lies beside it.
+namespace command
+
+const VERSION: str = "0.2.0"
+
+const USAGE: str = "bloodtest ${VERSION}: tests of web pages and APIs, written in Blood
+
+  bloodtest init [FOLDER]              make a folder of tests with one example in it (FOLDER is tests when not given)
+  bloodtest run [FOLDER] [options]     compile the tests and run them
+  bloodtest list [FOLDER] [options]    compile the tests and name them; --json says more of each
+  bloodtest watch [FOLDER] [options]   run, and run again each time a file of the tests changes
+  bloodtest record FILE [--at URL]     do it in a browser by hand, and have it written down as a test in FILE
+  bloodtest pick [URL]                 click an element in a browser and read the locator that finds it
+  bloodtest editor [FOLDER]            make FOLDER a Blood workspace, so an editor completes and checks as you type
+  bloodtest doctor                     say what on this machine is ready and what is missing
+  bloodtest version
+
+FOLDER is the current folder when it holds specs/, and else tests/. A file bloodtest.json in it holds options
+that are not given on the command line, such as {\"base-url\": \"http://127.0.0.1:3000\", \"retries\": 1}.
+
+Options of run, list and watch, among others (bloodtest run --help names them all):
+  --only specs/orders.spec.blood   take this test file and leave the others out; may be repeated
+  --base-url URL                   where paths such as /orders start from
+  --browser PATH                   the browser to start; else CHROME, else a Chrome or Chromium found on the machine
+  --grep TEXT, --tag smoke         run some of the tests
+  --retries N                      run a failed test again; one that then passes is flaky, and the report says what differed
+  --html report.html               one file with every test's steps, pictures and calls
+  --junit junit.xml                for CI
+  --headed, --debug                show the window; with --debug, wait at each step for Enter
+"
+
+const EXAMPLE: str = "/// An example to start from. A test file has a namespace of its own and states its tests in `tests`.
+namespace example
+
+pub fn tests(mut t: bloodtest.Suite) needs { bloodtest.Access } {
+    t.test(\"the home page has a heading\") { page =>
+        page.goto(\"/\")
+        page.expect_visible(bloodtest.role(\"heading\", \"\").first())
+    }
+    t.test(\"the API answers\") { page =>
+        let reply = page.request(\"GET\", \"/\", \"\")
+        page.expect_status(reply, 200)
+    }
+}
+"
+
+/// A run could not start, and why.
+struct Stop { why: str }
+
+fn stop(why: str) -> Stop { Stop { why: why.clone() } }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let rest: Vec<str> = []
+        for i in 1..args.len() { rest.push(args[i].clone()) }
+        let verb = if args.len() > 0 { args[0].clone() } else { "help" }
+        let done: Result<u8, Stop> = try {
+            .Ok(match verb {
+                "init" => init(rest)?
+                "run" | "test" => run(rest, [])?
+                "list" | "check" => run(rest, ["--list"])?
+                "watch" => watch(rest)?
+                "record" => record(rest)?
+                "pick" => pick(rest)?
+                "editor" => editor(rest)?
+                "doctor" => doctor()
+                "version" | "--version" | "-V" => { say("bloodtest ${VERSION}"); 0 }
+                "help" | "--help" | "-h" => { say(USAGE); 0 }
+                _ => fail stop("there is no bloodtest ${verb}; bloodtest help shows what there is")
+            })
+        } catch { s => .Err(s) }
+        match done {
+            .Ok(code) => code
+            .Err(s) => { std.sys.Stdio.eprintln("bloodtest: ${s.why}"); 2 }
+        }
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("${line}\n")? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { _ => false } }
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind is .Dir } catch { _ => false } }
+
+fn read(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text(path)? } catch { _ => "" } }
+
+fn parent(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() < 2 { return "." }
+    let out = ""
+    for i in 0..parts.len() - 1 {
+        if i > 0 { out.push("/") }
+        out.push(parts[i])
+    }
+    if out.is_empty() { "/" } else { out }
+}
+
+/// The path from the top of the file system.
+fn whole(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.resolve(path)? } catch { _ => path.clone() } }
+
+/// Where bloodtest's library lies: beside the command, or where BLOODTEST_HOME says.
+fn home() -> str needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    let tried: Vec<str> = []
+    if std.sys.Env.var_non_empty("BLOODTEST_HOME") is .Some(given) { tried.push(given.clone()) }
+    let named = match std.os.argv0_bytes() { .Some(bytes) => bytes.to_str() ?? "bloodtest", .None => "bloodtest" }
+    let program = if named.contains("/") { named } else { std.sys.which(named, .BinaryOnly) ?? named }
+    let bin = parent(whole(program))
+    tried.push(parent(bin))
+    tried.push(bin)
+    for at in tried {
+        if exists("${at}/bloodtest/package.blood") && exists("${at}/workspace.blood") { return whole(at) }
+    }
+    fail stop("bloodtest's library was not found beside the command; set BLOODTEST_HOME to the folder that holds bloodtest/ and workspace.blood")
+}
+
+/// The compiler the library is pinned to, and the pin.
+fn compiler(home: str) -> (str, str) needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    let pin = ""
+    for line in std.text.lines(read("${home}/workspace.blood")) {
+        let said = line.trim()
+        if said.starts_with("toolchain:") { pin = said["toolchain:".len()..].trim().replace("\"", "") }
+    }
+    let user = std.sys.home_dir() ?? ""
+    for at in ["${user}/.blood/toolchains/v${pin}/blood", "${user}/.blood/bin/blood"] {
+        if exists(at) { return (at.clone(), pin) }
+    }
+    match std.sys.which("blood", .BinaryOnly) {
+        .Some(at) => (at.clone(), pin)
+        .None => fail stop("Blood is not installed. Install it with ${home}/install-blood.sh, which takes version ${pin}")
+    }
+}
+
+/// The folder of tests a command means, and its other arguments.
+fn folder_of(rest: Vec<str>) -> (str, Vec<str>) needs { std.sys.Fs } fails { Stop } {
+    let others: Vec<str> = []
+    let given = ""
+    for i in 0..rest.len() {
+        if i == 0 && !rest[i].starts_with("-") { given = rest[i].clone() } else { others.push(rest[i].clone()) }
+    }
+    if given.is_empty() { given = if is_dir("specs") { "." } else if is_dir("tests") { "tests" } else { fail stop("there is no specs/ here and no tests/; say which folder holds the tests, or make one with bloodtest init") } }
+    if !is_dir(given) { fail stop("there is no folder ${given}") }
+    (whole(given), others)
+}
+
+/// A name for a folder that no other folder has, to keep what was compiled for it under.
+fn key_of(text: str) -> str {
+    let sum: u64 = 7
+    let name = ""
+    for b in std.bytes.of_str(text) {
+        sum = (sum * 131 + b.to_u64()) % 1_000_000_007
+        let plain = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+        name.push(if plain { std.text.from_utf8_lossy([b]) } else { "_" })
+    }
+    let tail = if name.len() > 40 { name[name.len() - 40..].clone() } else { name }
+    "${tail}-${sum}"
+}
+
+/// The place where what is compiled is kept, so the next run takes a second or two.
+fn work_place(home: str, folder: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    let cache = std.sys.cache_dir() ?? std.sys.temp_dir()
+    let at = "${cache}/bloodtest/${key_of("${home}\n${folder}")}"
+    try { std.sys.Fs.make_dir_all(at)? } catch { _ => fail stop("${at} cannot be made") }
+    at
+}
+
+fn copy(from: str, to: str) needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.write(to, std.sys.Fs.read(from)?)? } catch { _ => fail stop("${from} could not be copied to ${to}") }
+}
+
+/// The .blood files under a folder, by their paths from it, in order. Hidden folders and node_modules are left out.
+fn sources(folder: str, under: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let here = if under.is_empty() { folder.clone() } else { "${folder}/${under}" }
+    let names: Vec<str> = []
+    let entries = try { std.sys.Fs.list(here)? } catch { _ => return }
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for name in names {
+        if name.starts_with(".") || name == "node_modules" { continue }
+        let path = if under.is_empty() { name.clone() } else { "${under}/${name}" }
+        if is_dir("${folder}/${path}") { sources(folder, path, mut out) } else if name.ends_with(".blood") && !name.ends_with("_tests.blood") { out.push(path) }
+    }
+}
+
+/// One run at a time for each folder: the compiler refuses a second on the same store.
+fn take_turn(work: str) needs { std.sys.Fs, std.sys.Clock } fails { Stop } {
+    let busy = "${work}/busy"
+    for _i in 0..1_200 {
+        let mine = try { std.sys.Fs.create_dir_mode(busy, 448)?; true } catch { _ => false }
+        if mine { return }
+        // A run that was killed leaves its mark behind: one older than ten minutes is nobody's.
+        let age = try { std.sys.Clock.wall().ns - std.sys.Fs.stat(busy)?.modified.ns } catch { _ => 0 }
+        if age > 600_000_000_000 { try { std.sys.Fs.remove_tree(busy)? } catch { _ => {} } }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail stop("another run of this folder does not end; if there is none, remove ${busy}")
+}
+
+fn give_turn(work: str) needs { std.sys.Fs } { try { std.sys.Fs.remove_tree("${work}/busy")? } catch { _ => {} } }
+
+/// Writes the tree the compiler is given: the library, and the folder's files as the package `suite` with a `main`
+/// that runs the tests of each file. Gives the files of the folder that were taken.
+fn lay_out(home: str, folder: str, work: str, only: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+    let tree = "${work}/tree"
+    try {
+        if std.sys.Fs.exists(tree)? { std.sys.Fs.remove_tree(tree)? }
+        std.sys.Fs.make_dir_all("${tree}/suite")?
+        std.sys.Fs.make_dir_all("${tree}/bloodtest")?
+    } catch { _ => fail stop("${tree} cannot be made") }
+    let workspace = ""
+    for line in std.text.lines(read("${home}/workspace.blood")) {
+        workspace.push(if line.trim().starts_with("members:") { "    members: [\"bloodtest\", \"suite\"]" } else { line.clone() })
+        workspace.push("\n")
+    }
+    let made = try { std.sys.write_text("${tree}/workspace.blood", workspace)?; std.sys.write_text("${tree}/suite/package.blood", "Package {\n    name: \"suite\"\n    version: \"0.1.0\"\n    deps: [\n        Dep { name: \"bloodtest\", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }\n        Dep { name: \"tls.awslc\", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }\n    ]\n}\n")?; true } catch { _ => false }
+    if !made { fail stop("${tree} cannot be written") }
+    copy("${home}/package.lock", "${tree}/package.lock")?
+    let library: Vec<str> = []
+    sources("${home}/bloodtest", "", mut library)
+    for file in library { copy("${home}/bloodtest/${file}", "${tree}/bloodtest/${file}")? }
+
+    let files: Vec<str> = []
+    if !folder.is_empty() { sources(folder, "", mut files) }
+    let calls = ""
+    let spaces: Vec<str> = ["suite", "support"]
+    let taken: Vec<str> = []
+    for file in files {
+        if file == "main.blood" || file == "package.blood" || file == "workspace.blood" { continue }
+        if file.ends_with(".spec.blood") {
+            if only.len() > 0 && !only.any({ one => one == file || one == "./${file}" || one == "${folder}/${file}" }) { continue }
+            let text = read("${folder}/${file}")
+            let space = ""
+            let states = false
+            for line in std.text.lines(text) {
+                if space.is_empty() && line.starts_with("namespace ") { space = line["namespace ".len()..].trim().replace(";", "") }
+                if line.starts_with("pub fn tests(mut ") && line.contains(": bloodtest.Suite)") { states = true }
+            }
+            if space.is_empty() { fail stop("${file} names no namespace: its first line of code is, for one, namespace orders") }
+            if !states { fail stop("${file} has no \"pub fn tests(mut t: bloodtest.Suite) needs { bloodtest.Access }\" to state its tests in") }
+            if spaces.any({ one => one == space }) { fail stop("${file} has the namespace ${space}, which another file has or bloodtest keeps: every test file needs its own") }
+            spaces.push(space.clone())
+            calls.push("            t.in_file(\"${file}\")\n            ${space}.tests(mut t)\n")
+        }
+        try { std.sys.Fs.make_dir_all(parent("${tree}/suite/${file}"))? } catch { _ => fail stop("${tree} cannot be written") }
+        copy("${folder}/${file}", "${tree}/suite/${file}")?
+        taken.push(file.clone())
+    }
+    if calls.is_empty() && !folder.is_empty() {
+        fail stop(if only.len() > 0 { "--only names no test file of ${folder}" } else { "there are no test files (specs/<name>.spec.blood) in ${folder}; bloodtest init makes one" })
+    }
+    let body = if calls.is_empty() { "        bloodtest.run() { _t => }\n" } else { "        bloodtest.run() { t =>\n${calls}        }\n" }
+    let main = "/// Runs the tests of these files.\nnamespace suite\n\npub fn main() -> u8 {\n    provide { bloodtest.Host } {\n${body}    }\n}\n"
+    try { std.sys.write_text("${tree}/suite/main.blood", main)? } catch { _ => fail stop("${tree} cannot be written") }
+    taken
+}
+
+/// Runs a program to its end and gives its exit code with what it printed.
+fn output_of(program: str, args: Vec<str>, cwd: str) -> (u64, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .MergeStdout
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: false, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { kind, .. } => return (127, "${program} could not start: ${kind}") }
+    let out = try { child.close()? } catch { std.sys.IoError { kind, .. } => return (127, "${program} did not end: ${kind}") }
+    (code_of(out.status), out.stdout.clone())
+}
+
+fn code_of(exit: std.sys.Exit) -> u64 {
+    match exit { .Code { code } => code.to_u64(), .Signal { number } => 128 + number.to_u64(), _ => 255 }
+}
+
+/// Runs a program with the terminal as its own, and gives its exit code.
+fn hand_over(program: str, args: Vec<str>, cwd: str) -> u8 needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { kind, .. } => fail stop("${program} could not start: ${kind}") }
+    let exit = try { child.wait()? } catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    let code = code_of(exit)
+    if code > 255 { 255 } else { code.to_u8() }
+}
+
+/// Compiles the tree into a program. What the compiler says of a file is said of the file as it is in the folder,
+/// with what a test writer would do about it.
+fn build(home: str, work: str, taken: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let (blood, pin) = compiler(home)?
+    let program = "${work}/program"
+    let args: Vec<str> = ["BLOOD_TOOLCHAIN=${pin}", blood.clone(), "--db", "${work}/store", "build", "suite.main", "--dev", "-o", program.clone()]
+    let (code, said) = output_of("/usr/bin/env", args, "${work}/tree")
+    if code != 0 && said.contains("blood pkg fetch") {
+        // The first compile on a machine lacks the packages the library is built on; they come from Blood's own repository, by digest.
+        std.sys.Stdio.eprintln("bloodtest: fetching the packages bloodtest is built on, once")
+        let (fetched, why) = output_of("/usr/bin/env", ["BLOOD_TOOLCHAIN=${pin}", blood.clone(), "pkg", "fetch"], "${work}/tree")
+        if fetched != 0 { fail stop("the packages could not be fetched:\n${why}") }
+        let again = output_of("/usr/bin/env", args, "${work}/tree")
+        code = again.0
+        said = again.1.clone()
+    }
+    if code != 0 {
+        let told = said.clone()
+        for file in taken { told = told.replace("suite/${file}", file) }
+        std.sys.Stdio.eprintln(told.trim())
+        let hints = advice(told)
+        if !hints.is_empty() { std.sys.Stdio.eprintln("\nbloodtest: what to do about it\n${hints}") }
+        fail stop("the tests did not compile")
+    }
+    program
+}
+
+fn has(given: Vec<str>, name: str) -> bool { given.any({ a => a == "--${name}" || a.starts_with("--${name}=") }) }
+
+/// The options given, with what the folder and the machine add: the folder's bloodtest.json, and a browser.
+fn with_defaults(folder: str, given: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out = given.clone()
+    let config = ""
+    if !has(given, "config") && !folder.is_empty() && exists("${folder}/bloodtest.json") {
+        out.push("--config")
+        out.push("${folder}/bloodtest.json")
+        config = read("${folder}/bloodtest.json")
+    }
+    if !has(given, "browser") && !has(given, "ws") && !config.contains("\"browser\"") {
+        if browser() is .Some(found) {
+            out.push("--browser")
+            out.push(found.clone())
+        }
+    }
+    out
+}
+
+/// A browser of the machine: what CHROME names, or the first Chrome or Chromium where one is usually installed.
+fn browser() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("CHROME") is .Some(named) { return .Some(named.clone()) }
+    let user = std.sys.home_dir() ?? ""
+    let places: Vec<str> = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/snap/bin/chromium", "/usr/bin/microsoft-edge",
+    ]
+    for at in places { if exists(at) { return .Some(at.clone()) } }
+    for name in ["google-chrome", "chromium", "chromium-browser", "chrome"] {
+        if std.sys.which(name, .BinaryOnly) is .Some(at) { return .Some(at.clone()) }
+    }
+    // What Playwright downloaded, if it is on the machine: the newest.
+    for cache in ["${user}/Library/Caches/ms-playwright", "${user}/.cache/ms-playwright"] {
+        let names: Vec<str> = []
+        let entries = try { std.sys.Fs.list(cache)? } catch { _ => continue }
+        for e in entries { if e.name.starts_with("chromium") { names.push(e.name.clone()) } }
+        names.sort()
+        for i in 0..names.len() {
+            let name = names[names.len() - 1 - i].clone()
+            for inside in ["chrome-headless-shell-mac-arm64/chrome-headless-shell", "chrome-headless-shell-mac-x64/chrome-headless-shell", "chrome-headless-shell-linux64/chrome-headless-shell", "chrome-headless-shell-linux/headless_shell", "chrome-linux64/chrome", "chrome-linux/chrome", "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing", "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"] {
+                if exists("${cache}/${name}/${inside}") { return .Some("${cache}/${name}/${inside}") }
+            }
+        }
+    }
+    .None
+}
+
+/// Takes `--only FILE` out of the arguments, wherever it is.
+fn only_of(mut args: Vec<str>) -> Vec<str> fails { Stop } {
+    let only: Vec<str> = []
+    let others: Vec<str> = []
+    let i = 0
+    while i < args.len() {
+        if args[i] == "--only" {
+            if i + 1 >= args.len() { fail stop("--only needs a file, such as specs/orders.spec.blood") }
+            only.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if args[i].starts_with("--only=") { only.push(args[i]["--only=".len()..].clone()) } else { others.push(args[i].clone()) }
+        i += 1
+    }
+    args.clear()
+    for a in others { args.push(a.clone()) }
+    only
+}
+
+/// Compiles a folder's tests and gives the program. An empty folder gives a program with no tests, for the tools.
+fn program_for(folder: str, only: Vec<str>) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop } {
+    let home = home()?
+    let work = work_place(home, if folder.is_empty() { "tools" } else { folder.clone() })?
+    take_turn(work)?
+    let built: Result<str, Stop> = try { .Ok(build(home, work, lay_out(home, folder, work, only)?)?) } catch { s => .Err(s) }
+    give_turn(work)
+    match built { .Ok(program) => (program.clone(), home), .Err(s) => fail stop(s.why) }
+}
+
+/// The program with what it is started through: the helpers of the library are named to it by the environment.
+fn started(home: str, program: str, args: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.sys.Env.var_non_empty("BLOODTEST_REGRESSION_HELPER") is .None { out.push("BLOODTEST_REGRESSION_HELPER=${home}/tools/regression.mjs") }
+    if std.sys.Env.var_non_empty("BLOODTEST_VISION_HELPER") is .None { out.push("BLOODTEST_VISION_HELPER=${home}/tools/visual-outcome.mjs") }
+    out.push(program.clone())
+    for a in args { out.push(a.clone()) }
+    out
+}
+
+fn run(rest: Vec<str>, first: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop } {
+    let (folder, others) = folder_of(rest)?
+    let only = only_of(mut others)?
+    let (program, home) = program_for(folder, only)?
+    let args = first.clone()
+    for a in with_defaults(folder, others) { args.push(a.clone()) }
+    hand_over("/usr/bin/env", started(home, program, args), folder)?
+}
+
+/// When the newest of a folder's test files and its settings was written.
+fn newest(folder: str) -> i64 needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    sources(folder, "", mut files)
+    files.push("bloodtest.json")
+    let at: i64 = 0
+    let count: i64 = 0
+    for file in files {
+        let when = try { std.sys.Fs.stat("${folder}/${file}")?.modified.ns } catch { _ => continue }
+        count += 1
+        if when > at { at = when }
+    }
+    // A file that was taken away changes the folder too.
+    at + count
+}
+
+fn watch(rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop } {
+    let (folder, _others) = folder_of(rest)?
+    while true {
+        let seen = newest(folder)
+        let code = try { run(rest, [])? } catch { s => { std.sys.Stdio.eprintln("bloodtest: ${s.why}"); 2 } }
+        std.sys.Stdio.eprintln("\nbloodtest watch: ${if code == 0 { "passed" } else { "did not pass" }}; waiting for a file of ${folder} to change (Ctrl-C ends)")
+        while newest(folder) == seen { std.sys.Clock.sleep(std.time.millis(300)) }
+        // An editor writes a file in more than one step.
+        std.sys.Clock.sleep(std.time.millis(150))
+        std.sys.Stdio.eprintln("")
+    }
+    0
+}
+
+/// The tools that need a browser and no tests.
+fn tool(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop } {
+    let (program, home) = program_for("", [])?
+    let here = if is_dir("specs") { whole(".") } else if is_dir("tests/specs") { whole("tests") } else { "" }
+    let all = with_defaults(here, args)
+    if !all.any({ a => a == "--browser" }) { fail stop("no browser was found; name one with --browser, or set CHROME") }
+    hand_over("/usr/bin/env", started(home, program, all), ".")?
+}
+
+fn record(rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop } {
+    if rest.len() == 0 || rest[0].starts_with("-") { fail stop("say which file to write, as in: bloodtest record specs/sign_in.spec.blood --at /login") }
+    if !rest[0].ends_with(".spec.blood") { fail stop("a test file is named <name>.spec.blood, and ${rest[0]} is not") }
+    if exists(rest[0]) { fail stop("${rest[0]} is there already; a recording does not write over a file") }
+    let args: Vec<str> = ["--record", rest[0].clone()]
+    for i in 1..rest.len() { args.push(rest[i].clone()) }
+    tool(args)?
+}
+
+fn pick(rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop } {
+    let args: Vec<str> = ["--pick"]
+    for i in 0..rest.len() {
+        if i == 0 && !rest[i].starts_with("-") { args.push("--at") }
+        args.push(rest[i].clone())
+    }
+    tool(args)?
+}
+
+fn init(rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let folder = if rest.len() > 0 && !rest[0].starts_with("-") { rest[0].clone() } else { "tests" }
+    if exists("${folder}/specs") { fail stop("${folder}/specs is there already") }
+    let made = try {
+        std.sys.Fs.make_dir_all("${folder}/specs")?
+        std.sys.write_text("${folder}/specs/example.spec.blood", EXAMPLE)?
+        if !std.sys.Fs.exists("${folder}/bloodtest.json")? { std.sys.write_text("${folder}/bloodtest.json", "{\n  \"base-url\": \"http://127.0.0.1:3000\",\n  \"retries\": 0\n}\n")? }
+        true
+    } catch { _ => false }
+    if !made { fail stop("${folder} cannot be written") }
+    say("Made ${folder}/specs/example.spec.blood and ${folder}/bloodtest.json.\n\n  1. Put the address of what you test into ${folder}/bloodtest.json.\n  2. bloodtest run ${folder}\n  3. bloodtest record ${folder}/specs/first.spec.blood    to write a test by doing it in a browser\n\nThe guide to writing tests is bloodtest/GUIDE.md; the cookbook is docs/COOKBOOK.md.")
+    0
+}
+
+const EDITOR_MARK: str = "/// Written by `bloodtest editor`, and written again by it: change bloodtest.json, not this."
+
+/// Makes a folder of tests a Blood workspace of its own, with a copy of the library in .bloodtest/, so that Blood's
+/// language server, which an editor starts as `blood lsp`, knows `page` and what can be called on it.
+fn editor(rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    let (folder, _others) = folder_of(rest)?
+    let home = home()?
+    for name in ["workspace.blood", "package.blood"] {
+        let has = read("${folder}/${name}")
+        if !has.is_empty() && !has.starts_with(EDITOR_MARK) { fail stop("${folder}/${name} is yours, and bloodtest editor does not write over it") }
+    }
+    let library = "${folder}/.bloodtest/bloodtest"
+    try {
+        if std.sys.Fs.exists(library)? { std.sys.Fs.remove_tree(library)? }
+        std.sys.Fs.make_dir_all(library)?
+    } catch { _ => fail stop("${library} cannot be made") }
+    let files: Vec<str> = []
+    sources("${home}/bloodtest", "", mut files)
+    for file in files { copy("${home}/bloodtest/${file}", "${library}/${file}")? }
+    let workspace = "${EDITOR_MARK}\n"
+    for line in std.text.lines(read("${home}/workspace.blood")) {
+        if line.starts_with("///") { continue }
+        workspace.push(if line.trim().starts_with("members:") { "    members: [\".bloodtest/bloodtest\", \".\"]" } else { line.clone() })
+        workspace.push("\n")
+    }
+    let package = "${EDITOR_MARK}\nPackage {\n    name: \"suite\"\n    version: \"0.1.0\"\n    deps: [\n        Dep { name: \"bloodtest\", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }\n        Dep { name: \"tls.awslc\", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }\n    ]\n}\n"
+    let made = try { std.sys.write_text("${folder}/workspace.blood", workspace)?; std.sys.write_text("${folder}/package.blood", package)?; true } catch { _ => false }
+    if !made { fail stop("${folder} cannot be written") }
+    copy("${home}/package.lock", "${folder}/package.lock")?
+    say("${folder} is a Blood workspace now: open it in your editor, with Blood's extension or `blood lsp` as the language server.\n\n  Written: workspace.blood, package.blood, package.lock and .bloodtest/ (a copy of the library; keep it out of Git).\n  Run this again after you upgrade bloodtest. bloodtest run takes no notice of these files.\n  Editor setup, and snippets for the usual calls: docs/EDITOR.md")
+    0
+}
+
+/// What a version of a program says of itself, or nothing.
+fn version_of(program: str, arg: str) -> str needs { std.sys.Process } {
+    let (code, said) = output_of(program, [arg.clone()], ".")
+    if code != 0 { return "" }
+    let lines = std.text.lines(said.trim())
+    if lines.len() == 0 { "" } else { lines[0].clone() }
+}
+
+fn ok(name: str, said: str) needs { std.sys.Stdio } { say("  ✓ ${name}: ${said}") }
+
+fn bad(name: str, said: str) needs { std.sys.Stdio } { say("  ✗ ${name}: ${said}") }
+
+fn doctor() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let missing: u64 = 0
+    say("bloodtest ${VERSION}")
+    let lib: Result<str, Stop> = try { .Ok(home()?) } catch { s => .Err(s) }
+    match lib {
+        .Err(s) => { bad("library", s.why); missing += 1 }
+        .Ok(at) => {
+            ok("library", at)
+            let found: Result<(str, str), Stop> = try { .Ok(compiler(at)?) } catch { s => .Err(s) }
+            match found {
+                .Err(s) => { bad("Blood", s.why); missing += 1 }
+                .Ok((blood, pin)) => {
+                    if blood.contains("/toolchains/v${pin}/") { ok("Blood", "${pin} at ${blood}") } else { ok("Blood", "${blood}; version ${pin} is fetched into ~/.blood/toolchains/v${pin} when first used") }
+                }
+            }
+        }
+    }
+    let clang = version_of("clang", "--version")
+    if clang.is_empty() { bad("Clang", "not found; compiling tests needs Clang 16 or newer"); missing += 1 } else { ok("Clang", clang) }
+    match browser() {
+        .Some(at) => ok("browser", at)
+        .None => { bad("browser", "no Chrome or Chromium found; name one with --browser or CHROME (tests of an API alone need none)"); missing += 1 }
+    }
+    let node = version_of("node", "--version")
+    if node.is_empty() { say("  - Node: not found; only --regression and the visual checks use it") } else { ok("Node", "${node} (only --regression and the visual checks use it)") }
+    if missing == 0 { say("Everything a run needs is here."); 0 } else { say("${missing} missing."); 1 }
+}

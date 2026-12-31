@@ -1,0 +1,292 @@
+/// How a suite is laid out beyond a list of tests: groups, what runs around each test, what is made once for a whole
+/// run, tags, named steps and expectations that do not end the test.
+namespace bloodtest
+
+/// What separates a group's name from what is stated in it.
+const WITHIN: str = " › "
+
+/// How a worker is walking through the tests inside hooks: stating them as usual, looking for the next one to
+/// run, or running the one it found.
+const STATING: u64 = 0
+const CLAIMING: u64 = 1
+const RUNNING: u64 = 2
+
+/// The test a worker found inside hooks and is about to run, with the hooks it is in.
+struct Due { index: u64, title: str, case: Case, accepted: str, path: Vec<u64> }
+
+/// States the tests of a group. Their titles start with the group's name, and a tag in the name, such as `@smoke`, is
+/// a tag of every test in it.
+pub fn Suite.group(mut s: Suite, name: str, tests: (mut Suite) -> ()) needs { Access } {
+    s.groups.push(name.clone())
+    tests(mut s)
+    let _ = s.groups.pop() ?? ""
+}
+
+/// Runs `before` ahead of each test stated in `tests`, and `after` behind it, whether it passed or failed. Their steps
+/// are the test's own: a failure before it is the test's failure, and one after it is too, unless the test had one.
+///
+///     t.each({ page => page.goto("/payees") }, { page => support.clear(mut page) }) { t =>
+///         t.test("a payee is added") { page => … }
+///     }
+pub fn Suite.each(mut s: Suite, before: (mut Page) -> (), after: (mut Page) -> (), tests: (mut Suite) -> ()) needs { Access } { s.hooked("", before, after, tests) }
+
+/// Runs `before` ahead of each test stated in `tests`.
+pub fn Suite.before_each(mut s: Suite, before: (mut Page) -> (), tests: (mut Suite) -> ()) needs { Access } { s.hooked("", before, { _page => {} }, tests) }
+
+/// Runs `after` behind each test stated in `tests`, whether it passed or failed.
+pub fn Suite.after_each(mut s: Suite, after: (mut Page) -> (), tests: (mut Suite) -> ()) needs { Access } { s.hooked("", { _page => {} }, after, tests) }
+
+/// Runs `make` once in a run, before the first of `tests` that is picked: the worker that gets there first does it,
+/// and the others wait for it. When it fails, so does every test that waited for it. `what` names it, and is what
+/// the workers know it by.
+pub fn Suite.before_all(mut s: Suite, what: str, make: (mut Page) -> (), tests: (mut Suite) -> ()) needs { Access } { s.hooked(what, make, { _page => {} }, tests) }
+
+/// Runs once when every test of the run has ended, such as to clear away what `before_all` made. One that fails is a
+/// fault of the run.
+pub fn Suite.after_all(mut s: Suite, what: str, body: (mut Page) -> ()) needs { Access } {
+    s.teardowns += 1
+    if s.listing || !s.options.teardown { return }
+    let started = std.perf.now_ns()
+    s.page.begin(what, std.sys.Clock.now() + s.options.timeout * 1_000_000)
+    body(mut s.page)
+    let failed = match s.page.fault { .Some(f) => ",\"error\":${quoted(without(s.page.told(f), s.page.setup.secrets))}", .None => "" }
+    say_worker("{\"kind\":\"after-all\",\"title\":${quoted(what)},\"ms\":${(std.perf.now_ns() - started) / 1_000_000}${failed}}")
+    s.page.end()
+}
+
+/// Tests with something before and after each. A closure cannot be kept for later in Blood, so the tests are walked
+/// through more than once: to find the next one this worker is to run, and then to run it between its hooks.
+fn Suite.hooked(mut s: Suite, once: str, before: (mut Page) -> (), after: (mut Page) -> (), tests: (mut Suite) -> ()) needs { Access } {
+    s.serial += 1
+    let me = s.serial
+    if s.listing || s.options.teardown || s.mode == CLAIMING {
+        s.path.push(me)
+        tests(mut s)
+        let _ = s.path.pop() ?? 0
+        return
+    }
+    if s.mode == RUNNING {
+        // Hooks inside hooks: the ones around the test that is due run, the others only count their tests.
+        let around = s.due_path.contains(me)
+        if around { s.run_before(once, before) }
+        tests(mut s)
+        if around { s.run_after(after) }
+        return
+    }
+    let (seen, picked) = (s.seen, s.picked)
+    let end = (seen, picked, me)
+    while true {
+        s.seen = seen
+        s.picked = picked
+        s.serial = me
+        s.mode = CLAIMING
+        s.due = .None
+        s.path.push(me)
+        tests(mut s)
+        let _ = s.path.pop() ?? 0
+        end = (s.seen, s.picked, s.serial)
+        let due = match std.mem.replace(mut s.due, .None) { .Some(d) => d, .None => break }
+        let began = s.begin_test(due.index, due.title, due.case)
+        s.seen = seen
+        s.picked = picked
+        s.serial = me
+        s.mode = RUNNING
+        s.due_index = due.index
+        s.due_path = due.path.clone()
+        s.run_before(once, before)
+        tests(mut s)
+        s.page.settle_soft()
+        s.run_after(after)
+        s.mode = STATING
+        s.end_test(due.index, due.title, due.accepted, began)
+    }
+    s.mode = STATING
+    s.seen = end.0
+    s.picked = end.1
+    s.serial = end.2
+}
+
+fn Suite.run_before(mut s: Suite, once: str, before: (mut Page) -> ()) needs { Access } {
+    if once.is_empty() { before(mut s.page); return }
+    if s.page.claim_once(once) != MAKE_IT { return }
+    before(mut s.page)
+    s.page.made_once(once, "done")
+}
+
+/// What comes after a test runs though it failed, and leaves the test's own failure in place.
+fn Suite.run_after(mut s: Suite, after: (mut Page) -> ()) needs { Access } {
+    let fault = std.mem.replace(mut s.page.fault, .None)
+    let step = std.mem.take(mut s.page.failed_step)
+    after(mut s.page)
+    if fault is .Some(_) {
+        s.page.fault = fault
+        s.page.failed_step = step
+    }
+}
+
+/// A title with the groups it is stated in.
+fn Suite.titled(s: Suite, title: str) -> str {
+    if s.groups.len() == 0 { return title.clone() }
+    "${std.text.join(s.groups, WITHIN)}${WITHIN}${title}"
+}
+
+/// The tags of a title: its words that start with `@`, without the sign.
+fn tags_of(title: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in title.replace(WITHIN, " ").split(" ") {
+        if !word.starts_with("@") || word.len() < 2 { continue }
+        let tag = word[1..].trim().lower()
+        let end = tag.len()
+        while end > 0 && ",.;:)]".contains(tag[end - 1..end]) { end -= 1 }
+        if end > 0 && !out.contains(tag[0..end]) { out.push(tag[0..end].clone()) }
+    }
+    out
+}
+
+/// Whether a title has one of the tags that are asked for, and none of those that are left out. Tags are given with
+/// commas between them, with or without the `@`.
+fn tags_allow(title: str, wanted: str, unwanted: str) -> bool {
+    if wanted.is_empty() && unwanted.is_empty() { return true }
+    let has = tags_of(title)
+    let any = false
+    for one in wanted.split(",") { if has.contains(one.trim().replace("@", "").lower()) { any = true } }
+    for one in unwanted.split(",") { if has.contains(one.trim().replace("@", "").lower()) { return false } }
+    any || wanted.trim().is_empty()
+}
+
+/// Several steps under one name, as the report shows them: `page.step("pay by card") { p => … }`. It fails when one
+/// of them does.
+pub fn Page.step(mut p: Page, what: str, body: (mut Page) -> ()) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let before = std.mem.take(mut p.steps)
+    p.nested += 1
+    body(mut p)
+    p.nested -= 1
+    let inside = std.mem.replace(mut p.steps, before)
+    let ms = (std.perf.now_ns() - started) / 1_000_000
+    let failed = match p.fault { .Some(f) => ",\"status\":\"failed\",\"error\":${quoted(p.told(f))}", .None => ",\"status\":\"passed\"" }
+    let line = without("\"title\":${quoted(what)},\"durationMs\":${ms},\"at\":${p.record.at()}${failed}", p.setup.secrets)
+    if p.setup.live { say("{\"kind\":\"step\",\"testTitle\":${quoted(p.title)},\"category\":\"group\",${line}}") }
+    p.steps.push("{${line},\"steps\":[${std.text.join(inside, ",")}]}")
+}
+
+/// Expectations that do not end the test: `page.soft { p => p.expect_text(…) }`. What fails in here is written down and
+/// the test goes on, to find what else is wrong; it fails when it ends, with everything that was.
+pub fn Page.soft(mut p: Page, body: (mut Page) -> ()) needs { Access } {
+    if !p.ok() { return }
+    body(mut p)
+    if p.fault is .Some(f) {
+        p.softs.push(p.told(f))
+        p.fault = .None
+        p.failed_step = ""
+    }
+}
+
+/// Fails a test that ended well but for its soft expectations.
+fn Page.settle_soft(mut p: Page) needs { Access } {
+    if p.softs.len() == 0 || p.fault is .Some(_) { return }
+    let all = std.text.join(p.softs, "; ")
+    let softs = p.softs.len()
+    p.softs.clear()
+    let _ = p.settle<()>("${counted(softs, "soft expectation")} failed", std.perf.now_ns(), .Err(Fault.new("${counted(softs, "soft expectation")} failed: ${all}")))
+}
+
+/// What `claim_once` answers the worker that is to make the thing.
+const MAKE_IT: str = "\u{1}make"
+
+/// Something made once in a run and shared by every test that asks for it, whichever worker runs them: a signed-in
+/// session, a seeded account. The first test that asks makes it, and what its body gives is kept as text for the
+/// others, who wait for it.
+///
+///     let token = page.once("ada's token") { p => p.request("POST", "/api/session", body).field("token") }
+pub fn Page.once(mut p: Page, what: str, make: (mut Page) -> str) -> str needs { Access } {
+    let kept = p.claim_once(what)
+    if kept != MAKE_IT { return kept }
+    let value = make(mut p)
+    p.made_once(what, value)
+    value
+}
+
+/// Where what is made once is kept: beside the folders in which tests are claimed, so every pass of the run finds it.
+fn Page.once_path(p: Page, what: str) -> str { "${p.setup.claims}/../once-${seed_of(what)}" }
+
+/// What was made, or `MAKE_IT` for the one worker that is to make it. A test whose turn it is to wait fails when the
+/// making did.
+fn Page.claim_once(mut p: Page, what: str) -> str needs { Access } {
+    if !p.ok() { return "" }
+    let path = p.once_path(what)
+    let mine = try { std.sys.Fs.create_dir_mode("${path}.making", 448)?; true } catch { std.sys.IoError { .. } => false }
+    if mine { return MAKE_IT }
+    let started = std.perf.now_ns()
+    while true {
+        if std.sys.Fs.exists(path) ?? false {
+            p.note("use what was made once: ${what}", (std.perf.now_ns() - started) / 1_000_000, .None)
+            return read_or_empty(path)
+        }
+        if std.sys.Fs.exists("${path}.failed") ?? false {
+            let _ = p.settle<()>("use what was made once: ${what}", started, .Err(Fault.new("${what} could not be made: ${read_or_empty("${path}.failed")}")))
+            return ""
+        }
+        if std.sys.Clock.now() >= p.until {
+            let _ = p.settle<()>("use what was made once: ${what}", started, .Err(Fault.new("${what} was not made in the time the test had")))
+            return ""
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    ""
+}
+
+/// Leaves what was made for the others, or why it could not be.
+fn Page.made_once(mut p: Page, what: str, value: str) needs { Access } {
+    let path = p.once_path(what)
+    match p.fault {
+        .Some(f) => { let _ = put_whole("${path}.failed", p.told(f)) }
+        .None => { if !put_whole(path, value) { p.fail("${what} could not be kept for the other tests") } }
+    }
+}
+
+/// Signs in once in a run, however many tests ask: the first does it and the others use its cookies.
+pub fn Page.sign_in_once(mut p: Page, name: str, path: str, body: str) -> Person needs { Access } {
+    let cookies = p.once("${name} signed in at ${path}") { q => q.sign_in(name, path, body).cookies() }
+    person(name, [("Cookie", cookies)])
+}
+
+/// The cookies a person sends, as one header's value.
+pub fn Person.cookies(who: Person) -> str {
+    for h in who.headers { if h.0.lower() == "cookie" { return h.1.clone() } }
+    ""
+}
+
+/// What the browser holds for the person at the page: the cookies of every site, and what the page's own site keeps
+/// in local storage. Save it after signing in through the screen, and give it to `use_state` in other tests.
+pub fn Page.save_state(mut p: Page) -> str needs { Access } {
+    if !p.ok() { return "" }
+    let started = std.perf.now_ns()
+    let result: Result<str, Fault> = try {
+        p.open()?
+        let cookies = json_part(p.send_browser("Storage.getCookies", "{\"browserContextId\":${quoted(p.context)}}")?, "cookies") ?? "[]"
+        let stored = p.evaluate("JSON.stringify({origin:location.origin,items:Object.entries(localStorage)})", p.setup.timeout_ms)?
+        .Ok("{\"cookies\":${cookies},\"storage\":${if stored.is_empty() { "{}" } else { stored }}}")
+    } catch { f => .Err(f) }
+    p.settle<str>("save the browser's state", started, result) ?? ""
+}
+
+/// Starts the page with what `save_state` gave: the same cookies, and the same local storage on that site.
+pub fn Page.use_state(mut p: Page, state: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try {
+        p.open()?
+        let cookies = json_part(state, "cookies") ?? "[]"
+        if cookies != "[]" { let _ = p.send_browser("Storage.setCookies", "{\"cookies\":${cookies},\"browserContextId\":${quoted(p.context)}}")? }
+        let storage = json_part(state, "storage") ?? "{}"
+        if json_part(storage, "items") is .Some(items) {
+            let fill = "(()=>{const s=${storage};if(location.origin===s.origin)for(const [k,v] of s.items)try{if(localStorage.getItem(k)===null)localStorage.setItem(k,v)}catch{}})()"
+            let _ = p.send("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quoted(fill)}}", 5_000)?
+            let _ = items
+        }
+        .Ok(())
+    } catch { f => .Err(f) }
+    let _ = p.settle<()>("use a saved browser state", started, result)
+}

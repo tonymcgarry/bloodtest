@@ -1,12 +1,12 @@
 /// Calls to a system's own API from a test, beside the page.
 ///
-/// Blood's TLS is not yet meant for production, so a call never uses it: the program that starts a suite
-/// may name a relay on this machine (`BLOODTEST_RELAY`) that makes the call for it, and without one an
-/// HTTPS address is refused.
+/// HTTPS calls use Blood's `tls.awslc` TLS 1.3 backend directly, with system trust roots plus any extra PEM
+/// certificates named by `BLOODTEST_CA`. `BLOODTEST_RELAY` remains as an optional override (for example, to
+/// route through an HTTP proxy or reach a TLS 1.2-only host).
 namespace bloodtest
 
 /// What a call needs, and nothing more, so that many can be made at the same time.
-bundle Calling = { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+bundle Calling = { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup }
 
 /// What an API call answered. `kind` is its content type. A call that failed has status 0 and an empty body.
 pub struct Reply { pub status: u16, pub body: str, pub kind: str = "", headers: Vec<(str, str)> = [] }
@@ -38,9 +38,10 @@ fn Page.asked(mut p: Page, step: str, headers: Vec<(str, str)>, method: str, pat
     let started = std.perf.now_ns()
     let url = p.resource_address(path)
     let limit = p.setup.timeout_ms
-    let relay = relay_address()
+    let relay = relay_override()
     let result: Result<Reply, Fault> = try {
-        .Ok(exchange(relay, method, url, body, headers, limit)?)
+        let ca = extra_ca()?
+        .Ok(exchange(relay, ca, method, url, body, headers, limit)?)
     } catch { f => .Err(f) }
     if result is .Ok(reply) { p.saw_call(step, started, headers, method, url, body, reply) }
     p.settle<Reply>(step, started, result) ?? Reply { status: 0, body: "" }
@@ -55,13 +56,59 @@ fn Page.saw_call(mut p: Page, title: str, started: u64, headers: Vec<(str, str)>
     p.record.call("api", masked(title, secrets), (std.perf.now_ns() - started) / 1_000_000, request, answer)
 }
 
-/// The relay that makes calls for this run, empty when there is none.
-fn relay_address() -> str needs { Access } { std.sys.Env.var("BLOODTEST_RELAY") ?? "" }
+/// Optional relay address from `BLOODTEST_RELAY`, empty when unset.
+fn relay_override() -> str needs { std.sys.Env } { std.sys.Env.var("BLOODTEST_RELAY") ?? "" }
+
+/// Reads extra PEM certificates named by `BLOODTEST_CA`, or empty when unset.
+fn extra_ca() -> Vec<u8> needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    let path = std.sys.Env.var("BLOODTEST_CA") ?? ""
+    if path.is_empty() { return [] }
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail Fault.new("BLOODTEST_CA (${path}): ${kind}") }
+}
+
+/// Trust roots holding a merged snapshot of system anchors and `BLOODTEST_CA`.
+layer FixedRoots(roots: std.sys.RootSource): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        match roots {
+            .Pem { bytes } => .Pem { bytes: bytes.clone() }
+            .Der { certs, ca_only, denied } => .Der { certs: certs.clone(), ca_only, denied: denied.clone() }
+        }
+    }
+}
+
+/// Combines the OS trust store with PEM certificates from `BLOODTEST_CA`.
+fn merged_roots(ca_pem: Vec<u8>) -> std.sys.RootSource needs { std.sys.TlsRoots } fails { Fault } {
+    let extra = try { tls.TrustStore.from_pem(ca_pem.view_of())? } catch { e => fail Fault.new("BLOODTEST_CA is not valid PEM: ${e}") }
+    if extra.len() == 0 { fail Fault.new("BLOODTEST_CA contains no usable CA certificates") }
+    let sys = try { std.sys.TlsRoots.system_roots()? } catch { std.sys.IoError { kind, .. } => fail Fault.new("could not read system TLS roots: ${kind}") }
+    match sys {
+        .Pem { bytes } => {
+            let out = bytes.clone()
+            if !out.is_empty() && out.view_of()[out.len() - 1] != 0x0a { out.push_byte(0x0a) }
+            out.push_bytes(ca_pem.view_of())
+            .Pem { bytes: out }
+        }
+        .Der { certs, ca_only, denied } => {
+            let sys_store = try { tls.TrustStore.from_source(.Der { certs, ca_only, denied: [] })? } catch { e => fail Fault.new("could not parse system TLS roots: ${e}") }
+            let combined: Vec<Vec<u8>> = []
+            for a in sys_store.anchors() { combined.push(std.slice.to_vec(a.der.view_of())) }
+            for a in extra.anchors() { combined.push(std.slice.to_vec(a.der.view_of())) }
+            .Der { certs: combined, ca_only: false, denied }
+        }
+    }
+}
 
 /// Makes one call on a connection of its own.
-fn exchange(relay: str, method: str, url: str, body: str, headers: Vec<(str, str)>, limit_ms: u64) -> Reply needs { Calling } fails { Fault } {
-    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        send(relay, method, url, body, headers, limit_ms)?
+fn exchange(relay: str, ca: Vec<u8>, method: str, url: str, body: str, headers: Vec<(str, str)>, limit_ms: u64) -> Reply needs { Calling } fails { Fault } {
+    if !ca.is_empty() && relay.is_empty() && url.starts_with("https://") {
+        let roots = merged_roots(ca)?
+        provide { FixedRoots(roots), http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            send(relay, method, url, body, headers, limit_ms)?
+        }
+    } else {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            send(relay, method, url, body, headers, limit_ms)?
+        }
     }
 }
 
@@ -71,10 +118,13 @@ fn send(relay: str, method: str, url: str, body: str, headers: Vec<(str, str)>, 
         "GET" => .Get, "POST" => .Post, "PUT" => .Put, "PATCH" => .Patch, "DELETE" => .Delete, "HEAD" => .Head,
         _ => fail Fault.new("there is no request method ${method}")
     }
-    if relay.is_empty() && !url.starts_with("http://") { fail Fault.new("${method} ${url}: only http addresses can be called without a relay") }
+    if !url.starts_with("http://") && !url.starts_with("https://") { fail Fault.new("${method} ${url}: only http:// and https:// addresses are supported") }
     let to = if relay.is_empty() { url.clone() } else { relay.clone() }
     let sent = headers.clone()
-    if to != url { sent.push(("x-bloodtest-url", url.clone())) }
+    if to != url {
+        sent.push(("x-bloodtest-url", url.clone()))
+        sent.push(("x-bloodtest-timeout", "${limit_ms}"))
+    }
     let options = http.RequestOptions { headers: sent, timeout: .Some(http.ClientTimeout { total_ms: limit_ms }) }
     try {
         let request = http.ClientRequest.new(verb, to)

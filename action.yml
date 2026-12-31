@@ -1,0 +1,95 @@
+name: bloodtest
+description: Run browser and API tests written in Blood, with a JUnit and an HTML report
+branding:
+  icon: check-circle
+  color: red
+
+inputs:
+  folder:
+    description: The folder of tests (it holds specs/)
+    default: tests
+  base-url:
+    description: Where paths such as /orders start from. Empty takes it from the folder's bloodtest.json
+    default: ""
+  args:
+    description: Other options of bloodtest run, such as --tag smoke --retries 2 --shard 1/3
+    default: ""
+  report:
+    description: Folder for report.html, junit.xml and report.json
+    default: bloodtest-report
+  upload:
+    description: Upload the reports as an artifact of the run
+    default: "true"
+  artifact-name:
+    description: The artifact's name; give each shard its own
+    default: bloodtest-report
+  no-sandbox:
+    description: Start Chromium without its sandbox. GitHub's Ubuntu runners need it, since they do not let a browser make one
+    default: "true"
+
+outputs:
+  exit-code:
+    description: 0 when every test passed, 1 when one failed, 2 when the suite could not run
+    value: ${{ steps.run.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Cache Blood and what bloodtest compiled
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.blood
+          ~/.bloodtest
+          ~/.cache/blood
+          ~/.cache/bloodtest
+        key: bloodtest-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/workspace.blood', github.action_path), format('{0}/package.lock', github.action_path), format('{0}/bloodtest/**', github.action_path), format('{0}/command/**', github.action_path)) }}
+
+    - name: Install bloodtest
+      shell: bash
+      run: |
+        command -v clang >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld; }
+        [[ -x "$HOME/.bloodtest/bin/bloodtest" ]] || "$GITHUB_ACTION_PATH/install.sh"
+        echo "$HOME/.bloodtest/bin" >> "$GITHUB_PATH"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+    - name: Find a browser
+      shell: bash
+      run: |
+        if [[ -z "${CHROME:-}" ]]; then
+          for one in google-chrome google-chrome-stable chromium chromium-browser; do
+            if command -v "$one" >/dev/null; then echo "CHROME=$(command -v "$one")" >> "$GITHUB_ENV"; break; fi
+          done
+        fi
+        if [[ "${{ runner.os }}" == "macOS" && -z "${CHROME:-}" && -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
+          echo "CHROME=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" >> "$GITHUB_ENV"
+        fi
+
+    - name: Run the tests
+      id: run
+      shell: bash
+      env:
+        BLOODTEST_NO_SANDBOX: ${{ inputs.no-sandbox == 'true' && '1' || '0' }}
+        INPUT_FOLDER: ${{ inputs.folder }}
+        INPUT_BASE_URL: ${{ inputs.base-url }}
+        INPUT_ARGS: ${{ inputs.args }}
+        INPUT_REPORT: ${{ inputs.report }}
+      run: |
+        mkdir -p "$INPUT_REPORT"
+        report="$(cd "$INPUT_REPORT" && pwd)"
+        options=(--html "$report/report.html" --junit "$report/junit.xml" --report "$report/report.json")
+        [[ -z "$INPUT_BASE_URL" ]] || options+=(--base-url "$INPUT_BASE_URL")
+        # The other options are split as a shell would split them, and nothing in them is run.
+        read -r -a more <<< "$INPUT_ARGS"
+        code=0
+        bloodtest run "$INPUT_FOLDER" "${options[@]}" ${more[@]+"${more[@]}"} || code=$?
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        exit "$code"
+
+    - name: Keep the reports
+      if: ${{ always() && inputs.upload == 'true' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ inputs.report }}
+        if-no-files-found: ignore

@@ -1,0 +1,109 @@
+/// Tests of how a suite is laid out, of frames, of flaky tests and of the reports: test/structure.mjs serves the pages,
+/// runs this and checks what is reported. Titles that start with `[fails]` have to fail.
+namespace suites.structure
+
+fn seed(mut page: bloodtest.Page) needs { bloodtest.Access } { page.expect_status(page.request("POST", "/seed", ""), 200) }
+
+fn count_ended(mut page: bloodtest.Page) needs { bloodtest.Access } { let _ = page.request("POST", "/ended", "") }
+
+fn pay(mut page: bloodtest.Page, frame: bloodtest.Locator) needs { bloodtest.Access } {
+    page.in_frame(frame) { p =>
+        p.fill(bloodtest.label("Card number"), "4242")
+        p.click(bloodtest.role("button", "Pay"))
+        p.expect_text(bloodtest.role("status", ""), "Paid with 4242")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodtest.Host } {
+        bloodtest.run() { t =>
+            t.group("frames @smoke") { g =>
+                g.test("pays in a frame of the same site") { page =>
+                    page.goto("/host")
+                    pay(mut page, bloodtest.css("#same"))
+                    page.expect_text(bloodtest.role("heading", ""), "Checkout")
+                }
+                g.test("pays in a frame of another site") { page =>
+                    page.goto("/host")
+                    pay(mut page, bloodtest.css("#other"))
+                    page.equal(page.js("document.querySelector('#other').contentDocument === null"), "true", "the frame is closed to the page")
+                }
+                g.test("pays in a frame inside a frame, far down the page") { page =>
+                    page.goto("/host")
+                    page.in_frame(bloodtest.css("#nested")) { p => pay(mut p, bloodtest.css("iframe")) }
+                }
+                g.test("[fails] says which step of a locator finds nothing, inside a frame") { page =>
+                    page.goto("/host")
+                    page.in_frame(bloodtest.css("#same")) { p => p.click(bloodtest.css("form").find(bloodtest.role("button", "Refund"))) }
+                }
+            }
+            t.group("hooks") { g =>
+                g.before_all("the system is seeded", { page => seed(mut page) }) { seeded =>
+                    seeded.each({ page => page.goto("/") }, { page => count_ended(mut page) }) { each =>
+                        each.test("starts where the hook left it") { page => page.expect_text(bloodtest.role("heading", ""), "Home") }
+                        each.test("is seeded once, however many tests ask @smoke") { page => page.equal(page.request("GET", "/seeds", "").body, "1", "the seeds") }
+                        each.group("inside") { inner =>
+                            inner.after_each({ page => count_ended(mut page) }) { twice =>
+                                twice.test("has the hooks of the group around it") { page => page.expect_url("/") }
+                            }
+                        }
+                    }
+                }
+            }
+            t.test("is outside the group, so no hook ran") { page => page.equal(page.js("location.href"), "about:blank", "the address") }
+            t.test("signs in once: the first test @fixtures") { page =>
+                let ada = page.sign_in_once("ada", "/login", "{}")
+                page.equal(page.request_as(ada, "GET", "/me", "").body, "ada", "who is signed in")
+            }
+            t.test("signs in once: the second test @fixtures") { page =>
+                let ada = page.sign_in_once("ada", "/login", "{}")
+                page.equal(page.request_as(ada, "GET", "/me", "").body, "ada", "who is signed in")
+                page.equal(page.request("GET", "/logins", "").body, "1", "how often anybody signed in")
+            }
+            t.test("keeps what the browser holds, and starts another page with it") { page =>
+                page.goto("/")
+                page.js("(document.cookie = 'basket=7', localStorage.setItem('theme', 'dark'), 0)")
+                let state = page.save_state()
+                page.become(bloodtest.person("nobody", []))
+                page.use_state(state)
+                page.goto("/")
+                page.equal(page.js("document.cookie + ' ' + localStorage.getItem('theme')"), "basket=7 dark", "what the new page holds")
+            }
+            t.test("names its steps") { page =>
+                page.step("open the shop") { p =>
+                    p.goto("/")
+                    p.expect_text(bloodtest.role("heading", ""), "Home")
+                }
+                page.step("look at the price") { p => p.expect_text(bloodtest.css("#price"), "12") }
+            }
+            t.test("[fails] soft expectations all get their say") { page =>
+                page.goto("/")
+                page.soft { p => p.expect_text(bloodtest.css("#price"), "13") }
+                page.soft { p => p.expect_text(bloodtest.role("heading", ""), "Away") }
+                page.expect_text(bloodtest.css("#price"), "12")
+            }
+            t.test("[flaky] shows what its page was told the second time") { page =>
+                page.goto("/unsteady")
+                page.expect_text(bloodtest.css("#state"), "ready")
+            }
+            t.test("[quarantined] is known to fail") { page =>
+                page.goto("/")
+                page.expect_text(bloodtest.css("#price"), "99")
+            }
+            t.test("calls an HTTPS address with nothing set up") { page =>
+                let base = page.request("GET", "/secure-address", "").body
+                let reply = page.request("POST", "${base}/echo", "{\"sku\":\"TEA\"}")
+                page.expect_status(reply, 201)
+                page.equal(reply.field("sent.sku"), "TEA", "the body that arrived")
+                page.equal(reply.field("run"), "run-7", "the run's own header")
+                page.equal(reply.header("x-served-by"), "tls", "a header of the answer")
+                page.expect_status(page.request("HEAD", "${base}/echo", ""), 204)
+                page.expect_status(page.request("GET", "${base}/moved", ""), 302)
+            }
+            t.test("[fails] says why an HTTPS call got no answer") { page =>
+                let _ = page.request("GET", "https://bloodtest.invalid/nothing", "")
+            }
+            t.after_all("the seed is cleared") { page => page.expect_status(page.request("POST", "/unseed", ""), 200) }
+        }
+    }
+}

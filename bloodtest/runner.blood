@@ -10,7 +10,9 @@ const ANY_NUMBER: u64 = 1_000_000
 /// Milliseconds a test may overrun before the runner stops its worker, for a body that never returns.
 const GRACE_MS: u64 = 5_000
 
-struct Outcome { index: u64, title: str, status: str, ms: u64, line: str, note: str, first_result: str = "" }
+/// `first_result` holds the attempts before the last, `tries` how many they were, and `differences` what set a
+/// failed attempt apart from the one that passed.
+struct Outcome { index: u64, title: str, status: str, ms: u64, line: str, note: str, first_result: str = "", tries: u64 = 0, differences: Vec<str> = [] }
 
 /// `extra` is the time a load asked for beyond the test's own limit, in milliseconds.
 struct Running { index: u64, title: str, started: u64, extra: u64 }
@@ -35,9 +37,20 @@ struct Run {
     most: u64,
     pace: Pace,
     confirming: bool = false,
+    /// The retry under way, as the name of its folder, and whether what comes after all tests is running.
+    attempt: str = "",
+    tearing: bool = false,
+    /// Where evidence is kept when nobody asked for a place: the reports and the flaky reasons are made from it.
+    kept_evidence: str = "",
+    teardowns: u64 = 0,
+    /// What was typed at the terminal in debug mode and not yet read as an answer.
+    typed: str = "",
 }
 
-fn run_all(options: Options, inventory: Vec<Stated>, refused: Vec<str>) -> u8 needs { RunnerAccess } {
+fn run_all(given: Options, inventory: Vec<Stated>, refused: Vec<str>, teardowns: u64) -> u8 needs { RunnerAccess } {
+    let options = given.clone()
+    // One test at a time, with all the time it wants, when a person steps through it.
+    if options.debug { options.workers = 1 }
     let started = std.perf.now_ns()
     let stated = inventory.clone()
     let wrong = wrong_with(stated, refused, options)
@@ -46,7 +59,9 @@ fn run_all(options: Options, inventory: Vec<Stated>, refused: Vec<str>) -> u8 ne
         return summary(stated, [], wrong, 0, 0)
     }
     let folder = try { scratch_folder()? } catch { Fault { message, .. } => { std.sys.Stdio.eprintln(message); return 2 } }
-    let run = Run { options: options.clone(), folder: folder.clone(), path: options.browser.clone(), browser: .None, tests: 0, outcomes: [], faults: [], compared: [], second: false, most: 0, pace: Pace { since: 0, done: 0, spent_ms: 0, before: .None, not_before: 0 } }
+    let wants_evidence = options.evidence is .None && (options.html is .Some(_) || options.allure is .Some(_) || options.retries > 0)
+    if wants_evidence { options.evidence = .Some("${folder}/evidence") }
+    let run = Run { teardowns, kept_evidence: if wants_evidence { "${folder}/evidence" } else { "" }, options: options.clone(), folder: folder.clone(), path: options.browser.clone(), browser: .None, tests: 0, outcomes: [], faults: [], compared: [], second: false, most: 0, pace: Pace { since: 0, done: 0, spent_ms: 0, before: .None, not_before: 0 } }
     let plan = ""
     let choices: Vec<Choice> = []
     if options.planned() {
@@ -68,12 +83,16 @@ fn run_all(options: Options, inventory: Vec<Stated>, refused: Vec<str>) -> u8 ne
     if options.live { say("${LIVE_MARK}{\"kind\":\"discovered\",\"totalTests\":${run.tests}}") }
     if run.tests > 0 {
         run.pass("first", "")
+        run.retry()
         run.stop_browser()
         if options.compare is .Some(second) { run.compare(second) } else if options.confirm is .Some(second) { run.confirm(second) }
+        if run.teardowns > 0 { run.teardown(); run.stop_browser() }
+        run.tests = 1
     }
     run.outcomes.sort_by { a, b => a.index.cmp(b.index) }
     run.compared.sort_by { a, b => a.index.cmp(b.index) }
     if run.tests > 0 { for gap in missing_from(stated, run.outcomes) { run.faults.push(gap.clone()) } }
+    run.quarantine(stated)
     if options.planned() && run.faults.is_empty() && !selection_complete(choices, run.outcomes) {
         run.faults.push("the executed tests do not match the regression selection")
     }
@@ -92,6 +111,7 @@ fn run_all(options: Options, inventory: Vec<Stated>, refused: Vec<str>) -> u8 ne
         let report = report_json(stated, run.outcomes, run.faults, run.compared, ms, if options.regression { plan.clone() } else { "" }, coverage)
         try { std.sys.write_text(path, report)? } catch { std.sys.IoError { .. } => run.faults.push("the report could not be written to ${path}") }
     }
+    run.write_reports(stated, ms)
     if !incomplete && options.regression && options.since is .None && options.grep.is_empty() && options.cases.is_empty() && options.shard.is_empty() &&
         run.faults.is_empty() && tally(run.outcomes, "failed") == 0 && !run.outcomes.any({ o => !o.first_result.is_empty() }) &&
         (!run.outcomes.is_empty() || json_part(plan, "changed") != .Some("[]")) {
@@ -121,7 +141,12 @@ fn Run.confirm(mut run: Run, second: str) needs { RunnerAccess } {
     run.stop_browser()
     for o in mut run.outcomes {
         for original in first {
-            if original.index == o.index { o.first_result = attempt_json(original, 0); break }
+            if original.index == o.index {
+                // Every attempt before this one is kept, the retries in the first browser too.
+                o.first_result = earlier_attempts(original)
+                o.tries = original.tries + 1
+                break
+            }
         }
         if o.status == "passed" { o.note = "failed in ${run.options.browser ?? "the first browser"}, passed in ${second}" }
     }
@@ -140,7 +165,7 @@ fn Run.pass(mut run: Run, name: str, only: str) needs { RunnerAccess } {
     let cores = std.num.max(1, Crowd.cores())
     let fixed = run.options.workers > 0
     // More workers than tests would only walk through the suite and end.
-    let allowed = std.num.min(run.tests, if fixed { run.options.workers } else { cores })
+    let allowed = if run.tearing { 1 } else { std.num.min(run.tests, if fixed { run.options.workers } else { cores }) }
     allow(claims, allowed)
     for i in 0..allowed { run.start_worker(mut workers, i, claims, only) }
     let started = allowed
@@ -207,6 +232,8 @@ fn Run.start_worker(mut run: Run, mut workers: Vec<Worker>, number: u64, claims:
     let cmd = std.sys.command(program)
     for a in std.os.args() { std.sys.arg(mut cmd, a) }
     for a in ["--claims", claims.clone(), "--only", only.clone(), "--number", "${number}"] { std.sys.arg(mut cmd, a) }
+    if !run.kept_evidence.is_empty() { for a in ["--evidence", run.kept_evidence.clone()] { std.sys.arg(mut cmd, a) } }
+    if run.tearing { std.sys.arg(mut cmd, "--teardown") }
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }
     try { workers.push(Worker { child: std.sys.spawn_io(cmd, options)?, number, read: "", now: .None, done: false }) } catch {
         std.sys.IoError { kind, path } => run.faults.push("a worker could not start: ${kind} ${path}")
@@ -245,6 +272,32 @@ fn Run.heard(mut run: Run, mut w: Worker, line: str) needs { RunnerAccess } {
         try { w.child.write_all(std.bytes.of_str("${answer.replace("\n", " ")}\n"))? } catch { std.sys.IoError { .. } => {} }
         return
     }
+    if kind == "pause" {
+        // A person is stepping through the test: its time is theirs, so the runner stops counting it.
+        if w.now is .Some(t) { w.now = .Some(Running { index: t.index, title: t.title.clone(), started: t.started, extra: 86_400_000 }) }
+        std.sys.Stdio.eprintln("  ${json_text(at_text, "step") ?? ""}")
+        let _ = try { std.sys.Stdio.write_err_bytes("    Enter: next step   c: run on to a breakpoint or failure   p: pick a locator   q: no more stops > ")?; true } catch { std.sys.IoError { .. } => false }
+        // One line is one answer: what was typed ahead waits for the next stop.
+        while !run.typed.contains("\n") {
+            let read = std.bytes.Bytes.new()
+            let more = try { std.sys.Stdio.read_in(mut read)? } catch { std.sys.IoError { .. } => 0 }
+            if more == 0 { run.typed.push("q\n"); break }
+            run.typed.push(read.to_str() ?? "")
+        }
+        let end = run.typed.find("\n") ?? 0
+        let answer = run.typed[0..end].trim()
+        run.typed = run.typed[end + 1..].clone()
+        try { w.child.write_all(std.bytes.of_str("${answer.replace("\n", " ")}\n"))? } catch { std.sys.IoError { .. } => {} }
+        return
+    }
+    if kind == "after-all" {
+        let title = json_text(at_text, "title") ?? ""
+        match json_text(at_text, "error") {
+            .Some(why) => { std.sys.Stdio.eprintln("  ✗ after all: ${title}\n      ${why}"); run.faults.push("after all, \"${title}\" failed: ${why}") }
+            .None => std.sys.Stdio.eprintln("  ✓ after all: ${title} (${json_number(at_text, "ms")} ms)")
+        }
+        return
+    }
     if kind == "longer" {
         let more = std.text.parse_u64(json_part(at_text, "ms") ?? "0") ?? 0
         if w.now is .Some(t) { w.now = .Some(Running { index: t.index, title: t.title.clone(), started: t.started, extra: t.extra + more }) }
@@ -269,7 +322,7 @@ fn turned(status: str) -> str { match status { "failed" => "passed", "passed" =>
 
 fn Run.record(mut run: Run, move o: Outcome) needs { RunnerAccess } {
     if run.options.live { say("${LIVE_MARK}{\"kind\":\"test-end\",\"title\":${quoted(o.title)},\"status\":\"${o.status}\"}") }
-    let mark = if o.status == "passed" { "✓" } else if o.status == "skipped" { "-" } else { "✗" }
+    let mark = if o.status == "passed" { if run.attempt.is_empty() { "✓" } else { "~" } } else if o.status == "skipped" { "-" } else { "✗" }
     std.sys.Stdio.eprintln("  ${mark} ${o.title} (${o.ms} ms)")
     if o.status == "failed" { std.sys.Stdio.eprintln("      ${json_text(o.line, "error") ?? "it was written to fail, and passed"}") }
     run.outcomes.push(o)
@@ -290,7 +343,7 @@ fn Run.lost(mut run: Run, mut w: Worker) -> bool needs { RunnerAccess } {
 fn Run.evidence_of(run: Run, index: u64) -> str needs { std.sys.Fs } {
     match run.options.evidence {
         .Some(first) => {
-            let root = if run.second { "${first}/second-browser" } else if run.confirming { "${first}/confirm" } else { first.clone() }
+            let root = if run.second { "${first}/second-browser" } else if run.confirming { "${first}/confirm" } else if !run.attempt.is_empty() { "${first}/${run.attempt}" } else { first.clone() }
             let path = "${root}/${index}/evidence.json"; if std.sys.Fs.exists(path) ?? false { path } else { "" } }
         .None => ""
     }
@@ -301,7 +354,7 @@ fn Run.browser_url(mut run: Run) -> str needs { RunnerAccess } fails { Fault } {
     if run.options.ws is .Some(given) { return given.clone() }
     if run.browser is .Some(up) { return up.url.clone() }
     let path = match run.path { .Some(p) => p.clone(), .None => fail Fault.new("name a browser with --browser or --ws") }
-    let up = start_browser(path, run.folder)?
+    let up = start_browser(path, run.folder, run.options)?
     let url = up.url.clone()
     run.keep_browser(.Some(up))
     url
@@ -333,16 +386,27 @@ fn scratch_folder() -> str needs { Access } fails { Fault } {
 }
 
 /// Starts Blood Browser or Chromium on a free port and reads its address from what it prints.
-fn start_browser(path: str, folder: str) -> Browser needs { RunnerAccess } fails { Fault } {
+fn start_browser(path: str, folder: str, options: Options) -> Browser needs { RunnerAccess } fails { Fault } {
+    launch_browser(path, folder, options.headed || options.debug, options.no_sandbox, true)?
+}
+
+/// Starts a browser, with its window shown or not. Chromium's sandbox stays on unless it is asked off: a container
+/// that runs as root has to ask, with `--no-sandbox` or `BLOODTEST_NO_SANDBOX=1`.
+/// `apart` keeps the browser out of the terminal's process group, so Ctrl-C ends the run first and the run ends the
+/// browser; a tool that has nothing to tidy lets Ctrl-C end both.
+fn launch_browser(path: str, folder: str, window: bool, no_sandbox: bool, apart: bool) -> Browser needs { RunnerAccess } fails { Fault } {
     let log = "${folder}/browser.log"
     let cmd = std.sys.command(path)
+    let open = no_sandbox || (std.sys.Env.var("BLOODTEST_NO_SANDBOX") ?? "") == "1"
+    // A machine with no screen can still try the tools that show a window.
+    let shown = window && (std.sys.Env.var("BLOODTEST_HEADLESS") ?? "") != "1"
     let args: Vec<str> = if path.contains("blood-browser") { ["serve", "--cdp", "--port", "0"] } else {
-        ["--headless=new", "--no-sandbox", "--disable-frame-rate-limit", "--disable-gpu-vsync", "--remote-debugging-port=0", "--user-data-dir=${folder}/profile", "--no-first-run",
+        [if shown { "--no-default-browser-check" } else { "--headless=new" }, if open { "--no-sandbox" } else { "--no-default-browser-check" }, "--disable-frame-rate-limit", "--disable-gpu-vsync", "--remote-debugging-port=0", "--user-data-dir=${folder}/profile", "--no-first-run",
          "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
          "--disable-features=SpareRendererForSitePerProcess,Translate,MediaRouter,OptimizationHints", "--disable-extensions", "--disable-component-update", "--disable-sync", "--hide-scrollbars", "--mute-audio", "--disable-dev-shm-usage", "about:blank"]
     }
     for a in args { std.sys.arg(mut cmd, a) }
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: log.clone() }, own_group: true, reset_sigpipe: true }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: log.clone() }, own_group: apart, reset_sigpipe: true }
     let child = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { kind, .. } => fail Fault.new("${path} could not start: ${kind}") }
     let mark = "DevTools listening on "
     for _i in 0..4_000 {

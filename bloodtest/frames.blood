@@ -1,0 +1,131 @@
+/// The inside of an `<iframe>`: a payment form, a sign-in page from another site, an embedded widget.
+///
+/// A frame has a world of its own in the browser, and one from another site lives in a process of its own, which the
+/// browser reaches through a session of its own. What a test does inside `page.in_frame` is asked of that world; the
+/// mouse and the keys stay the window's, so a press is aimed at where the frame is in the window.
+namespace bloodtest
+
+/// The world of a frame's own scripts: the session it is reached through, the frame, and the browser's number for it.
+struct World { session: str, frame: str, context: u64 }
+
+/// A frame the test is in: how it is reached, and how its element is found in the frame around it.
+struct Frame { session: str, id: str, at: str, said: str }
+
+/// Goes on inside a frame for as long as `body` runs: `page.in_frame(bloodtest.css("iframe#card")) { p => p.fill(…) }`.
+/// Every locator in there is looked for in the frame, a frame from another site included, and a frame inside a frame
+/// is reached by saying so again.
+pub fn Page.in_frame(mut p: Page, at: Locator, body: (mut Page) -> ()) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try { p.enter_frame(at)?; .Ok(()) } catch { f => .Err(f) }
+    if p.settle<()>("go into frame ${at}", started, result) is .None { return }
+    body(mut p)
+    let _ = p.frames.pop() ?? return
+}
+
+fn Page.enter_frame(mut p: Page, at: Locator) needs { Access } fails { Fault } {
+    p.open()?
+    if !p.attaching {
+        // Frames of other sites are attached as they come, those there already included.
+        let _ = p.send("Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":false,\"flatten\":true}", 5_000)?
+        p.attaching = true
+    }
+    let steps = at.steps_json()
+    let _ = p.engine("\"op\":\"frame\",\"at\":${steps}", p.setup.timeout_ms)?
+    let (session, context) = p.world()?
+    let inside = if context == 0 { "" } else { ",\"contextId\":${context}" }
+    let found = p.link.post(session, "Runtime.evaluate", "{\"expression\":${quoted("__bloodtest.bring(__bloodtest.one(${steps})),__bloodtest.one(${steps})")}${inside}}")?
+    let object = json_text(json_part(p.answer(found, "Runtime.evaluate", 5_000)?, "result") ?? "{}", "objectId") ?? ""
+    if object.is_empty() { fail Fault.new("the frame went away") }
+    let asked = p.link.post(session, "DOM.describeNode", "{\"objectId\":${quoted(object)}}")?
+    let id = json_text(json_part(p.answer(asked, "DOM.describeNode", 5_000)?, "node") ?? "{}", "frameId") ?? ""
+    if id.is_empty() { fail Fault.new("the browser does not say which frame this is") }
+    // One from another site has a session of its own, which the browser tells of when it attaches it.
+    let end = std.sys.Clock.now() + p.setup.timeout_ms * 1_000_000
+    while true {
+        let own = p.kin.find({ k => k.1 == id })
+        let through = match own { .Some(k) => k.0.clone(), .None => session.clone() }
+        if p.worlds.any({ w => w.session == through && w.frame == id }) {
+            p.frames.push(Frame { session: through, id, at: steps, said: "${at}" })
+            return
+        }
+        if std.sys.Clock.now() >= end { fail Fault.new("the frame has no document to look into after ${p.setup.timeout_ms} ms") }
+        p.pump(session)?
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Takes in what the browser has said meanwhile, by asking it for something that costs nothing.
+fn Page.pump(mut p: Page, session: str) needs { Access } fails { Fault } {
+    let id = p.link.post(session, "Runtime.evaluate", "{\"expression\":\"0\"}")?
+    let _ = p.answer(id, "Runtime.evaluate", 5_000)?
+}
+
+/// Where scripts are run now: the page's own session and no world in particular, or those of the innermost frame.
+fn Page.world(mut p: Page) -> (str, u64) needs { Access } fails { Fault } {
+    if p.frames.len() == 0 { return (p.session.clone(), 0) }
+    let frame = p.frames[p.frames.len() - 1].clone()
+    for _ in 0..40 {
+        for w in p.worlds { if w.session == frame.session && w.frame == frame.id { return (w.session.clone(), w.context) } }
+        // The frame is loading another document; its world is told of once it is there.
+        p.pump(frame.session)?
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail Fault.new("No execution context in frame ${frame.said} yet")
+}
+
+/// Keeps up with the worlds the browser makes and throws away, and with the frames it attaches.
+fn Page.heard_frames(mut p: Page, name: str, params: str, session: str) needs { Access } fails { Fault } {
+    if name == "Runtime.executionContextCreated" {
+        let context = json_part(params, "context") ?? "{}"
+        let about = json_part(context, "auxData") ?? "{}"
+        if (json_part(about, "isDefault") ?? "") != "true" { return }
+        let frame = json_text(about, "frameId") ?? ""
+        let kept: Vec<World> = []
+        for w in p.worlds { if w.session != session || w.frame != frame { kept.push(w.clone()) } }
+        kept.push(World { session: session.clone(), frame, context: json_number(context, "id") })
+        p.worlds = kept
+    }
+    if name == "Runtime.executionContextDestroyed" || name == "Runtime.executionContextsCleared" {
+        let gone = json_number(params, "executionContextId")
+        let kept: Vec<World> = []
+        for w in p.worlds { if w.session != session || (name == "Runtime.executionContextDestroyed" && w.context != gone) { kept.push(w.clone()) } }
+        p.worlds = kept
+    }
+    if name == "Target.attachedToTarget" {
+        let target = json_part(params, "targetInfo") ?? "{}"
+        if (json_text(target, "type") ?? "") != "iframe" { return }
+        let own = json_text(params, "sessionId") ?? ""
+        p.kin.push((own.clone(), json_text(target, "targetId") ?? ""))
+        let _ = p.link.post(own, "Runtime.enable", "{}")?
+        let _ = p.link.post(own, "Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":false,\"flatten\":true}")?
+    }
+    if name == "Target.detachedFromTarget" {
+        let own = json_text(params, "sessionId") ?? ""
+        let kept: Vec<(str, str)> = []
+        for k in p.kin { if k.0 != own { kept.push(k.clone()) } }
+        p.kin = kept
+    }
+}
+
+/// A point inside the innermost frame as a point of the window: each frame around it adds where it stands, and is
+/// brought into view when the point is outside.
+fn Page.in_window(mut p: Page, x: f64, y: f64) -> (f64, f64) needs { Access } fails { Fault } {
+    if p.frames.len() == 0 { return (x, y) }
+    let all = std.mem.take(mut p.frames)
+    let at = (x, y)
+    let moved: Result<(), Fault> = try {
+        for back in 0..all.len() {
+            let level = all.len() - 1 - back
+            p.frames = all.slice(0, level)
+            let script = "(()=>{const el=__bloodtest.one(${all[level].at});if(!el)return '';const at=()=>{const b=el.getBoundingClientRect();return{x:b.x+el.clientLeft+${at.0},y:b.y+el.clientTop+${at.1}}};let a=at();if(a.x<0||a.y<0||a.x>innerWidth||a.y>innerHeight){el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});a=at()}return JSON.stringify(a)})()"
+            let got = p.evaluate("(${ENGINE},${script})", p.setup.timeout_ms)?
+            if got.is_empty() { fail Fault.new("frame ${all[level].said} went away") }
+            at = (std.num.parse_f64(json_part(got, "x") ?? "0") ?? 0.0, std.num.parse_f64(json_part(got, "y") ?? "0") ?? 0.0)
+        }
+        .Ok(())
+    } catch { f => .Err(f) }
+    p.frames = all
+    if moved is .Err(f) { fail f.clone() }
+    at
+}

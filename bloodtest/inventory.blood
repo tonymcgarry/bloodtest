@@ -6,12 +6,12 @@ namespace bloodtest
 struct Stated { index: u64, title: str, file: str = "", case: Case, skipped: str, picked: bool, paths: Vec<str> = [], skip: bool = false }
 
 /// Walks through a suite without running its tests.
-fn walk(options: Options, body: (mut Suite) -> ()) -> (Vec<Stated>, Vec<str>) needs { RunnerAccess } {
-    let suite = Suite { options: options.clone(), page: Page.new(setup_of(options)), seen: 0, picked: 0, file: "", listing: true, stated: [], refused: [] }
+fn walk(options: Options, body: (mut Suite) -> ()) -> (Vec<Stated>, Vec<str>, u64) needs { RunnerAccess } {
+    let suite = Suite { taken: Set.new<u64>(), options: options.clone(), page: Page.new(setup_of(options)), seen: 0, picked: 0, file: "", listing: true, stated: [], refused: [] }
     body(mut suite)
-    let Suite { page, stated, refused, .. } = suite
+    let Suite { page, stated, refused, teardowns, .. } = suite
     page.close()
-    (stated, refused)
+    (stated, refused, teardowns)
 }
 
 /// What is wrong with a suite before it runs: ids used twice, and cases that were asked for and are not there.
@@ -56,7 +56,9 @@ fn list(stated: Vec<Stated>, refused: Vec<str>, options: Options) -> u8 needs { 
 
 fn stated_json(t: Stated) -> str {
     let skipped = if t.skipped.is_empty() { "" } else { ",\"skipped\":${quoted(t.skipped)}" }
-    "{\"index\":${t.index},\"title\":${quoted(t.title)}${if t.file.is_empty() { "" } else { ",\"file\":${quoted(t.file)}" }},\"case\":${case_json(t.case)}${skipped}}"
+    let tags = tags_of(t.title)
+    let tagged = if tags.len() == 0 { "" } else { ",\"tags\":${std.json.encode(tags)}" }
+    "{\"index\":${t.index},\"title\":${quoted(t.title)}${tagged}${if t.file.is_empty() { "" } else { ",\"file\":${quoted(t.file)}" }},\"case\":${case_json(t.case)}${skipped}}"
 }
 
 /// What is missing from a finished run: tests that never ended, and tests that ended without a verdict.

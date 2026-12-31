@@ -1,0 +1,278 @@
+/// The page of the HTML report. The run's data is written between its two halves.
+/// Made from tools/viewer.html by tools/make-viewer.py: change that file, not this one.
+namespace bloodtest
+
+const VIEWER_HEAD: str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bloodtest report</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #fff; --line: #dfe3e8; --ink: #1b1f24; --soft: #5b6470; --faint: #8b949e;
+  --pass: #1a7f37; --fail: #cf222e; --flaky: #9a6700; --skip: #6e7781; --pick: #e8f0fe; --pick-line: #1f6feb;
+  --pass-bg: #dafbe1; --fail-bg: #ffebe9; --flaky-bg: #fff8c5; --skip-bg: #eaeef2; --code: #f3f4f6;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117; --panel: #161b22; --line: #2d333b; --ink: #e6edf3; --soft: #9da7b3; --faint: #6e7681;
+    --pass: #3fb950; --fail: #f85149; --flaky: #d29922; --skip: #8b949e; --pick: #1c2b41; --pick-line: #58a6ff;
+    --pass-bg: #12261e; --fail-bg: #2d1416; --flaky-bg: #2b2111; --skip-bg: #21262d; --code: #1f242c;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; display: flex; flex-direction: column; }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+header h1 { font-size: 15px; margin: 0 8px 0 0; font-weight: 650; letter-spacing: .01em; }
+header .when { color: var(--soft); margin-left: auto; font-size: 12.5px; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip { border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; font-size: 12.5px; color: var(--soft); background: var(--panel); }
+.chip b { font-variant-numeric: tabular-nums; color: var(--ink); margin-left: 4px; }
+.chip[aria-pressed=true] { border-color: var(--pick-line); background: var(--pick); color: var(--ink); }
+.chip.failed b { color: var(--fail); } .chip.passed b { color: var(--pass); } .chip.flaky b { color: var(--flaky); }
+input[type=search] { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 9px; width: 220px; }
+main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(260px, 360px) 1fr; }
+nav { overflow: auto; border-right: 1px solid var(--line); background: var(--panel); }
+nav h2 { font-size: 11.5px; font-weight: 600; color: var(--soft); text-transform: uppercase; letter-spacing: .05em; margin: 0; padding: 12px 14px 4px; }
+nav .t { display: grid; grid-template-columns: 18px 1fr auto; gap: 6px; width: 100%; text-align: left; padding: 6px 14px; border-left: 3px solid transparent; align-items: baseline; }
+nav .t:hover { background: var(--bg); }
+nav .t[aria-current=true] { background: var(--pick); border-left-color: var(--pick-line); }
+nav .t .ms { color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
+nav .none { padding: 16px 14px; color: var(--soft); }
+.dot { font-weight: 700; text-align: center; }
+.passed { color: var(--pass); } .failed { color: var(--fail); } .flaky { color: var(--flaky); } .skipped, .quarantined, .blocked, .inconclusive { color: var(--skip); }
+section { overflow: auto; padding: 18px 22px 40px; }
+section h2 { font-size: 18px; margin: 0 0 6px; line-height: 1.3; overflow-wrap: anywhere; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; color: var(--soft); font-size: 12.5px; margin-bottom: 14px; }
+.badge { border-radius: 4px; padding: 1px 7px; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
+.badge.passed { background: var(--pass-bg); } .badge.failed { background: var(--fail-bg); } .badge.flaky { background: var(--flaky-bg); }
+.badge.skipped, .badge.quarantined, .badge.blocked, .badge.inconclusive { background: var(--skip-bg); }
+.tag { border: 1px solid var(--line); border-radius: 4px; padding: 0 6px; font-size: 12px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 0 0 14px; }
+.card h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--soft); margin: 0 0 8px; font-weight: 600; }
+.card.error { border-left: 4px solid var(--fail); }
+.card.why { border-left: 4px solid var(--flaky); }
+.card.runfault { border-left: 4px solid var(--fail); margin: 14px 22px 0; }
+pre, code { font-family: var(--mono); font-size: 12.5px; }
+pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+.pair div { background: var(--code); border-radius: 6px; padding: 8px 10px; min-width: 0; }
+.pair span { display: block; font-size: 11px; color: var(--soft); text-transform: uppercase; letter-spacing: .05em; margin-bottom: 2px; }
+.trail { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 10px; font-family: var(--mono); font-size: 12.5px; }
+.trail .link { background: var(--code); border-radius: 6px; padding: 3px 8px; border: 1px solid transparent; }
+.trail .link b { margin-left: 6px; font-weight: 600; color: var(--pass); }
+.trail .link.lost { border-color: var(--fail); background: var(--fail-bg); } .trail .link.lost b { color: var(--fail); }
+.trail .link.many b { color: var(--flaky); }
+.trail .sep { color: var(--faint); }
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin: 0 0 12px; }
+.tabs button { padding: 6px 12px; border-bottom: 2px solid transparent; color: var(--soft); margin-bottom: -1px; }
+.tabs button[aria-selected=true] { color: var(--ink); border-bottom-color: var(--pick-line); font-weight: 600; }
+ul.plain { margin: 0; padding-left: 18px; } ul.plain li { margin: 2px 0; }
+.timeline { position: relative; height: 54px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 12px; overflow: hidden; }
+.timeline .row { position: absolute; left: 8px; right: 8px; height: 14px; }
+.timeline .row.steps { top: 8px; } .timeline .row.calls { top: 28px; height: 8px; }
+.timeline .bar { position: absolute; top: 0; bottom: 0; min-width: 3px; border-radius: 2px; background: var(--pass); opacity: .55; padding: 0; }
+.timeline .bar.failed { background: var(--fail); opacity: .9; } .timeline .bar.call { background: var(--pick-line); opacity: .5; }
+.timeline .bar.call.bad { background: var(--fail); }
+.timeline .bar:hover, .timeline .bar.on { opacity: 1; outline: 2px solid var(--pick-line); outline-offset: 1px; }
+.timeline .scale { position: absolute; left: 8px; right: 8px; bottom: 2px; display: flex; justify-content: space-between; font-size: 10.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.trace { display: grid; grid-template-columns: minmax(280px, 2fr) 3fr; gap: 14px; align-items: start; }
+.trace.wide { grid-template-columns: 1fr; }
+.steps { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 0; max-height: 560px; overflow: auto; }
+.step { display: grid; grid-template-columns: 18px 1fr auto; gap: 6px; width: 100%; text-align: left; padding: 4px 12px; align-items: baseline; border-left: 3px solid transparent; }
+.step:hover { background: var(--bg); }
+.step.on { background: var(--pick); border-left-color: var(--pick-line); }
+.step .ms { color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
+.step .name { overflow-wrap: anywhere; }
+.step .more { grid-column: 2 / 4; color: var(--soft); font-size: 12.5px; }
+.step .more.bad { color: var(--fail); }
+.shot { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px; position: sticky; top: 0; }
+.shot img { display: block; width: 100%; height: auto; border-radius: 4px; background: var(--code); }
+.shot figcaption { color: var(--soft); font-size: 12.5px; padding: 6px 2px 0; display: flex; gap: 10px; justify-content: space-between; }
+.shot .nav button { border: 1px solid var(--line); border-radius: 5px; padding: 0 8px; }
+figure { margin: 0; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+th { text-align: left; font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--soft); font-weight: 600; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+td { padding: 6px 10px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+tr.call { cursor: pointer; } tr.call:hover td { background: var(--bg); }
+td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--soft); }
+td.status { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+tr.detail td { background: var(--code); }
+tr.detail h4 { margin: 8px 0 3px; font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--soft); }
+tr.detail h4:first-child { margin-top: 0; }
+.empty { color: var(--soft); padding: 40px; text-align: center; }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; } nav { max-height: 34vh; border-right: 0; border-bottom: 1px solid var(--line); } .trace { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>bloodtest</h1>
+  <div class="chips" id="chips" role="group" aria-label="Show tests by result"></div>
+  <input type="search" id="find" placeholder="Find a test or a tag" aria-label="Find a test">
+  <span class="when" id="when"></span>
+</header>
+<div id="faults"></div>
+<main>
+  <nav id="list" aria-label="Tests"></nav>
+  <section id="detail" tabindex="-1"><p class="empty">Pick a test.</p></section>
+</main>
+<script id="data" type="application/json">"#
+
+const VIEWER_TAIL: str = r#"</script>
+<script>
+(() => {
+  const data = JSON.parse(document.getElementById('data').textContent);
+  const report = data.report, left = new Map(data.tests.map((t) => [t.index, t.attempts]));
+  const h = (tag, attrs, ...kids) => {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs ?? {})) {
+      if (v === false || v == null) continue;
+      if (k === 'class') el.className = v; else if (k.startsWith('on')) el.addEventListener(k.slice(2), v); else el.setAttribute(k, v === true ? '' : v);
+    }
+    for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
+    return el;
+  };
+  const MARK = { passed: '✓', failed: '✗', flaky: '~', skipped: '–', quarantined: 'q', blocked: '!', inconclusive: '?' };
+  const ms = (n) => (n >= 10000 ? `${(n / 1000).toFixed(1)} s` : n >= 1000 ? `${(n / 1000).toFixed(2)} s` : `${Math.round(n)} ms`);
+  const notes = (t, type) => t.annotations.filter((a) => a.type === type).map((a) => a.description);
+  const statusOf = (t) => {
+    if (notes(t, 'quarantined').length && t.results.at(-1).status !== 'passed') return 'quarantined';
+    if (t.status === 'expected') return 'passed';
+    if (t.status === 'unexpected') return 'failed';
+    if (t.status === 'flaky') return 'flaky';
+    return notes(t, 'blocked').length ? 'blocked' : notes(t, 'inconclusive').length ? 'inconclusive' : 'skipped';
+  };
+  const tests = report.suites.flatMap((suite) => suite.specs.map((spec) => {
+    const t = spec.tests[0];
+    return { index: spec.index, title: spec.title, file: suite.file ?? '', t, status: statusOf(t), tags: notes(t, 'tag'), took: t.results.reduce((sum, r) => sum + r.duration, 0) };
+  }));
+  const count = (status) => tests.filter((t) => t.status === status).length;
+  let show = 'all', words = '', picked = null, attempt = 0, stepAt = -1, tab = 'calls';
+
+  // The head: how the run went, and what to show of it.
+  const kinds = ['all', 'failed', 'flaky', 'passed', 'skipped', 'quarantined', 'blocked', 'inconclusive'].filter((k) => k === 'all' || k === 'failed' || k === 'passed' || count(k));
+  const chips = document.getElementById('chips');
+  const drawChips = () => chips.replaceChildren(...kinds.map((k) => h('button', { class: `chip ${k}`, 'aria-pressed': String(show === k), onclick: () => { show = k; drawChips(); drawList(); } }, k === 'all' ? 'All' : k[0].toUpperCase() + k.slice(1), h('b', {}, String(k === 'all' ? tests.length : count(k))))));
+  document.getElementById('when').textContent = `${ms(report.stats.duration)} · ${new Date(data.made).toLocaleString()}`;
+  document.title = `${count('failed') ? `${count('failed')} failed` : 'passed'} · bloodtest`;
+  document.getElementById('find').addEventListener('input', (e) => { words = e.target.value.trim().toLowerCase(); drawList(); });
+  if (report.errors.length) document.getElementById('faults').append(h('div', { class: 'card runfault' }, h('h3', {}, 'The run itself'), h('ul', { class: 'plain' }, report.errors.map((e) => h('li', {}, e.message)))));
+
+  const list = document.getElementById('list');
+  const visible = () => tests.filter((t) => (show === 'all' || t.status === show) && (!words || `${t.title} ${t.file} ${t.tags.map((x) => '@' + x).join(' ')}`.toLowerCase().includes(words)));
+  const drawList = () => {
+    const rows = visible(), out = [];
+    let file = null;
+    for (const t of rows) {
+      if (t.file !== file) { file = t.file; if (file) out.push(h('h2', {}, file)); }
+      out.push(h('button', { class: 't', 'aria-current': String(picked === t), onclick: () => pick(t) }, h('span', { class: `dot ${t.status}`, title: t.status }, MARK[t.status]), h('span', {}, t.title), h('span', { class: 'ms' }, ms(t.took))));
+    }
+    list.replaceChildren(...(out.length ? out : [h('p', { class: 'none' }, 'No test matches.')]));
+  };
+
+  // One test.
+  const flat = (steps, depth = 0, out = []) => { for (const s of steps ?? []) { out.push({ s, depth }); flat(s.steps, depth + 1, out); } return out; };
+  const detail = document.getElementById('detail');
+  const pick = (t, keep) => {
+    picked = t;
+    if (!keep) { attempt = t.t.results.length - 1; if (t.status === 'flaky') attempt = 0; stepAt = -1; }
+    history.replaceState(null, '', `#t=${t.index}`);
+    drawList();
+    drawDetail();
+  };
+  const drawDetail = () => {
+    const t = picked, result = t.t.results[attempt], kept = (left.get(t.index) ?? [])[attempt] ?? { evidence: null, files: {}, shot: '' };
+    const steps = flat(result.steps), evidence = kept.evidence, pictures = (evidence?.pictures ?? []).filter((p) => kept.files[p.file]);
+    const failedAt = steps.findIndex(({ s }) => s.status === 'failed' && !(s.steps ?? []).length);
+    if (stepAt < 0) stepAt = failedAt >= 0 ? failedAt : steps.length - 1;
+    const out = [h('h2', {}, t.title)];
+    out.push(h('div', { class: 'meta' }, h('span', { class: `badge ${t.status}` }, t.status), h('span', {}, ms(t.took)), t.file && h('span', {}, t.file), t.tags.map((x) => h('span', { class: 'tag' }, '@' + x)),
+      notes(t.t, 'case').map((c) => h('span', { class: 'tag' }, c)), notes(t.t, 'requirement').map((c) => h('span', { class: 'tag' }, c))));
+    if (t.t.results.length > 1) {
+      out.push(h('div', { class: 'tabs', role: 'tablist' }, t.t.results.map((r, i) => h('button', { role: 'tab', 'aria-selected': String(i === attempt), onclick: () => { attempt = i; stepAt = -1; drawDetail(); } }, `${i === 0 ? 'First run' : `Retry ${i}`} · ${r.status}`))));
+    }
+    const said = ['skip', 'blocked', 'inconclusive', 'quarantined', 'browser', 'fail', 'missing-behaviour'].flatMap((k) => notes(t.t, k).map((d) => [k, d]));
+    if (said.length) out.push(h('div', { class: 'card' }, h('h3', {}, 'Notes'), h('ul', { class: 'plain' }, said.map(([k, d]) => h('li', {}, k === 'fail' ? `Accepted as failing: ${d}` : k === 'missing-behaviour' ? `Not built yet: ${d}` : d)))));
+    const why = notes(t.t, 'flaky').filter((d) => !d.startsWith('flaky:'));
+    if (why.length) out.push(h('div', { class: 'card why' }, h('h3', {}, 'Why it is flaky: what differed between the runs'), h('ul', { class: 'plain' }, why.map((d) => h('li', {}, d)))));
+    const broke = failedAt >= 0 ? steps[failedAt].s : null;
+    if (result.error || broke) {
+      const card = h('div', { class: 'card error' }, h('h3', {}, result.status === 'timedOut' ? 'Timed out' : 'What failed'), h('pre', {}, result.error?.message ?? broke.error ?? ''));
+      if (broke && (broke.expected != null || broke.actual != null)) card.append(h('div', { class: 'pair' }, h('div', {}, h('span', {}, 'Wanted'), h('pre', {}, broke.expected ?? '')), h('div', {}, h('span', {}, 'Got'), h('pre', {}, broke.actual ?? ''))));
+      if (broke?.locator?.length) {
+        const parts = [];
+        broke.locator.forEach((link, i) => { if (i) parts.push(h('span', { class: 'sep' }, '›')); parts.push(h('span', { class: `link ${link.found === 0 ? 'lost' : link.found > 1 && i === broke.locator.length - 1 ? 'many' : ''}` }, link.step, h('b', {}, `${link.found} found`))); });
+        const lost = broke.locator.findIndex((link) => link.found === 0);
+        card.append(h('h3', { style: 'margin-top:12px' }, 'The locator'), h('div', { class: 'trail' }, parts));
+        if (lost >= 0) card.append(h('p', { style: 'margin:8px 0 0;color:var(--soft)' }, lost === 0 ? 'Nothing on the page matches its first step.' : `It finds elements up to "${broke.locator[lost - 1].step}", and none of them holds "${broke.locator[lost].step}".`));
+      }
+      out.push(card);
+    }
+    if (result.pageErrors?.length) out.push(h('div', { class: 'card' }, h('h3', {}, 'Errors the page threw'), result.pageErrors.map((e) => h('pre', {}, e))));
+
+    if (steps.length || evidence) {
+      const total = Math.max(1, evidence?.ms ?? 0, ...steps.map(({ s }) => s.at ?? 0), ...(evidence?.calls ?? []).map((c) => c.at + c.ms));
+      const pct = (n) => `${Math.min(100, (n / total) * 100)}%`;
+      const select = (i) => { stepAt = i; drawDetail(); };
+      const line = h('div', { class: 'timeline', 'aria-label': 'Timeline' },
+        h('div', { class: 'row steps' }, steps.map(({ s, depth }, i) => depth === 0 && h('button', { class: `bar ${s.status === 'failed' ? 'failed' : ''} ${i === stepAt ? 'on' : ''}`, style: `left:${pct(Math.max(0, (s.at ?? 0) - s.durationMs))};width:${pct(s.durationMs)}`, title: `${s.title} (${ms(s.durationMs)})`, 'aria-label': s.title, onclick: () => select(i) }))),
+        h('div', { class: 'row calls' }, (evidence?.calls ?? []).map((c) => h('span', { class: `bar call ${c.answer?.status >= 400 || c.answer?.status === 0 ? 'bad' : ''}`, style: `left:${pct(c.at)};width:${pct(c.ms)}`, title: `${c.title} → ${c.answer?.status} (${ms(c.ms)})` }))),
+        h('div', { class: 'scale' }, h('span', {}, '0'), h('span', {}, ms(total / 2)), h('span', {}, ms(total))));
+      out.push(line);
+      const now = steps[stepAt]?.s;
+      // The picture taken after the step, or the last one before it.
+      let shown = -1;
+      if (pictures.length) {
+        const at = now?.at ?? Infinity;
+        shown = pictures.findIndex((p) => p.at >= at - 1);
+        if (shown < 0 || (pictures[shown].step !== now?.title && shown > 0 && pictures[shown].at > at + 250)) shown = Math.max(0, (shown < 0 ? pictures.length : shown) - 1);
+      }
+      const tree = h('div', { class: 'steps', role: 'listbox', 'aria-label': 'Steps', tabindex: '0', onkeydown: (e) => {
+        if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+        e.preventDefault();
+        select(Math.max(0, Math.min(steps.length - 1, stepAt + (e.key === 'ArrowDown' ? 1 : -1))));
+        document.querySelector('.steps').focus();
+      } }, steps.map(({ s, depth }, i) => h('button', { class: `step ${i === stepAt ? 'on' : ''}`, role: 'option', 'aria-selected': String(i === stepAt), tabindex: '-1', style: `padding-left:${12 + depth * 16}px`, onclick: () => select(i) },
+        h('span', { class: `dot ${s.status === 'failed' ? 'failed' : 'passed'}` }, s.status === 'failed' ? '✗' : '✓'), h('span', { class: 'name' }, s.title), h('span', { class: 'ms' }, ms(s.durationMs)),
+        i === stepAt && s.error && h('span', { class: 'more bad' }, s.error),
+        i === stepAt && s.check && h('span', { class: 'more' }, `wanted ${s.check.wanted || '—'} · saw ${s.check.seen || '—'}${s.check.rule ? ` · ${s.check.rule}` : ''}`))));
+      const trace = h('div', { class: `trace ${shown < 0 && !kept.shot ? 'wide' : ''}` }, tree);
+      if (shown >= 0) {
+        const p = pictures[shown];
+        const move = (by) => { const next = pictures[shown + by]; if (!next) return; let i = steps.findIndex(({ s }) => s.title === next.step && Math.abs((s.at ?? 0) - next.at) < 400); if (i < 0) i = steps.findIndex(({ s }) => (s.at ?? 0) >= next.at); select(i < 0 ? steps.length - 1 : i); };
+        trace.append(h('figure', { class: 'shot' }, h('img', { src: kept.files[p.file], alt: `The page after: ${p.step}` }), h('figcaption', {}, h('span', {}, `${p.failed ? 'When it failed: ' : 'After: '}${p.step} · ${ms(p.at)}`), h('span', { class: 'nav' }, h('button', { onclick: () => move(-1), 'aria-label': 'Earlier picture' }, '‹'), ` ${shown + 1} / ${pictures.length} `, h('button', { onclick: () => move(1), 'aria-label': 'Later picture' }, '›')))));
+      } else if (kept.shot) trace.append(h('figure', { class: 'shot' }, h('img', { src: kept.shot, alt: 'The page when the test failed' }), h('figcaption', {}, 'When it failed')));
+      out.push(trace);
+
+      const calls = evidence?.calls ?? [];
+      if (calls.length) {
+        const body = (text) => { try { return JSON.stringify(JSON.parse(text), null, 2); } catch { return text; } };
+        const rows = calls.flatMap((c, i) => {
+          const open = h('tr', { class: 'detail', hidden: true }, h('td', { colspan: '5' },
+            h('h4', {}, 'Request'), h('pre', {}, `${c.request?.method ?? ''} ${c.request?.url ?? c.title}`), c.request?.headers && Object.keys(c.request.headers).length ? h('pre', {}, Object.entries(c.request.headers).map(([k, v]) => `${k}: ${v}`).join('\n')) : null, c.request?.body ? h('pre', {}, body(c.request.body)) : null,
+            h('h4', {}, 'Answer'), c.answer?.headers && Object.keys(c.answer.headers).length ? h('pre', {}, Object.entries(c.answer.headers).map(([k, v]) => `${k}: ${v}`).join('\n')) : null, h('pre', {}, body(c.answer?.body ?? '') || '(no body)'), c.answer?.errors ? h('pre', {}, c.answer.errors) : null));
+          const bad = c.answer?.status >= 400 || c.answer?.status === 0;
+          return [h('tr', { class: 'call', tabindex: '0', onclick: () => { open.hidden = !open.hidden; }, onkeydown: (e) => { if (e.key === 'Enter') open.hidden = !open.hidden; } },
+            h('td', { class: 'num' }, ms(c.at)), h('td', {}, { page: 'page', api: 'test', db: 'query', program: 'program' }[c.kind] ?? c.kind), h('td', {}, c.title + (c.times > 1 ? ` ×${c.times}` : '')), h('td', { class: `status ${bad ? 'failed' : ''}` }, c.answer?.status === 0 ? 'no answer' : String(c.answer?.status ?? '')), h('td', { class: 'num' }, ms(c.ms))), open];
+        });
+        out.push(h('h3', { style: 'margin:18px 0 8px;font-size:13px' }, `Calls (${calls.length})`), h('table', {}, h('thead', {}, h('tr', {}, ['At', 'From', 'Call', 'Status', 'Took'].map((x) => h('th', {}, x)))), h('tbody', {}, rows)));
+      }
+    } else if (!result.error) out.push(h('p', { class: 'empty' }, t.status === 'skipped' ? 'It did not run.' : 'It left no steps.'));
+    const y = detail.scrollTop;
+    detail.replaceChildren(...out);
+    detail.scrollTop = y;
+  };
+
+  drawChips();
+  const asked = Number(new URLSearchParams(location.hash.slice(1)).get('t'));
+  const first = tests.find((t) => location.hash && t.index === asked) ?? tests.find((t) => t.status === 'failed') ?? tests.find((t) => t.status === 'flaky') ?? tests[0];
+  if (first) pick(first); else drawList();
+})();
+</script>
+</body>
+</html>
+"#

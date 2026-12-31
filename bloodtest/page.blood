@@ -4,11 +4,17 @@
 namespace bloodtest
 
 /// The services a test body may use.
-pub bundle Access = { std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, Crowd, http.HostLookup }
+pub bundle Access = { std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio, Crowd, http.HostLookup }
 
 /// Why a step failed, with what was wanted and what was there where the step compares.
 @derive(Eq, Show)
-pub struct Fault { pub message: str, pub expected: Option<str> = .None, pub actual: Option<str> = .None }
+pub struct Fault {
+    pub message: str,
+    pub expected: Option<str> = .None,
+    pub actual: Option<str> = .None,
+    /// How far the locator got when its element was not found: each of its steps with how many elements it left, as JSON.
+    pub locator: Option<str> = .None,
+}
 
 fn Fault.new(message: str) -> Fault { Fault { message: message.clone() } }
 
@@ -25,6 +31,8 @@ struct Setup {
     traced: bool,
     regression: bool,
     evidence: str,
+    /// Whether a person steps through the test.
+    debug: bool = false,
     /// The run's own folder, which goes when it ends.
     claims: str,
     secrets: Vec<str>,
@@ -95,6 +103,18 @@ pub linear struct Page {
     tabs: Vec<str>,
     opened: Vec<str>,
     resources: Vec<str>,
+    /// What soft expectations found wrong so far.
+    softs: Vec<str> = [],
+    /// The frames the test has gone into, outermost first, and what the browser has said of every frame's own world.
+    frames: Vec<Frame> = [],
+    worlds: Vec<World> = [],
+    /// The sessions of frames from other sites, each with its frame, and whether the browser was asked to attach them.
+    kin: Vec<(str, str)> = [],
+    attaching: bool = false,
+    /// How deep in named steps the test is.
+    nested: u64 = 0,
+    /// In debug mode: whether the test stops at every step, only where it is told to, or no more.
+    stepping: u64 = 0,
 }
 
 const MOVED_ON: str = "the page went on to another while its picture was taken"
@@ -155,6 +175,7 @@ fn Page.settle<T>(mut p: Page, step: str, started: u64, move result: Result<T, F
         .Ok(value) => {
             p.note(step, ms, .None, visual, requirement)
             if p.fault is .None && !checks && changes_page(step) { p.picture(step, false, false) }
+            if p.setup.debug { p.hold(step, ms, .None, false) }
             .Some(value)
         }
         .Err(fault) => {
@@ -163,6 +184,7 @@ fn Page.settle<T>(mut p: Page, step: str, started: u64, move result: Result<T, F
                 p.failed_step = step.clone()
                 p.fault = .Some(fault)
                 p.picture(step, true, true)
+                if p.setup.debug { p.hold(step, ms, p.fault.clone(), false) }
             }
             .None
         }
@@ -174,7 +196,7 @@ fn Page.note(mut p: Page, step: str, ms: u64, fault: Option<Fault>, visual: str 
     let status = if fault is .None { "passed" } else if ending.is_empty() || p.fault is .Some(_) { "failed" } else { ending }
     let proof = p.proof_field(step, fault is .None)
     if !proof.is_empty() && fault is .None && p.proofs.count > MOST_CHECKS && visual.is_empty() && requirement.is_empty() { return }
-    let line = without("\"title\":${quoted(step)},\"durationMs\":${ms},\"status\":\"${status}\"${fault_json(fault)}${proof}${if p.touched.is_empty() { "" } else { ",\"on\":${p.touched}" }}", p.setup.secrets)
+    let line = without("\"title\":${quoted(step)},\"durationMs\":${ms},\"at\":${p.record.at()},\"status\":\"${status}\"${fault_json(fault)}${proof}${if p.touched.is_empty() { "" } else { ",\"on\":${p.touched}" }}", p.setup.secrets)
     if !visual.is_empty() { line.push(",\"visual\":${visual}") }
     if !requirement.is_empty() { line.push(",\"requirement\":${requirement}") }
     if p.setup.live { say("{\"kind\":\"step\",\"testTitle\":${quoted(p.title)},\"category\":\"bloodtest\",${line}}") }
@@ -190,6 +212,7 @@ fn fault_json(fault: Option<Fault>) -> str {
             let out = ",\"error\":${quoted(f.message)}"
             if f.expected is .Some(want) { out.push(",\"expected\":${quoted(want)}") }
             if f.actual is .Some(got) { out.push(",\"actual\":${quoted(got)}") }
+            if f.locator is .Some(trail) { out.push(",\"locator\":${trail}") }
             out
         }
     }
@@ -229,7 +252,7 @@ fn Page.engine(mut p: Page, fields: str, ms: u64) -> str needs { Access } fails 
                 if value is .Some(v) { p.observed = json_text(at, "got") ?? ""; return v }
                 if json_text(at, "error") is .Some(why) { fail Fault.new(why) }
                 let why = json_text(at, "wait") ?? "it did not answer"
-                last = Fault { message: "${why} after ${ms} ms", expected: .None, actual: json_text(at, "got") }
+                last = Fault { message: "${why} after ${ms} ms", expected: .None, actual: json_text(at, "got"), locator: json_part(at, "trail") }
             }
             .None => std.sys.Clock.sleep(std.time.millis(5))
         }
@@ -248,7 +271,10 @@ fn gone(message: str) -> bool {
 
 /// Runs an expression in the page and returns the text it gives.
 fn Page.evaluate(mut p: Page, script: str, ms: u64) -> str needs { Access } fails { Fault } {
-    let answer = p.send("Runtime.evaluate", "{\"expression\":${quoted(script)},\"awaitPromise\":true,\"returnByValue\":true}", ms)?
+    let (session, context) = p.world()?
+    let inside = if context == 0 { "" } else { ",\"contextId\":${context}" }
+    let asked = p.link.post(session, "Runtime.evaluate", "{\"expression\":${quoted(script)},\"awaitPromise\":true,\"returnByValue\":true${inside}}")?
+    let answer = p.answer(asked, "Runtime.evaluate", ms)?
     let result = answer
     if json_part(result, "exceptionDetails") is .Some(details) {
         let at = details
@@ -279,7 +305,7 @@ fn Page.answer_from(mut p: Page, id: u64, method: str, ms: u64, document: Option
             }
             .Refused { id: got, message } => { if got == id { fail Fault.new("${method}: ${message}") } }
             .Event { method: name, params, session } => {
-                if session.is_empty() { p.heard_browser(name, params) } else if session == p.session || p.tabs.contains(session) || p.aside(session) { p.heard(name, params, session)? }
+                if session.is_empty() { p.heard_browser(name, params) } else if session == p.session || p.tabs.contains(session) || p.aside(session) || p.kin.any({ k => k.0 == session }) { p.heard(name, params, session)? }
                 if document is .Some(shown) && shown != p.documents { fail Fault.new(MOVED_ON) }
             }
         }
@@ -296,6 +322,7 @@ fn Page.heard(mut p: Page, name: str, params: str, session: str) needs { Access 
         let thrown = json_part(inside, "exception") ?? "{}"
         p.page_errors.push(json_text(thrown, "description") ?? (json_text(inside, "text") ?? details))
     }
+    if name.starts_with("Runtime.executionContext") || name.starts_with("Target.") { p.heard_frames(name, params, session)? }
     if name == "Page.frameNavigated" && session == p.session && json_part(json_part(params, "frame") ?? "{}", "parentId") is .None { p.documents += 1 }
     if p.setup.regression && name == "Network.requestWillBeSent" {
         p.observe_resource(json_at(params, "request.url") ?? "")
@@ -380,6 +407,7 @@ pub fn Page.goto(mut p: Page, path: str) needs { Access } {
     let started = std.perf.now_ns()
     let url = p.resource_address(path)
     let result: Result<(), Fault> = try {
+        if p.frames.len() > 0 { fail Fault.new("goto opens a page in the window: use it outside in_frame") }
         p.open()?
         let answer = p.send("Page.navigate", "{\"url\":${quoted(url)}}", p.setup.timeout_ms)?
         if json_text(answer, "errorText") is .Some(why) { fail Fault.new("${url} did not open: ${why}") }
@@ -501,8 +529,8 @@ pub fn Page.answer_requests(mut p: Page, part: str, status: u64, content_type: s
 /// Where an element can be clicked, as the coordinate fields of an input event, once it can be.
 fn Page.point(mut p: Page, at: Locator, presses: u64) -> (str, bool) needs { Access } fails { Fault } {
     let c = p.engine("\"op\":\"point\",\"n\":${presses},\"at\":${at.steps_json()}", p.setup.timeout_ms)?
-    let x = json_part(c, "x") ?? "0"
-    let y = json_part(c, "y") ?? "0"
+    let inner = (std.num.parse_f64(json_part(c, "x") ?? "0") ?? 0.0, std.num.parse_f64(json_part(c, "y") ?? "0") ?? 0.0)
+    let (x, y) = p.in_window(inner.0, inner.1)?
     ("\"x\":${x},\"y\":${y}", (json_part(c, "checked") ?? "") == "true")
 }
 
@@ -728,7 +756,7 @@ fn Page.expect(mut p: Page, step: str, fields: str, want: str) needs { Access } 
         f => {
             let there = match f.actual { .Some(got) => ", got \"${got}\"", .None => "" }
             p.observed = (f.actual ?? "").clone()
-            .Err(Fault { message: "${step}: ${f.message}${there}", expected: .Some(want.clone()), actual: f.actual })
+            .Err(Fault { message: "${step}: ${f.message}${there}", expected: .Some(want.clone()), actual: f.actual, locator: f.locator })
         }
     }
     let seen = p.observed.clone()
@@ -855,6 +883,14 @@ fn Page.capture(mut p: Page, path: str, format: str) needs { Access } fails { Fa
 
 /// A picture of the page in base64.
 fn Page.picture_of(mut p: Page, format: str) -> str needs { Access } fails { Fault } {
+    // A picture is of the window, whichever frame the test is in.
+    let frames = std.mem.take(mut p.frames)
+    let taken: Result<str, Fault> = try { .Ok(p.window_picture(format)?) } catch { f => .Err(f) }
+    p.frames = frames
+    match taken { .Ok(data) => data, .Err(f) => fail f.clone() }
+}
+
+fn Page.window_picture(mut p: Page, format: str) -> str needs { Access } fails { Fault } {
     let last = Fault.new(MOVED_ON)
     for _i in 0..5 {
         let shown = p.documents

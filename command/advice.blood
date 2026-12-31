@@ -1,0 +1,105 @@
+/// What the compiler says, said again for somebody who writes tests and has not learnt Blood.
+namespace command
+
+/// One thing the compiler says, by words of its message, and what to do about it in a test.
+struct Known { has: str, also: str, then: str }
+
+fn known() -> Vec<Known> {
+    [
+        Known { has: "service_wiring", also: "", then: "A function that uses `page` or `t` must say so. Add `needs { bloodtest.Access }` after its parameters:\n      fn sign_in(mut page: bloodtest.Page) needs { bloodtest.Access } { … }" },
+        Known { has: "no method", also: "bloodtest.Page", then: "`page` has no such call. The message lists some that it has; bloodtest/GUIDE.md and docs/COOKBOOK.md list them by what they are for. In Playwright's words: locator(css) is bloodtest.css(css), getByRole is bloodtest.role, toHaveText is page.expect_text." },
+        Known { has: "no method", also: "bloodtest.Locator", then: "A locator has no such call. It can be narrowed with .first(), .last(), .nth(n), .exact(), .with_text(\"…\"), .with(other), .find(other) and .visible(); what is done to it is a call on page, as in page.click(locator)." },
+        Known { has: "leading-dot", also: "", then: "Say the type the value has, on the `let`: `let ids: Vec<str> = []`, `let found: Option<str> = .None`." },
+        Known { has: "dot_call", also: "(", then: "There is no such call on that value. Calls on `page` are listed in bloodtest/GUIDE.md and docs/COOKBOOK.md; locators are made with bloodtest.role, bloodtest.label, bloodtest.text, bloodtest.test_id and bloodtest.css." },
+        Known { has: "no method", also: "", then: "The value has no such call. The message lists some that it has; `blood show NAME` shows the type." },
+        Known { has: "unhandled_failure", also: "", then: "This call can fail. Give it a value to use when it does, with `??`, as in `std.text.parse_i64(text) ?? 0`. Calls on `page` never need this: they fail the test by themselves." },
+        Known { has: "linear", also: "", then: "This value has one owner. Hand `page` on with `mut`, as in `helper(mut page)`, and do not keep it in a list or a struct." },
+        Known { has: "moved", also: "", then: "The value was handed over earlier and is no longer here. Take a copy where it is kept: `name.clone()`." },
+        Known { has: "view", also: "escape", then: "What a function is given is only lent to it. To keep it, or to put it into a list or a struct, take a copy: `name.clone()`." },
+        Known { has: "mismatched", also: "mut", then: "Whoever may change a value says `mut`, in the function and at the call: `fn add(mut page: bloodtest.Page)` and `add(mut page)`." },
+        Known { has: "needs `mut`", also: "", then: "Whoever may change a value says `mut`, in the function and at the call: `fn add(mut page: bloodtest.Page)` and `add(mut page)`." },
+        Known { has: "duplicate_definition", also: "", then: "Two things have the same name in one namespace. Every test file needs a namespace of its own (its first line of code), and shared helpers theirs, such as `namespace support`." },
+        Known { has: "unknown", also: "namespace", then: "A name before a dot is a namespace that no file has. Helpers in support/client.blood with `namespace support` are called as `support.order(…)`." },
+        Known { has: "unresolved", also: "", then: "There is no such name. Things of bloodtest are written with it in front, as in `bloodtest.role(\"button\", \"Add\")`; a helper of another file with its namespace in front, as in `support.order(…)`." },
+        Known { has: "unknown name", also: "", then: "There is no such name. Things of bloodtest are written with it in front, as in `bloodtest.role(\"button\", \"Add\")`; a helper of another file with its namespace in front, as in `support.order(…)`." },
+        Known { has: "still open", also: "", then: "The compiler cannot tell what type this is. An empty list or an empty option says its type on the `let`: `let ids: Vec<str> = []`, `let found: Option<str> = .None`." },
+        Known { has: "untyped_literal", also: "", then: "A number has no type here. Say it on the `let`: `let count: u64 = 0`." },
+        Known { has: "type_mismatch", also: "str", then: "A text was wanted, or given where something else was wanted. A number in a text is `\"$${n}\"`; a text as a number is `std.text.parse_i64(text) ?? 0`." },
+        Known { has: "interpolation", also: "", then: "In a text, `$${…}` puts a value in, so a dollar sign that is meant as one is written `$$`." },
+        Known { has: "expected", also: "`;`", then: "One statement to a line, and no semicolons. Comments are `//`; there is no `/* */`." },
+        Known { has: "keyword", also: "", then: "`test`, `match`, `type`, `where`, `in`, `mut`, `needs` and `fails` are words of the language and cannot name a thing." },
+        Known { has: "closure", also: "", then: "A function written in braces is `{ x => … }`. It cannot be kept in a struct; state what comes before and after tests with t.each(before, after) { … } around them." },
+    ]
+}
+
+/// Calls of Playwright and Cypress that somebody may write from habit, and what bloodtest has for each.
+fn foreign() -> Vec<(str, str)> {
+    [
+        ("getByRole", "bloodtest.role(\"button\", \"Add\"), given to a call on page: page.click(bloodtest.role(\"button\", \"Add\"))"),
+        ("getByText", "bloodtest.text(\"…\")"), ("getByLabel", "bloodtest.label(\"…\")"), ("getByPlaceholder", "bloodtest.placeholder(\"…\")"),
+        ("getByTestId", "bloodtest.test_id(\"…\")"), ("locator", "bloodtest.css(\"…\")"), ("querySelector", "bloodtest.css(\"…\")"),
+        ("toHaveText", "page.expect_text(locator, \"…\")"), ("toContainText", "page.expect_text(locator, \"…\")"), ("toBeVisible", "page.expect_visible(locator)"),
+        ("toHaveCount", "page.expect_count(locator, n)"), ("toHaveURL", "page.expect_url(\"/part\")"), ("toHaveAttribute", "page.expect_attr(locator, \"name\", \"value\")"),
+        ("waitForSelector", "nothing: every action and expectation waits for its element"), ("waitForTimeout", "page.pause(ms), though an expectation that waits is nearly always what is meant"),
+        ("waitFor", "nothing: every action and expectation waits for its element"),
+        ("selectOption", "page.choose(locator, \"option\")"), ("setInputFiles", "page.set_files(locator, [\"path\"])"), ("uncheck", "page.set_checked(locator, false)"),
+        ("check", "page.set_checked(locator, true)"), ("type", "page.fill(locator, \"…\")"), ("visit", "page.goto(\"/path\")"), ("navigate", "page.goto(\"/path\")"),
+        ("contains", "bloodtest.text(\"…\")"), ("should", "an expectation on page, such as page.expect_text(locator, \"…\") or page.expect_visible(locator)"),
+        ("intercept", "page.answer_requests(\"/api/part\", 200, \"application/json\", body) or page.hold_requests(\"/api/part\")"), ("route", "page.answer_requests(\"/api/part\", 200, \"application/json\", body) or page.hold_requests(\"/api/part\")"),
+        ("beforeEach", "t.before_each({ page => … }) { … } around the tests it is for"), ("afterEach", "t.after_each({ page => … }) { … } around the tests it is for"),
+        ("describe", "t.group(\"name\") { … }"), ("expect", "an expectation on page, such as page.expect_text(locator, \"…\") or page.equal(got, wanted, \"what it is\")"),
+    ]
+}
+
+/// The advice for what the compiler said: each piece once, in the order it first applies.
+fn advice(said: str) -> str {
+    let out = ""
+    let given: Vec<str> = []
+    for line in std.text.lines(said) {
+        if !line.contains("rejected") && !line.contains("error") { continue }
+        let answered = false
+        if line.contains("dot_call") || line.contains("unbound_name") || line.contains("no method") {
+            for pair in foreign() {
+                let (theirs, ours) = pair
+                if !line.contains(": ${theirs} ") && !line.contains("`${theirs}`") { continue }
+                let then = "bloodtest has no ${theirs}. It has ${ours}."
+                if !given.any({ one => one == then }) {
+                    given.push(then.clone())
+                    out.push("  - ${then}\n")
+                }
+                answered = true
+                break
+            }
+        }
+        if answered { continue }
+        for k in known() {
+            if !line.contains(k.has) || (!k.also.is_empty() && !line.contains(k.also)) { continue }
+            if !given.any({ one => one == k.then }) {
+                given.push(k.then.clone())
+                out.push("  - ${k.then}\n")
+            }
+            break
+        }
+    }
+    out
+}
+
+test "what the compiler says of a helper without its needs is said in a test's words" {
+    let said = "[check] rejected service_wiring: this call needs `bloodtest.Access`, which the enclosing definition does not hold (orders.sign_in) at specs/orders.spec.blood:4:5"
+    assert advice(said).contains("needs { bloodtest.Access }")
+}
+
+test "advice is given once, however often the compiler says the same" {
+    let said = "[check] rejected unhandled_failure: a\n[check] rejected unhandled_failure: b\n"
+    assert advice(said).split("\n").len() == 2
+}
+
+test "a call of Playwright is answered with bloodtest's own" {
+    let told = advice("[check] rejected dot_call: getByRole (broken.tests) at specs/broken.spec.blood:10:9 (expr 7)")
+    assert told.contains("bloodtest has no getByRole")
+    assert told.contains("bloodtest.role")
+}
+
+test "what the compiler says of something unknown gets no advice" {
+    assert advice("[check] rejected something_new: who knows").is_empty()
+}

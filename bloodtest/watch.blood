@@ -251,7 +251,7 @@ pub fn Page.tell_with(mut p: Page, step: str, value: str) -> str needs { Access 
     let started = std.perf.now_ns()
     let limit = p.setup.timeout_ms + 5_000
     let result: Result<str, Fault> = try {
-        let reply = exchange("", "POST", host, "{\"step\":${quoted(step)},\"value\":${quoted(value)}}", [("Content-Type", "application/json")], limit)?
+        let reply = exchange("", [], "POST", host, "{\"step\":${quoted(step)},\"value\":${quoted(value)}}", [("Content-Type", "application/json")], limit)?
         if reply.status != 200 { fail Fault.new(reply.body) }
         .Ok(reply.body)
     } catch { f => .Err(f) }

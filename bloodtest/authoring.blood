@@ -1,0 +1,313 @@
+/// Tools for writing tests: stepping through one by hand (`--debug` and `page.breakpoint()`), picking a locator for an element
+/// by clicking it, and recording what a person does in the browser as a suite they can edit.
+namespace bloodtest
+
+/// How the person at the terminal steps through a test in debug mode.
+const STEP_EACH: u64 = 0
+const STEP_TO_PAUSE: u64 = 1
+const STEP_NEVER: u64 = 2
+
+/// In the page: `__bloodtestSuggest(el)` names an element as the shortest bloodtest locator that finds it alone, as
+/// code. It tries a test id, a role and name, a label, a placeholder, the element's text and its id, in that order, and
+/// counts with the page's own engine, so the locator it gives finds what was clicked in a test too.
+const SUGGEST: str = r#"(() => {
+  if (globalThis.__bloodtestSuggest) return;
+  const b = globalThis.__bloodtest;
+  const q = (s) => JSON.stringify(String(s).replace(/[\u0000-\u0008\u000b-\u001f]/g, '')).replace(/\$/g, () => '$$');
+  const squash = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+  const found = (steps) => b.find(steps, [document]);
+  const exactly = (code, steps) => [code + '.exact()', steps.map((s, i) => (i === steps.length - 1 ? { ...s, mode: 'exact' } : s))];
+  const both = (code, steps) => [[code, steps], exactly(code, steps)];
+  const candidates = (el) => {
+    const out = [];
+    const id = el.getAttribute('data-testid');
+    if (id) out.push(['bloodtest.test_id(' + q(id) + ')', [{ kind: 'attr', role: 'data-testid', value: id, mode: 'exact' }]]);
+    const role = b.roleOf(el), name = squash(b.nameOf(el));
+    // A field is named by its label: the words of the label alone, not of the field inside it.
+    for (const l of el.labels ?? []) {
+      const copy = l.cloneNode(true);
+      for (const inner of copy.querySelectorAll('input,select,textarea,button')) inner.remove();
+      const t = squash(copy.textContent);
+      if (t && t.length <= 80) out.push(...both('bloodtest.label(' + q(t) + ')', [{ kind: 'label', value: t, mode: 'part' }]));
+    }
+    if (role && name && name.length <= 80) out.push(...both('bloodtest.role(' + q(role) + ', ' + q(name) + ')', [{ kind: 'role', role, value: name, mode: 'part' }]));
+    const ph = el.getAttribute('placeholder');
+    if (ph) out.push(...both('bloodtest.placeholder(' + q(ph) + ')', [{ kind: 'attr', role: 'placeholder', value: ph, mode: 'part' }]));
+    if (role && !name) out.push(['bloodtest.role(' + q(role) + ', "")', [{ kind: 'role', role, value: '', mode: 'part' }]]);
+    const words = squash(el.textContent);
+    if (words && words.length <= 60) out.push(...both('bloodtest.text(' + q(words) + ')', [{ kind: 'text', value: words, mode: 'part' }]));
+    if (el.id && /^[A-Za-z][\w-]*$/.test(el.id)) out.push(['bloodtest.css(' + q('#' + el.id) + ')', [{ kind: 'css', value: '#' + el.id, mode: 'part' }]]);
+    return out;
+  };
+  const path = (el) => {
+    const parts = [];
+    for (let e = el; e && e.nodeType === 1 && e !== document.documentElement; e = e.parentElement) {
+      if (e.id && /^[A-Za-z][\w-]*$/.test(e.id)) { parts.unshift('#' + e.id); break; }
+      const same = e.parentElement ? [...e.parentElement.children].filter((c) => c.tagName === e.tagName) : [e];
+      parts.unshift(e.tagName.toLowerCase() + (same.length > 1 ? ':nth-of-type(' + (same.indexOf(e) + 1) + ')' : ''));
+    }
+    return parts.join(' > ');
+  };
+  globalThis.__bloodtestSuggest = (el) => {
+    const all = candidates(el);
+    for (const [code, steps] of all) { const hits = found(steps); if (hits.length === 1 && hits[0] === el) return code; }
+    for (const [code, steps] of all) { const at = found(steps).indexOf(el); if (at >= 0) return code + '.nth(' + at + ')'; }
+    return 'bloodtest.css(' + q(path(el)) + ')';
+  };
+  globalThis.__bloodtestQuote = q;
+})()"#
+
+/// In the page: outlines the element under the pointer with the locator that would find it, and gives that locator as
+/// code once the person clicks. The click goes no further, so the page does not act on it. Escape gives up.
+const PICK: str = r#"new Promise((done) => {
+  const box = document.createElement('div');
+  const tag = document.createElement('div');
+  box.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;border:2px solid #e0245e;background:rgba(224,36,94,.12);border-radius:3px;transition:all 60ms';
+  tag.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;font:12px ui-monospace,monospace;background:#1d1d1f;color:#fff;padding:4px 7px;border-radius:4px;max-width:80vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
+  document.documentElement.append(box, tag);
+  const at = (e) => { const el = e.composedPath()[0]; return el && el.nodeType === 1 ? el : null; };
+  const over = (e) => {
+    const el = at(e); if (!el || el === box || el === tag) return;
+    const r = el.getBoundingClientRect();
+    Object.assign(box.style, { left: r.left - 2 + 'px', top: r.top - 2 + 'px', width: r.width + 'px', height: r.height + 'px' });
+    tag.textContent = globalThis.__bloodtestSuggest(el);
+    Object.assign(tag.style, { left: Math.max(4, r.left) + 'px', top: (r.bottom + 30 < innerHeight ? r.bottom + 6 : Math.max(4, r.top - 28)) + 'px' });
+  };
+  const stop = (e) => { e.preventDefault(); e.stopImmediatePropagation(); };
+  const end = (value) => {
+    removeEventListener('pointermove', over, true);
+    for (const kind of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) removeEventListener(kind, stop, true);
+    removeEventListener('click', click, true); removeEventListener('keydown', key, true);
+    box.remove(); tag.remove(); done(value);
+  };
+  const click = (e) => { stop(e); const el = at(e); end(el ? globalThis.__bloodtestSuggest(el) : ''); };
+  const key = (e) => { if (e.key === 'Escape') { stop(e); end(''); } };
+  addEventListener('pointermove', over, true);
+  for (const kind of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) addEventListener(kind, stop, true);
+  addEventListener('click', click, true); addEventListener('keydown', key, true);
+})"#
+
+/// In the page, on every document of the tab being recorded: tells `__bloodtestRecord` what the person does, as JSON.
+/// Fields are told when they change, and once more before Enter, so a form sent with Enter keeps what was typed. A click
+/// with Alt held is an expectation of the element's text, and the page does not see it.
+const RECORD: str = r#"(() => {
+  if (globalThis.__bloodtestRecording || window.top !== window) return;
+  globalThis.__bloodtestRecording = true;
+  const send = (o) => { try { globalThis.__bloodtestRecord(JSON.stringify(o)); } catch {} };
+  const name = (el) => globalThis.__bloodtestSuggest(el);
+  const squash = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+  const target = (e) => {
+    let el = e.composedPath()[0];
+    if (el && el.nodeType !== 1) el = el.parentElement;
+    return el ? el.closest('a,button,input,select,textarea,summary,[role],[data-testid],[onclick],label') ?? el : null;
+  };
+  const typed = new WeakMap();
+  const FIELDS = ['INPUT', 'TEXTAREA'];
+  const pressable = (el) => !(FIELDS.includes(el.tagName) && !['button', 'submit', 'reset', 'image'].includes(el.type)) && el.tagName !== 'SELECT' && el.tagName !== 'OPTION';
+  const fill = (el) => {
+    if (typed.get(el) === el.value) return;
+    typed.set(el, el.value);
+    send({ kind: 'fill', at: name(el), value: el.value, secret: el.type === 'password' });
+  };
+  addEventListener('click', (e) => {
+    const el = target(e); if (!el) return;
+    if (e.altKey) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      send({ kind: 'expect', at: name(el), value: squash(el.textContent).slice(0, 80) });
+      return;
+    }
+    if (!pressable(el) || (el.tagName === 'LABEL' && el.control)) return;
+    send({ kind: 'click', at: name(el) });
+  }, true);
+  for (const kind of ['pointerdown', 'mousedown', 'mouseup', 'pointerup']) addEventListener(kind, (e) => { if (e.altKey) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
+  addEventListener('change', (e) => {
+    const el = target(e); if (!el) return;
+    if (el.tagName === 'SELECT') send({ kind: 'choose', at: name(el), value: squash(el.selectedOptions[0]?.textContent) });
+    else if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) send({ kind: 'check', at: name(el), on: el.checked });
+    else if (FIELDS.includes(el.tagName) && el.type !== 'file') fill(el);
+  }, true);
+  addEventListener('keydown', (e) => {
+    const el = target(e);
+    if (e.key !== 'Enter' || !el || el.tagName !== 'INPUT') return;
+    fill(el);
+    send({ kind: 'press', value: 'Enter' });
+  }, true);
+})()"#
+
+/// Holds a test after a step in debug mode, until the person at the terminal lets it go on: after every step, or only
+/// at `page.breakpoint()` and at a failure once they have said to run on. The time held is not the test's.
+fn Page.hold(mut p: Page, step: str, ms: u64, fault: Option<Fault>, asked: bool) needs { Access } {
+    if !p.setup.debug || p.stepping == STEP_NEVER { return }
+    if p.stepping == STEP_TO_PAUSE && fault is .None && !asked { return }
+    let held = std.sys.Clock.now()
+    let said = match fault {
+        .Some(f) => "✗ ${step}: ${f.message}"
+        .None => if asked { "⏸ page.breakpoint()" } else { "✓ ${step} (${ms} ms)" }
+    }
+    p.show_banner(said)
+    loop {
+        let answer = try { ask_runner("{\"kind\":\"pause\",\"title\":${quoted(p.title)},\"step\":${quoted(said)}}")? } catch { std.sys.IoError { .. } => "q" }
+        let word = answer.trim().lower()
+        if word == "p" {
+            let picked = try { p.pick_one()? } catch { f => "the element could not be picked: ${f.message}" }
+            std.sys.Stdio.eprintln("    ${if picked.is_empty() { "nothing was picked" } else { picked }}")
+            continue
+        }
+        if word == "c" { p.stepping = STEP_TO_PAUSE }
+        if word == "q" { p.stepping = STEP_NEVER }
+        break
+    }
+    p.show_banner("")
+    p.until += std.sys.Clock.now() - held
+}
+
+/// Stops the test here in debug mode, with the browser as it is, until the person at the terminal lets it go on. It
+/// does nothing in any other run, so it may stay in a test that runs in CI.
+pub fn Page.breakpoint(mut p: Page) needs { Access } {
+    if !p.ok() || !p.setup.debug { return }
+    p.hold("page.breakpoint()", 0, .None, true)
+}
+
+/// A note at the foot of the window saying where the test is held, or none. It sits in a closed shadow root, so no
+/// locator of the test finds it.
+fn Page.show_banner(mut p: Page, said: str) needs { Access } {
+    if p.session.is_empty() { return }
+    let script = "(() => { document.getElementById('__bloodtest_hold')?.remove(); const said = ${quoted(said)}; if (!said) return ''; const host = document.createElement('div'); host.id = '__bloodtest_hold'; host.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:2147483647;pointer-events:none'; const root = host.attachShadow({ mode: 'closed' }); const bar = document.createElement('div'); bar.textContent = 'bloodtest  ' + said + '   (answer in the terminal)'; bar.style.cssText = 'font:13px ui-monospace,monospace;background:#1d1d1f;color:#fff;padding:6px 10px;opacity:.92;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'; root.append(bar); document.documentElement.append(host); return ''; })()"
+    let _ = try { p.evaluate(script, 2_000)? } catch { _ => "" }
+}
+
+/// Waits for the person to click an element in the browser, and gives the locator that finds it, as code.
+fn Page.pick_one(mut p: Page) -> str needs { Access } fails { Fault } {
+    p.open()?
+    std.sys.Stdio.eprintln("    click an element in the browser (Escape gives up)")
+    let _ = p.evaluate("(globalThis.__bloodtest ? '' : (${ENGINE}, '')) + (${SUGGEST}, '')", 5_000)?
+    p.evaluate(PICK, 600_000)?
+}
+
+/// What a person did while being recorded, as a line of a test.
+fn recorded_line(said: str) -> str {
+    let kind = json_text(said, "kind") ?? ""
+    let at = json_text(said, "at") ?? ""
+    let value = blood_text(json_text(said, "value") ?? "")
+    match kind {
+        "click" => "page.click(${at})"
+        "fill" => if json_part(said, "secret") == .Some("true") {
+            "page.fill(${at}, std.sys.Env.var_non_empty(\"BLOODTEST_PASSWORD\") ?? \"\") // the password typed is not written down"
+        } else { "page.fill(${at}, ${value})" }
+        "choose" => "page.choose(${at}, ${value})"
+        "check" => "page.set_checked(${at}, ${json_part(said, "on") ?? "true"})"
+        "press" => "page.press(${value})"
+        "expect" => "page.expect_text(${at}, ${value})"
+        _ => ""
+    }
+}
+
+/// Text as a Blood string, quotes included: as JSON, with a dollar sign written twice.
+fn blood_text(s: str) -> str { quoted(s).replace("$$", "$$$$") }
+
+/// The suite file a recording makes: one test, its namespace taken from the file's name.
+fn recorded_suite(out: str, url: str, start: str, lines: Vec<str>) -> str {
+    let parts = out.split("/")
+    let leaf = parts[parts.len() - 1].clone()
+    let stem = leaf.split(".")[0].clone()
+    let space = ""
+    for b in std.bytes.of_str(stem.lower()) {
+        let letter = (b >= 97 && b <= 122) || (b >= 48 && b <= 57 && !space.is_empty())
+        space.push(if letter { std.text.from_utf8_lossy([b]) } else { "_" })
+    }
+    if space.is_empty() || space == "_" { space = "recorded" }
+    let body = ""
+    for line in lines { body.push("        ${line}\n") }
+    "/// Recorded with `bloodtest record` from ${url}. Edit it as you would any test: name it for what it checks, and\n/// keep the expectations (Alt+click while recording) that say what should be true.\nnamespace ${space}\n\npub fn tests(mut t: bloodtest.Suite) needs { bloodtest.Access } {\n    t.test(${blood_text("works as recorded at ${url}")}) { page =>\n        page.goto(${blood_text(start)})\n${body}    }\n}\n"
+}
+
+/// Where the authoring tools' page goes, and what of a run it needs.
+fn authoring_page(base: str) -> Page needs { Access } {
+    let p = Page.new(Setup { base: base.clone(), timeout_ms: 30_000, expect_ms: 5_000, headers: [], width: 1280, height: 800, live: false, traced: false, regression: false, evidence: "", claims: "", secrets: [] })
+    p.begin("authoring", std.sys.Clock.now() + 86_400_000_000_000)
+    p
+}
+
+/// Opens a browser with its window shown at `url`, for a person to work in, with `p` as its page.
+fn open_for_person(mut p: Page, browser: str, folder: str, url: str, scripts: Vec<str>, binding: str) -> Browser needs { RunnerAccess } fails { Fault } {
+    let up = launch_browser(browser, folder, true, false, false)?
+    let result: Result<(), Fault> = try {
+        p.link.connect_to(up.url)?
+        p.open()?
+        if !binding.is_empty() { let _ = p.send("Runtime.addBinding", "{\"name\":${quoted(binding)}}", 5_000)? }
+        for s in scripts { let _ = p.send("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quoted(s)}}", 5_000)? }
+        .Ok(())
+    } catch { f => .Err(f) }
+    if result is .Err(f) { up.child.abort(); fail f.clone() }
+    p.goto(url)
+    up
+}
+
+/// The page, the browser and the folder of an authoring tool, or why there are none.
+fn person_browser(mut p: Page, tool: str, browser: str, url: str, scripts: Vec<str>, binding: str) -> Option<(Browser, str)> needs { RunnerAccess } {
+    let made: Result<(Browser, str), Fault> = try {
+        let folder = scratch_folder()?
+        .Ok((open_for_person(mut p, browser, folder, url, scripts, binding)?, folder))
+    } catch { f => .Err(f) }
+    match move made {
+        .Ok(both) => .Some(both)
+        .Err(f) => { std.sys.Stdio.eprintln("bloodtest ${tool}: ${f.message}"); .None }
+    }
+}
+
+/// Records what a person does in a browser at `url` as a test in `out`, which is written again after each action, so
+/// stopping with Ctrl-C keeps everything. It ends when the window is closed. A path in the test starts from `base`
+/// when the address does.
+pub fn record(browser: str, url: str, out: str, base: str) -> u8 needs { RunnerAccess } {
+    let p = authoring_page("")
+    let made = person_browser(mut p, "record", browser, url, [SUGGEST, RECORD], "__bloodtestRecord")
+    let (up, folder) = match move made { .Some((b, f)) => (b, f), .None => { p.close(); return 2 } }
+    let start = if !base.is_empty() && url.starts_with(base) && url.len() > base.len() { url[base.len()..].clone() } else { url.clone() }
+    let lines: Vec<str> = []
+    folders_for(out)
+    let written = try { std.sys.write_text(out, recorded_suite(out, url, start, lines))?; true } catch { _ => false }
+    if !written { std.sys.Stdio.eprintln("bloodtest record: ${out} cannot be written"); up.child.abort(); p.close(); return 2 }
+    std.sys.Stdio.eprintln("Recording into ${out}. Work in the browser; Alt+click an element to expect its text. Close the window, or press Ctrl-C, to stop.")
+    let ended = false
+    while !ended {
+        let heard: Result<Heard, Fault> = try { .Ok(p.link.next("record", http.read_deadline(std.sys.Clock.now(), 1_000))?) } catch { f => .Err(f) }
+        match move heard {
+            .Ok(.Event { method, params, session }) => {
+                if method == "Runtime.bindingCalled" && session == p.session && json_text(params, "name") == .Some("__bloodtestRecord") {
+                    let line = recorded_line(json_text(params, "payload") ?? "{}")
+                    if line.is_empty() { continue }
+                    std.sys.Stdio.eprintln("  ${line}")
+                    lines.push(line)
+                    let _ = try { std.sys.write_text(out, recorded_suite(out, url, start, lines))?; true } catch { _ => false }
+                }
+                if (method == "Target.detachedFromTarget" && json_text(params, "sessionId") == .Some(p.session.clone())) || method == "Inspector.detached" { ended = true }
+                if method == "Target.targetDestroyed" { ended = true }
+            }
+            .Ok(_) => {}
+            .Err(f) => { if !f.message.contains("timed out") && !f.message.contains("no answer") { ended = true } }
+        }
+    }
+    std.sys.Stdio.eprintln("Recorded ${lines.len()} step${if lines.len() == 1 { "" } else { "s" }} into ${out}.")
+    up.child.abort()
+    p.close()
+    clear_away(folder)
+    0
+}
+
+/// Opens a browser at `url` and, each time a person clicks an element, prints the locator that finds it. It ends when
+/// the window is closed, or with Escape.
+pub fn pick(browser: str, url: str) -> u8 needs { RunnerAccess } {
+    let p = authoring_page("")
+    let made = person_browser(mut p, "pick", browser, url, [SUGGEST], "")
+    let (up, folder) = match move made { .Some((b, f)) => (b, f), .None => { p.close(); return 2 } }
+    std.sys.Stdio.eprintln("Click an element in the browser to see its locator. Escape or closing the window ends.")
+    loop {
+        let picked = try { p.evaluate(PICK, 3_600_000)? } catch { _ => "" }
+        if picked.is_empty() { break }
+        say(picked)
+    }
+    up.child.abort()
+    p.close()
+    clear_away(folder)
+    0
+}
