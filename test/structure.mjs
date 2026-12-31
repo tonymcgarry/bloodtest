@@ -46,8 +46,12 @@ const server = createServer((req, res) => {
 await new Promise((done) => server.listen(0, "::", done));
 const url = `http://127.0.0.1:${server.address().port}`;
 const scratch = mkdtempSync(join(tmpdir(), "bloodtest-"));
-// A site with a certificate of its own authority, as a staging system has.
-execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", join(scratch, "key.pem"), "-out", join(scratch, "cert.pem"), "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"], { stdio: "ignore" });
+// A site with a leaf certificate signed by its own CA, as a staging system has (`tls.awslc` rejects CA:TRUE leaves).
+writeFileSync(join(scratch, "ca.cnf"), "[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\n[dn]\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n");
+writeFileSync(join(scratch, "leaf.ext"), "[v3_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n");
+execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", join(scratch, "ca-key.pem"), "-out", join(scratch, "ca.pem"), "-days", "2", "-subj", "/CN=Bloodtest Test CA", "-config", join(scratch, "ca.cnf")], { stdio: "ignore" });
+execFileSync("openssl", ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", join(scratch, "key.pem"), "-out", join(scratch, "leaf.csr"), "-subj", "/CN=localhost"], { stdio: "ignore" });
+execFileSync("openssl", ["x509", "-req", "-in", join(scratch, "leaf.csr"), "-CA", join(scratch, "ca.pem"), "-CAkey", join(scratch, "ca-key.pem"), "-CAcreateserial", "-out", join(scratch, "cert.pem"), "-days", "2", "-extfile", join(scratch, "leaf.ext"), "-extensions", "v3_leaf"], { stdio: "ignore" });
 const secure = createSecureServer({ key: readFileSync(join(scratch, "key.pem")), cert: readFileSync(join(scratch, "cert.pem")) }, (req, res) => {
   let text = "";
   req.setEncoding("utf8").on("data", (chunk) => { text += chunk; }).on("end", () => {
@@ -60,7 +64,7 @@ const secure = createSecureServer({ key: readFileSync(join(scratch, "key.pem")),
 await new Promise((done) => secure.listen(0, "::", done));
 const run = (program, args) => new Promise((done, fail) => {
   let log = "";
-  const child = spawn(program, ["--browser", browser, "--base-url", url, "--action-timeout", "3000", "--expect-timeout", "1500", ...(process.env.WORKERS ? ["--workers", process.env.WORKERS] : []), ...args], { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, BLOODTEST_HEADERS: JSON.stringify({ "x-run-id": "run-7" }), BLOODTEST_CA: join(scratch, "cert.pem") } });
+  const child = spawn(program, ["--browser", browser, "--base-url", url, "--action-timeout", "3000", "--expect-timeout", "1500", ...(process.env.WORKERS ? ["--workers", process.env.WORKERS] : []), ...args], { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, BLOODTEST_HEADERS: JSON.stringify({ "x-run-id": "run-7" }), BLOODTEST_CA: join(scratch, "ca.pem") } });
   child.stderr.setEncoding("utf8").on("data", (chunk) => { log += chunk; });
   child.on("error", fail).on("close", (code) => done({ code, log }));
 });
