@@ -123,7 +123,7 @@ try {
   assert.match(junit, /<failure message="[^"]*2 soft expectations failed/);
   assert.match(junit, /<property name="tags" value="smoke"\/>/);
   assert.match(junit, /<skipped message="in quarantine: the price service is being replaced; it failed:/);
-  execFileSync("xmllint", ["--noout", files.junit]);
+  execFileSync("python3", ["-c", "import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])", files.junit]);
 
   // Allure.
   const results = readdirSync(files.allure).filter((name) => name.endsWith("-result.json")).map((name) => JSON.parse(readFileSync(join(files.allure, name), "utf8")));
