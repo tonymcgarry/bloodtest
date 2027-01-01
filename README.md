@@ -1,8 +1,10 @@
 # bloodtest
 
+[![CI](https://github.com/tonymcgarry/bloodtest/actions/workflows/ci.yml/badge.svg)](https://github.com/tonymcgarry/bloodtest/actions/workflows/ci.yml)
+
 A browser and API test runner written in [Blood](https://github.com/anomalyco/blood). A suite compiles to one program, which starts the browser, runs the tests side by side and writes the report.
 
-It is early: version 0.2, on Blood 0.0.28, a language that is itself pre-alpha. See [what it can't do yet](#not-there-yet), the [changelog](CHANGELOG.md), and [what a version promises](COMPATIBILITY.md) when Blood changes. MIT licensed.
+It is early: [version 0.2.0](https://github.com/tonymcgarry/bloodtest/releases/tag/v0.2.0), on Blood 0.0.28, a language that is itself pre-alpha. See [what it can't do yet](#not-there-yet), the [changelog](CHANGELOG.md), and [what a version promises](COMPATIBILITY.md) when Blood changes. MIT licensed.
 
 | | |
 | --- | --- |
@@ -12,19 +14,22 @@ It is early: version 0.2, on Blood 0.0.28, a language that is itself pre-alpha. 
 | [CI](docs/CI.md) | GitHub Actions, GitLab, Jenkins, Azure DevOps, Docker, TestRail, Xray, Allure |
 | [Editor](docs/EDITOR.md) | Completion for `page.` and errors as you type |
 
+![HTML trace viewer showing a failing locator inside an iframe, timeline, and step screenshot with card fields masked](docs/images/report-failure.png)
+
+*Self-contained HTML report (`--html report.html`): timeline, step pictures with sensitive fields masked, network calls, and the locator trail showing which step stopped matching.*
+
 ## Set up
 
 Blood runs on Linux (x86-64 and arm64) and on macOS 15 on Apple silicon. Compiling needs Clang 16 or newer.
 
-```bash
-git clone https://github.com/tonymcgarry/bloodtest
-```
+Download a prebuilt archive from [Releases](https://github.com/tonymcgarry/bloodtest/releases) (Linux x86-64/arm64, macOS arm64), or install from source:
 
 ```bash
+git clone https://github.com/tonymcgarry/bloodtest
 cd bloodtest && ./install.sh
 ```
 
-That installs the Blood version `workspace.blood` pins into `~/.blood`, and the `bloodtest` command with its library into `~/.bloodtest`. Put it on your path, and ask it what the machine has:
+That installs the Blood version `workspace.blood` pins (0.0.28) into `~/.blood`, and the `bloodtest` command with its library into `~/.bloodtest`. Put it on your path, and ask it what the machine has:
 
 ```bash
 export PATH="$HOME/.bloodtest/bin:$PATH"
@@ -33,7 +38,14 @@ bloodtest doctor
 
 You also need a browser: any Chromium, Chrome or Edge, which `bloodtest` finds by itself, or [Blood Browser](https://bloodbrowser.context.dev/), which is faster.
 
-On Windows and on Intel Macs, use the [Docker image](docs/CI.md#docker): Blood's Windows support is experimental.
+Or run it in **Docker** (Blood, `bloodtest` and Chromium included — also the way to run on Windows and on Intel Macs) or via the **GitHub Action** (`uses: tonymcgarry/bloodtest@v0.2.0`):
+
+```bash
+docker run --rm -v "$PWD/tests:/tests" --network host \
+  ghcr.io/tonymcgarry/bloodtest:0.2.0 run /tests --base-url http://127.0.0.1:3000
+```
+
+See [docs/CI.md](docs/CI.md) for GitHub Actions, GitLab, Jenkins, Azure DevOps, TestRail, Xray and Allure recipes.
 
 ## Write tests in your own project
 
@@ -150,7 +162,7 @@ pub fn main() -> u8 {
 | `--evidence DIR` | Keep what every test did: pictures, and each call with its answer |
 | `--live` | Print each step as a JSON line while the suite runs |
 
-Set `BLOODTEST_HEADERS` to a JSON object to send those headers with every request, from the page and from `page.request`.
+Set `BLOODTEST_HEADERS` to a JSON object to send those headers with every request, from the page and from `page.request`. HTTPS calls from `page.request` use Blood's built-in AWS-LC TLS 1.3 (`tls.awslc`) with the OS trust store; set `BLOODTEST_CA` to a PEM file to trust an extra certificate authority (such as a staging CA), or `BLOODTEST_RELAY` to route through an explicit HTTP relay (for a proxy or a TLS 1.2-only host).
 
 ## Run affected tests
 
@@ -237,6 +249,10 @@ The runner starts with one test for each core and looks at the machine ten times
 ## Flaky tests
 
 With `--retries 2` a failed test runs again, up to twice. One that then passes is reported as flaky and does not fail the run. bloodtest keeps both attempts and compares them: the first step that went differently, a call that answered 503 in one run and 200 in the other or took far longer, a call made in only one of them, a page error. The reasons are in the summary, in every report, and in `bloodtest.flaky` of the JSON.
+
+![HTML report comparing a flaky test's failing and passing attempts](docs/images/report-flaky.png)
+
+*A flaky test in the HTML report: both attempts are kept alongside the specific network, timing and text differences between the failing and passing runs.*
 
 `--quarantine quarantine.json` names tests that are known to fail, each with a reason and a date. They run and are reported, but do not fail the run until the date has passed.
 
