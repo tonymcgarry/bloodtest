@@ -2,6 +2,10 @@
 
 What changed in each release, newest first. [COMPATIBILITY.md](COMPATIBILITY.md) says what a version number promises.
 
+## Unreleased
+
+- Redesigned the offline HTML report with a test explorer, clearer failure and locator details, separate trace and network views, larger expandable snapshots, and a responsive layout. Refreshed the README screenshots and added a link to an interactive example report ([docs/report-preview.html](docs/report-preview.html)).
+
 ## 0.2.0 (2027-01-01)
 
 Built on Blood 0.0.28.

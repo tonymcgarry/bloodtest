@@ -16,7 +16,7 @@ It is early: [version 0.2.0](https://github.com/tonymcgarry/bloodtest/releases/t
 
 ![HTML trace viewer showing a failing locator inside an iframe, timeline, and step screenshot with card fields masked](docs/images/report-failure.png)
 
-*Self-contained HTML report (`--html report.html`): timeline, step pictures with sensitive fields masked, network calls, and the locator trail showing which step stopped matching.*
+*Self-contained HTML report (`--html report.html`): timeline, step pictures with sensitive fields masked, network calls, and the locator trail showing which step stopped matching. [Open the interactive report](https://tonymcgarry.github.io/bloodtest/report-preview.html).*
 
 ## Set up
 
@@ -243,6 +243,10 @@ The runner starts with one test for each core and looks at the machine ten times
 ## Reports
 
 `--html report.html` writes one file you can open, attach to a ticket or keep as a CI artifact. For each test it has a timeline, the steps with a picture of the page after each, every network and API call with its answer, and for a failure what was wanted and what was there. When a locator found nothing, it shows each part of the locator with how many elements were left after it, so you can see which part stopped matching. A flaky test shows both attempts and what differed between them.
+
+Use the test explorer to filter by result or search for a test, file or tag. Switch between **Trace** and **Network**, use the arrow keys in the step list, and click a page snapshot to expand it. The report works offline, including its screenshots.
+
+[Open the example report](https://tonymcgarry.github.io/bloodtest/report-preview.html) to try it: the run behind the screenshots above, with a failing iframe locator, a flaky retry, soft expectations, quarantine and HTTPS API calls. It is the same single file `--html` writes, also kept in [`docs/report-preview.html`](docs/report-preview.html), and still works offline after you download it.
 
 `--junit` and `--allure` write the same results for [CI systems and test management](docs/CI.md).
 
