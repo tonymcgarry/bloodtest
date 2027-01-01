@@ -8,8 +8,8 @@
 set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 version="$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' "$repo/workspace.blood")"
-# The installer of v0.0.23. A new pin needs the digest of its own tag's tools/install/install.sh.
-digest=efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
+# The installer of v0.0.28. A new pin needs the digest of its own tag's tools/install/install.sh.
+digest=29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251
 
 installer="$(mktemp)"
 trap 'rm -f "$installer"' EXIT

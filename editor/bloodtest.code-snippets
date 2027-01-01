@@ -1,0 +1,83 @@
+{
+  "bloodtest: test file": {
+    "scope": "blood",
+    "prefix": "btfile",
+    "description": "A whole test file",
+    "body": [
+      "namespace ${1:${TM_FILENAME_BASE/[^A-Za-z0-9]+.*$//}}",
+      "",
+      "pub fn tests(mut t: bloodtest.Suite) needs { bloodtest.Access } {",
+      "    t.test(\"${2:what it checks}\") { page =>",
+      "        page.goto(\"${3:/}\")",
+      "        $0",
+      "    }",
+      "}"
+    ]
+  },
+  "bloodtest: test": {
+    "scope": "blood",
+    "prefix": "bttest",
+    "description": "A test",
+    "body": ["t.test(\"${1:what it checks}\") { page =>", "    $0", "}"]
+  },
+  "bloodtest: group": {
+    "scope": "blood",
+    "prefix": "btgroup",
+    "description": "A group of tests; a word that starts with @ in its name is a tag",
+    "body": ["t.group(\"${1:name}\") { g =>", "    g.test(\"${2:what it checks}\") { page =>", "        $0", "    }", "}"]
+  },
+  "bloodtest: before and after each": {
+    "scope": "blood",
+    "prefix": "bteach",
+    "description": "Before and after each test inside the braces",
+    "body": ["t.each({ page => ${1:page.goto(\"/\")} }, { page => ${2:page.expect_no_errors()} }) { g =>", "    $0", "}"]
+  },
+  "bloodtest: before all": {
+    "scope": "blood",
+    "prefix": "btall",
+    "description": "Once before all tests inside the braces, however many workers there are",
+    "body": ["t.before_all(\"${1:what is made}\", { page => ${2} }) { g =>", "    $0", "}"]
+  },
+  "bloodtest: step": {
+    "scope": "blood",
+    "prefix": "btstep",
+    "description": "A named step",
+    "body": ["page.step(\"${1:what it does}\") { p =>", "    $0", "}"]
+  },
+  "bloodtest: soft expectation": {
+    "scope": "blood",
+    "prefix": "btsoft",
+    "description": "An expectation that does not stop the test when it fails",
+    "body": ["page.soft { p => p.expect_text(${1:locator}, \"${2:text}\") }"]
+  },
+  "bloodtest: in frame": {
+    "scope": "blood",
+    "prefix": "btframe",
+    "description": "Work inside an iframe",
+    "body": ["page.in_frame(bloodtest.css(\"${1:iframe}\")) { frame =>", "    $0", "}"]
+  },
+  "bloodtest: role": { "scope": "blood", "prefix": "btrole", "description": "By role and accessible name", "body": ["bloodtest.role(\"${1|button,link,heading,textbox,checkbox,combobox,dialog,status,alert,tab,row,cell,listitem,img,navigation|}\", \"${2:name}\")"] },
+  "bloodtest: label": { "scope": "blood", "prefix": "btlabel", "description": "A field by its label", "body": ["bloodtest.label(\"${1:label}\")"] },
+  "bloodtest: text": { "scope": "blood", "prefix": "bttext", "description": "The smallest element holding the text", "body": ["bloodtest.text(\"${1:text}\")"] },
+  "bloodtest: test id": { "scope": "blood", "prefix": "btid", "description": "By data-testid", "body": ["bloodtest.test_id(\"${1:id}\")"] },
+  "bloodtest: css": { "scope": "blood", "prefix": "btcss", "description": "By a CSS selector", "body": ["bloodtest.css(\"${1:selector}\")"] },
+  "bloodtest: goto": { "scope": "blood", "prefix": "btgoto", "description": "Open a page", "body": ["page.goto(\"${1:/}\")"] },
+  "bloodtest: click": { "scope": "blood", "prefix": "btclick", "description": "Click", "body": ["page.click(bloodtest.role(\"${1:button}\", \"${2:name}\"))"] },
+  "bloodtest: fill": { "scope": "blood", "prefix": "btfill", "description": "Fill a field", "body": ["page.fill(bloodtest.label(\"${1:label}\"), \"${2:value}\")"] },
+  "bloodtest: expect text": { "scope": "blood", "prefix": "bttextis", "description": "Expect an element to hold a text", "body": ["page.expect_text(${1:locator}, \"${2:text}\")"] },
+  "bloodtest: expect visible": { "scope": "blood", "prefix": "btvisible", "description": "Expect an element to be visible", "body": ["page.expect_visible(${1:locator})"] },
+  "bloodtest: expect count": { "scope": "blood", "prefix": "btcount", "description": "Expect so many elements", "body": ["page.expect_count(${1:locator}, ${2:1})"] },
+  "bloodtest: expect url": { "scope": "blood", "prefix": "bturl", "description": "Expect the address to hold a part", "body": ["page.expect_url(\"${1:/path}\")"] },
+  "bloodtest: request": {
+    "scope": "blood",
+    "prefix": "btrequest",
+    "description": "An API call with its status checked",
+    "body": ["let ${1:reply} = page.request(\"${2|GET,POST,PUT,PATCH,DELETE|}\", \"${3:/api/}\", \"${4}\")", "page.expect_status(${1:reply}, ${5:200})"]
+  },
+  "bloodtest: helper": {
+    "scope": "blood",
+    "prefix": "bthelper",
+    "description": "A helper that takes page; call it as name(mut page)",
+    "body": ["pub fn ${1:name}(mut page: bloodtest.Page) needs { bloodtest.Access } {", "    $0", "}"]
+  }
+}

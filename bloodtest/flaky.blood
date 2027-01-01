@@ -1,0 +1,215 @@
+/// Tests that do not always end the same way: a failure is run again, one that then passes is flaky and not failed,
+/// and the report says what differed between the run that failed and the one that passed. A test known to be flaky
+/// can be put in quarantine, where it still runs and is still reported, and no longer fails the run.
+namespace bloodtest
+
+/// The most differences that are told of one flaky test.
+const MOST_FLAKY_REASONS: u64 = 8
+
+/// How much longer a step or a call has to take, in milliseconds and as a factor, to be told of.
+const SLOWER_MS: u64 = 150
+const SLOWER_TIMES: u64 = 3
+
+/// The names of the two runs that are held against each other.
+const FAILED_RUN: str = "the run that failed"
+const PASSED_RUN: str = "the run that passed"
+
+/// A test in quarantine: by its title or its case id, why, and the day the quarantine ends, as 2027-01-31, or none.
+@derive(std.Json)
+struct Quarantined { title: str = "", case: str = "", reason: str = "", until: str = "" }
+
+/// Runs what failed again, up to `--retries` times, in the same browser. Every attempt is kept.
+fn Run.retry(mut run: Run) needs { RunnerAccess } {
+    for n in 1..run.options.retries + 1 {
+        let only: Vec<str> = []
+        let failing: Vec<Outcome> = []
+        let kept: Vec<Outcome> = []
+        for o in run.outcomes {
+            if o.status == "failed" { only.push("${o.index}"); failing.push(o.clone()) } else { kept.push(o.clone()) }
+        }
+        if only.len() == 0 { return }
+        std.sys.Stdio.eprintln("  retry ${n} of ${run.options.retries}: ${counted(only.len(), "test")}")
+        run.outcomes = []
+        run.tests = only.len()
+        run.attempt = "retry${n}"
+        run.pass("retry${n}", std.text.join(only, ","))
+        for o in mut run.outcomes {
+            for original in failing {
+                if original.index != o.index { continue }
+                o.first_result = earlier_attempts(original)
+                o.tries = original.tries + 1
+                if o.status == "passed" {
+                    o.note = "flaky: it failed, and passed on retry ${n}"
+                    o.differences = flaky_differences(original, o)
+                }
+                break
+            }
+        }
+        // A test the retry never got to keeps the result it had.
+        for o in failing {
+            if !run.outcomes.any({ again => again.index == o.index }) { run.outcomes.push(o.clone()) }
+        }
+        for o in kept { run.outcomes.push(o.clone()) }
+    }
+    run.attempt = ""
+}
+
+/// The attempts before this one, as the report lists them.
+fn earlier_attempts(original: Outcome) -> str {
+    if original.first_result.is_empty() { attempt_json(original, 0) } else { "${original.first_result},${attempt_json(original, original.tries)}" }
+}
+
+/// A step with the steps inside it, in the order they ran.
+fn flat_steps(steps: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in steps {
+        out.push(s.clone())
+        for inner in flat_steps(json_items(json_part(s, "steps") ?? "[]")) { out.push(inner.clone()) }
+    }
+    out
+}
+
+/// A call as evidence keeps it.
+struct KeptCall { kind: str, title: str, status: str, ms: u64, body: str }
+
+fn kept_calls(line: str) -> Vec<KeptCall> needs { std.sys.Fs } {
+    let path = json_text(line, "evidence") ?? ""
+    let out: Vec<KeptCall> = []
+    if path.is_empty() { return out }
+    for c in json_items(json_part(read_or_empty(path), "calls") ?? "[]") {
+        let answer = json_part(c, "answer") ?? "{}"
+        out.push(KeptCall { kind: json_text(c, "kind") ?? "", title: json_text(c, "title") ?? "", status: json_part(answer, "status") ?? "0", ms: json_number(c, "ms"), body: json_text(answer, "body") ?? "" })
+    }
+    out
+}
+
+/// Whether two calls are the same one. The browser does not always tell how a page's first call was made, only where to.
+fn same_call(a: str, b: str) -> bool {
+    if a == b { return true }
+    let unknown = "${SOME_METHOD} "
+    if !a.starts_with(unknown) && !b.starts_with(unknown) { return false }
+    a[(a.find(" ") ?? 0)..] == b[(b.find(" ") ?? 0)..]
+}
+
+/// Whether one took so much longer than the other that it is worth telling.
+fn much_slower(slow: u64, fast: u64) -> bool { slow > fast * SLOWER_TIMES && slow > fast + SLOWER_MS }
+
+fn brief(text: str) -> str {
+    let one = text.replace("\n", " ")
+    if one.len() <= 120 { return one }
+    "${one[0..std.text.floor_char_boundary(one, 120)]}…"
+}
+
+/// What differed between a run of a test that failed and one that passed, the most telling first: where the steps
+/// went apart, what the checks saw, which calls were answered otherwise, later or not at all, and what took longer.
+fn flaky_differences(failed: Outcome, passed: Outcome) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let a = flat_steps(json_items(json_part(failed.line, "steps") ?? "[]"))
+    let b = flat_steps(json_items(json_part(passed.line, "steps") ?? "[]"))
+    let names = (FAILED_RUN, PASSED_RUN)
+    let apart = first_difference(a, b, names)
+    if !apart.starts_with("Every step") && !apart.starts_with("The steps were alike") { out.push(apart) }
+    // The step that failed, and how long the same step took when it passed.
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if (json_text(a[i], "status") ?? "") != "failed" { continue }
+        let title = json_text(a[i], "title") ?? ""
+        if title != (json_text(b[i], "title") ?? "") { break }
+        let waited = json_number(a[i], "durationMs")
+        let took = json_number(b[i], "durationMs")
+        out.push("\"${title}\" gave up after ${waited} ms in ${FAILED_RUN}, and held after ${took} ms in ${PASSED_RUN}")
+        break
+    }
+    // Calls: answered otherwise, never answered, only in one of the runs, or much slower.
+    let one = kept_calls(failed.line)
+    let two = kept_calls(passed.line)
+    let used: Vec<u64> = []
+    for c in one {
+        let twin: Option<u64> = .None
+        for j in 0..two.len() { if twin is .None && !used.contains(j) && two[j].kind == c.kind && same_call(two[j].title, c.title) { twin = .Some(j) } }
+        let j = match twin { .Some(j) => j, .None => { out.push("${c.title} was only called in ${FAILED_RUN}"); continue } }
+        used.push(j)
+        let d = two[j].clone()
+        if c.status != d.status {
+            out.push(if c.status == "0" { "${c.title} had no answer by the end of ${FAILED_RUN}, and answered ${d.status} after ${d.ms} ms in ${PASSED_RUN}" } else { "${c.title} answered ${c.status} in ${FAILED_RUN} and ${d.status} in ${PASSED_RUN}" })
+        } else if c.body != d.body {
+            out.push("${c.title} answered ${brief(c.body)} in ${FAILED_RUN} and ${brief(d.body)} in ${PASSED_RUN}")
+        } else if much_slower(c.ms, d.ms) {
+            out.push("${c.title} took ${c.ms} ms in ${FAILED_RUN} and ${d.ms} ms in ${PASSED_RUN}")
+        } else if much_slower(d.ms, c.ms) {
+            out.push("${c.title} took ${d.ms} ms in ${PASSED_RUN} and ${c.ms} ms in ${FAILED_RUN}")
+        }
+    }
+    for j in 0..two.len() { if !used.contains(j) { out.push("${two[j].title} was only called in ${PASSED_RUN}") } }
+    // The order the page's calls came in.
+    let order_a: Vec<str> = []
+    for c in one { if c.kind == "page" { order_a.push(c.title.clone()) } }
+    let order_b: Vec<str> = []
+    for c in two { if c.kind == "page" { order_b.push(c.title.clone()) } }
+    for i in 0..std.num.min(order_a.len(), order_b.len()) {
+        if order_a[i] == order_b[i] { continue }
+        if order_b.contains(order_a[i]) && order_a.contains(order_b[i]) { out.push("The page's calls came in another order: number ${i + 1} was ${order_a[i]} in ${FAILED_RUN} and ${order_b[i]} in ${PASSED_RUN}") }
+        break
+    }
+    // Steps before the failure that took much longer in one of the runs.
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if (json_text(a[i], "status") ?? "") == "failed" { break }
+        let slow = json_number(a[i], "durationMs")
+        let fast = json_number(b[i], "durationMs")
+        if much_slower(slow, fast) { out.push("\"${json_text(a[i], "title") ?? ""}\" took ${slow} ms in ${FAILED_RUN} and ${fast} ms in ${PASSED_RUN}") }
+    }
+    let threw = json_part(failed.line, "pageErrors") ?? "[]"
+    if threw != "[]" && threw != (json_part(passed.line, "pageErrors") ?? "[]") { out.push("The page threw in ${FAILED_RUN} only: ${brief(threw)}") }
+    if out.len() == 0 { out.push("Nothing that was written down differed: the steps, what the checks saw and the calls were alike") }
+    if out.len() > MOST_FLAKY_REASONS { out = out.slice(0, MOST_FLAKY_REASONS) }
+    out
+}
+
+/// Today as 2027-01-31, in universal time.
+fn today() -> str needs { std.sys.Clock } {
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    if now.len() >= 10 { now[0..10].clone() } else { now }
+}
+
+/// The tests in quarantine, from a JSON list or an object with the list under `tests`.
+fn quarantine_of(path: str) -> Vec<Quarantined> needs { std.sys.Fs } fails { Fault } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => fail Fault.new("${path} cannot be read") }
+    let list = if text.trim().starts_with("[") { text.clone() } else { json_part(text, "tests") ?? "[]" }
+    try { std.json.decode<Vec<Quarantined>>(list)? } catch { std.json.Bad { .. } => fail Fault.new("${path} is not a list of tests in quarantine: each is {\"title\": …, \"reason\": …} or {\"case\": …, \"reason\": …}, with \"until\": \"2027-01-31\" if it ends") }
+}
+
+/// Takes the failures of tests in quarantine out of the run's verdict. They stay in the report as they were, and a
+/// quarantine that has ended, or one that names no test, is said aloud.
+fn Run.quarantine(mut run: Run, stated: Vec<Stated>) needs { RunnerAccess } {
+    let path = match run.options.quarantine { .Some(p) => p.clone(), .None => return }
+    let list = try { quarantine_of(path)? } catch { Fault { message, .. } => { run.faults.push(message); return } }
+    let day = today()
+    for q in list {
+        let found = false
+        for o in mut run.outcomes {
+            let case = json_at(o.line, "case.id") ?? ""
+            if !((!q.title.is_empty() && q.title == o.title) || (!q.case.is_empty() && q.case == case)) { continue }
+            found = true
+            if !q.until.is_empty() && q.until < day {
+                if o.status == "failed" { o.note = "its quarantine ended on ${q.until}" }
+                continue
+            }
+            let why = if q.reason.is_empty() { "no reason is given" } else { q.reason.clone() }
+            if o.status == "failed" {
+                o.status = "quarantined"
+                o.note = "in quarantine: ${why}"
+            } else if o.status == "passed" { o.note = "in quarantine, and it passed: ${why}" }
+        }
+        let named = if q.title.is_empty() { q.case.clone() } else { q.title.clone() }
+        if !found && stated.any({ t => t.picked }) && run.options.grep.is_empty() && run.options.tag.is_empty() && run.options.cases.is_empty() && run.options.shard.is_empty() && !run.options.regression {
+            std.sys.Stdio.eprintln("  ${path}: no test is \"${named}\"")
+        }
+    }
+}
+
+/// Runs what the suite states to come after all its tests, in one worker.
+fn Run.teardown(mut run: Run) needs { RunnerAccess } {
+    run.tests = 1
+    run.tearing = true
+    run.pass("teardown", "")
+    run.tearing = false
+}

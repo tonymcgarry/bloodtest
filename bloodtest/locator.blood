@@ -111,7 +111,7 @@ fn Step.json(s: Step) -> str {
     if !s.role.is_empty() { out.push(",\"role\":${quoted(s.role)}") }
     if s.kind == "nth" { out.push(",\"n\":${s.n}") }
     if s.kind == "has" { out.push(",\"inner\":${s.inner}") } else { out.push(",\"value\":${quoted(s.value)},\"mode\":\"${s.how.word()}\"") }
-    out.push("}")
+    out.push(",\"said\":${quoted(s.said)}}")
     out
 }
 

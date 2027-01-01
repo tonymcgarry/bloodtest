@@ -22,9 +22,16 @@ struct Seen { key: str, line: str, times: u64 }
 struct Wire { id: str, at: u64, method: str, url: str, headers: str, body: str, status: u64, answered: str, body_from: u64, done: bool, ms: u64 }
 
 /// The evidence of the test that is running. Nothing is kept while `folder` is empty.
-struct Record { folder: str, began: u64, pictures: Vec<str>, files: u64, newest: str, calls: Vec<Seen>, wires: Vec<Wire> }
+struct Record {
+    folder: str, began: u64, pictures: Vec<str>, files: u64, newest: str, calls: Vec<Seen>, wires: Vec<Wire>,
+    /// Requests that are not written down, such as pictures and scripts, by the browser's ids for them.
+    passed_over: Vec<str> = [],
+}
 
 fn Record.none() -> Record { Record { folder: "", began: 0, pictures: [], files: 0, newest: "", calls: [], wires: [] } }
+
+/// The method of a call whose start the browser did not tell of.
+const SOME_METHOD: str = "?"
 
 fn Record.on(r: Record) -> bool { !r.folder.is_empty() }
 
@@ -136,7 +143,10 @@ fn Page.heard_network(mut p: Page, name: str, params: str) needs { Access } fail
     let id = json_text(params, "requestId") ?? ""
     if name == "Network.requestWillBeSent" {
         let kind = json_text(params, "type") ?? ""
-        if kind != "XHR" && kind != "Fetch" { return }
+        if kind != "XHR" && kind != "Fetch" {
+            if p.record.passed_over.len() < 2_000 { p.record.passed_over.push(id) }
+            return
+        }
         if p.record.wires.len() >= MOST_CALLS { return }
         let request = json_part(params, "request") ?? "{}"
         p.record.wires.push(Wire {
@@ -145,6 +155,13 @@ fn Page.heard_network(mut p: Page, name: str, params: str) needs { Access } fail
             status: 0, answered: "{}", body_from: 0, done: false, ms: 0,
         })
         return
+    }
+    // A page's first call can start before the browser is watching its new process: then only the answer is told of.
+    if name == "Network.responseReceived" && !p.record.wires.any({ w => w.id == id }) && !p.record.passed_over.contains(id) && p.record.wires.len() < MOST_CALLS {
+        let kind = json_text(params, "type") ?? ""
+        if kind == "XHR" || kind == "Fetch" || kind == "Other" {
+            p.record.wires.push(Wire { id: id.clone(), at: p.record.at(), method: SOME_METHOD, url: json_at(params, "response.url") ?? "", headers: "{}", body: "", status: 0, answered: "{}", body_from: 0, done: false, ms: 0 })
+        }
     }
     for i in 0..p.record.wires.len() {
         if p.record.wires[i].id != id || p.record.wires[i].done { continue }

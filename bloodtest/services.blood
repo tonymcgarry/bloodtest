@@ -87,13 +87,14 @@ pub fn Page.expect_up(mut p: Page, path: str) needs { Access } {
     if !p.ok() { return }
     let started = std.perf.now_ns()
     let until = std.num.min(p.until, std.sys.Clock.now() + p.setup.timeout_ms * 1_000_000)
-    let relay = relay_address()
     let url = p.resource_address(path)
+    let relay = relay_override()
+    let ca: Vec<u8> = try { extra_ca()? } catch { f => { p.fail(f.message); return } }
     let headers = p.setup.headers.clone()
     let last = "no answer"
     let up = false
     while !up {
-        let reply = try { exchange(relay, "GET", url, "", headers, 1_000)? } catch { Fault { message, .. } => Reply { status: 0, body: message } }
+        let reply = try { exchange(relay, ca.clone(), "GET", url, "", headers, 1_000)? } catch { Fault { message, .. } => Reply { status: 0, body: message } }
         up = reply.status > 0 && reply.status < 500
         if !up {
             last = if reply.status == 0 { reply.body } else { "status ${reply.status}" }
@@ -107,7 +108,8 @@ pub fn Page.expect_up(mut p: Page, path: str) needs { Access } {
 
 /// Whether anything answers at an address now. No answer is not a fault, so a test can end as blocked without it.
 pub fn Page.is_up(mut p: Page, path: str) -> bool needs { Access } {
-    let reply = try { exchange(relay_address(), "GET", p.resource_address(path), "", p.setup.headers.clone(), 2_000)? } catch { Fault { .. } => Reply { status: 0, body: "" } }
+    let ca: Vec<u8> = try { extra_ca()? } catch { _ => return false }
+    let reply = try { exchange(relay_override(), ca, "GET", p.resource_address(path), "", p.setup.headers.clone(), 2_000)? } catch { Fault { .. } => Reply { status: 0, body: "" } }
     reply.status > 0
 }
 

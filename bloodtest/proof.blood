@@ -102,7 +102,7 @@ pub fn Page.not_built(mut p: Page, what: str, body: (mut Page) -> ()) needs { Ac
     let inside = std.mem.replace(mut p.steps, before)
     let ms = (std.perf.now_ns() - started) / 1_000_000
     let failed = match p.fault { .Some(f) => ",\"status\":\"failed\",\"error\":${quoted(p.told(f))}", .None => ",\"status\":\"passed\"" }
-    let line = without("\"title\":${quoted(what)},\"durationMs\":${ms}${failed}", p.setup.secrets)
+    let line = without("\"title\":${quoted(what)},\"durationMs\":${ms},\"at\":${p.record.at()}${failed}", p.setup.secrets)
     p.steps.push("{${line},\"steps\":[${std.text.join(inside, ",")}]}")
 }
 

@@ -2,7 +2,7 @@
 namespace bloodtest
 
 /// A call to make.
-struct Call { relay: str, method: str, url: str, body: str, headers: Vec<(str, str)>, limit_ms: u64 }
+struct Call { relay: str, ca: Vec<u8>, method: str, url: str, body: str, headers: Vec<(str, str)>, limit_ms: u64 }
 
 /// Makes calls on many threads. A service of its own, so that nothing else in a test runs on one.
 service Crowd {
@@ -27,7 +27,7 @@ layer CrowdOfThreads: Crowd needs { std.tasks.Tasks, Calling } {
             let call = calls[i].clone()
             let now = std.sys.Clock.now()
             if now < go { std.sys.Clock.sleep(std.time.nanos(go - now)) }
-            try { exchange(call.relay, call.method, call.url, call.body, call.headers, call.limit_ms)? } catch { Fault { .. } => Reply { status: 0, body: "" } }
+            try { exchange(call.relay, call.ca, call.method, call.url, call.body, call.headers, call.limit_ms)? } catch { Fault { .. } => Reply { status: 0, body: "" } }
         }
     }
 
@@ -56,36 +56,50 @@ fn turn_from(next: std.sync.Atomic<u64>, due: u64, gap: u64) -> u64 {
 
 /// The calls one caller of a load makes: the next that is due, or as a user one after another.
 fn calls_of(number: u64, call: Call, plan: LoadPlan, go: u64, next: std.sync.Atomic<u64>) -> Vec<Sample> needs { Calling } {
-    let samples: Vec<Sample> = []
     // One client for each caller, so its connection stays open as a real client's does.
-    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        loop {
-            let due = 0u64
-            if plan.users {
-                let now = std.sys.Clock.now()
-                due = if now > go { (now - go) / 1_000 } else { 0 }
-                if due >= length_of(plan.stages) { break }
-                if now < go || level_at(plan.stages, due) <= number {
-                    std.sys.Clock.sleep(std.time.millis(2))
-                    continue
-                }
-                let turn = turn_from(next, due, 1_000_000 / plan.most_rate)
-                if turn > due {
-                    std.sys.Clock.sleep(std.time.nanos((turn - due) * 1_000))
-                    due = turn
-                }
-            } else {
-                let i = next.fetch_add(1, .Relaxed)
-                if i >= plan.times.len() { break }
-                due = plan.times[i]
-                let now = std.sys.Clock.now()
-                if now < go + due * 1_000 { std.sys.Clock.sleep(std.time.nanos(go + due * 1_000 - now)) }
+    if !call.ca.is_empty() && call.relay.is_empty() && call.url.starts_with("https://") {
+        let roots: Result<std.sys.RootSource, Fault> = try { .Ok(merged_roots(call.ca)?) } catch { f => .Err(f) }
+        match roots {
+            .Ok(r) => provide { FixedRoots(r), http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                run_caller(number, call, plan, go, next)
             }
-            let why = ""
-            let status = try { send(call.relay, call.method, call.url, call.body, call.headers, call.limit_ms)?.status } catch { Fault { message, .. } => { why = message; 0u16 } }
-            // Counted from when it was due: a system that keeps callers waiting makes the next ones late too.
-            samples.push(Sample { at: due, took: (std.sys.Clock.now() - go) / 1_000 - due, status, why })
+            .Err(f) => [Sample { at: 0, took: 0, status: 0, why: f.message }]
         }
+    } else {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            run_caller(number, call, plan, go, next)
+        }
+    }
+}
+
+fn run_caller(number: u64, call: Call, plan: LoadPlan, go: u64, next: std.sync.Atomic<u64>) -> Vec<Sample> needs { std.sys.Clock, http.Client } {
+    let samples: Vec<Sample> = []
+    loop {
+        let due = 0u64
+        if plan.users {
+            let now = std.sys.Clock.now()
+            due = if now > go { (now - go) / 1_000 } else { 0 }
+            if due >= length_of(plan.stages) { break }
+            if now < go || level_at(plan.stages, due) <= number {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+            let turn = turn_from(next, due, 1_000_000 / plan.most_rate)
+            if turn > due {
+                std.sys.Clock.sleep(std.time.nanos((turn - due) * 1_000))
+                due = turn
+            }
+        } else {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= plan.times.len() { break }
+            due = plan.times[i]
+            let now = std.sys.Clock.now()
+            if now < go + due * 1_000 { std.sys.Clock.sleep(std.time.nanos(go + due * 1_000 - now)) }
+        }
+        let why = ""
+        let status = try { send(call.relay, call.method, call.url, call.body, call.headers, call.limit_ms)?.status } catch { Fault { message, .. } => { why = message; 0u16 } }
+        // Counted from when it was due: a system that keeps callers waiting makes the next ones late too.
+        samples.push(Sample { at: due, took: (std.sys.Clock.now() - go) / 1_000 - due, status, why })
     }
     samples
 }
@@ -110,7 +124,8 @@ pub fn Page.together(mut p: Page, requests: Vec<(Person, str, str, str)>) -> Vec
 }
 
 fn Page.call_of(mut p: Page, headers: Vec<(str, str)>, method: str, path: str, body: str) -> Call needs { Access } {
-    Call { relay: relay_address(), method: method.clone(), url: p.resource_address(path), body: body.clone(), headers: headers.clone(), limit_ms: p.setup.timeout_ms }
+    let ca: Vec<u8> = try { extra_ca()? } catch { f => { p.fail(f.message); [] } }
+    Call { relay: relay_override(), ca, method: method.clone(), url: p.resource_address(path), body: body.clone(), headers: headers.clone(), limit_ms: p.setup.timeout_ms }
 }
 
 fn Page.released(mut p: Page, step: str, count: u64, calls: Vec<Call>) -> Vec<Reply> needs { Access } {
@@ -252,7 +267,8 @@ fn Page.load_with(mut p: Page, users: bool, method: str, path: str, body: str, s
     p.until += seconds * 1_000_000_000
     say_worker("{\"kind\":\"longer\",\"ms\":${seconds * 1_000}}")
     let started = std.perf.now_ns()
-    let call = Call { relay: relay_address(), method: method.clone(), url: p.resource_address(path), body: body.clone(), headers: p.setup.headers.clone(), limit_ms: p.setup.timeout_ms }
+    let ca: Vec<u8> = try { extra_ca()? } catch { f => { p.fail(f.message); return none } }
+    let call = Call { relay: relay_override(), ca, method: method.clone(), url: p.resource_address(path), body: body.clone(), headers: p.setup.headers.clone(), limit_ms: p.setup.timeout_ms }
     let samples = Crowd.load(call, LoadPlan { users, stages: stages.clone(), times: if users { [] } else { times_of(stages) }, most_rate: std.num.max(p.most_rate, 1) })
     let load = Load { stages: stages.clone(), samples, seconds }
     p.saw_load("load ${method} ${path}, up to ${most} ${unit}", started, load)

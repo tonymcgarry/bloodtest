@@ -1,0 +1,84 @@
+name: Release
+
+# A tag vX.Y.Z builds the command for each platform, attaches the archives with their checksums to a GitHub release
+# whose notes are that version's part of CHANGELOG.md, and publishes the Docker image.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  archive:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-24.04, name: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, name: linux-arm64 }
+          - { os: macos-15, name: macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag is the version in the code
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -q "const VERSION: str = \"$version\"" command/main.blood || { echo "command/main.blood does not say $version"; exit 1; }
+          grep -q "^## $version " CHANGELOG.md || { echo "CHANGELOG.md has no part for $version"; exit 1; }
+      - name: Install Clang
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+      - name: Build
+        run: |
+          ./install.sh --prefix "$PWD/dist/bloodtest"
+          cp README.md CHANGELOG.md COMPATIBILITY.md dist/bloodtest/
+          cp -R docs dist/bloodtest/docs
+          tar -C dist -czf "bloodtest-${GITHUB_REF_NAME}-${{ matrix.name }}.tar.gz" bloodtest
+          shasum -a 256 "bloodtest-${GITHUB_REF_NAME}-${{ matrix.name }}.tar.gz" > "bloodtest-${GITHUB_REF_NAME}-${{ matrix.name }}.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: bloodtest-*.tar.gz*
+
+  publish:
+    needs: archive
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist
+      - name: Notes from the changelog
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '$0 ~ "^## " v " " { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "bloodtest ${GITHUB_REF_NAME#v}" --notes-file notes.md
+
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Tags
+        id: tags
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "list=$image:$version,$image:${version%.*},$image:latest" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.list }}

@@ -6,12 +6,18 @@ fn report_json(stated: Vec<Stated>, outcomes: Vec<Outcome>, faults: Vec<str>, co
     for f in faults { errors.push("{\"message\":${quoted(f)}}") }
     let recovered = 0u64
     for o in outcomes { if o.status == "passed" && !o.first_result.is_empty() { recovered += 1 } }
-    let stats = "{\"expected\":${tally(outcomes, "passed") - recovered},\"unexpected\":${tally(outcomes, "failed")},\"skipped\":${tally(outcomes, "skipped") + tally(outcomes, "blocked") + tally(outcomes, "inconclusive")},\"flaky\":${recovered},\"duration\":${ms}}"
+    let stats = "{\"expected\":${tally(outcomes, "passed") - recovered},\"unexpected\":${tally(outcomes, "failed")},\"skipped\":${tally(outcomes, "skipped") + tally(outcomes, "blocked") + tally(outcomes, "inconclusive") + tally(outcomes, "quarantined")},\"flaky\":${recovered},\"duration\":${ms}}"
+    let flaky: Vec<str> = []
+    let apart: Vec<str> = []
+    for o in outcomes {
+        if o.status == "passed" && !o.first_result.is_empty() { flaky.push("{\"index\":${o.index},\"title\":${quoted(o.title)},\"attempts\":${o.tries + 1},\"differences\":${std.json.encode(o.differences)}}") }
+        if o.status == "quarantined" || o.note.starts_with("in quarantine") { apart.push("{\"index\":${o.index},\"title\":${quoted(o.title)},\"failed\":${o.status == "quarantined"},\"reason\":${quoted(o.note)}}") }
+    }
     let picked: Vec<str> = []
     for t in stated { if t.picked { picked.push(stated_json(t)) } }
     let pairs: Vec<str> = []
     for p in pairs_of(stated, outcomes) { pairs.push(pair_json(p)) }
-    let proved = "{\"complete\":${faults.len() == 0},\"tests\":[${std.text.join(picked, ",")}],\"pairs\":[${std.text.join(pairs, ",")}],\"rules\":[${rules_json(outcomes)}],\"questions\":${std.json.encode(questions_of(outcomes))}${if compared.len() == 0 { "" } else { ",\"browsers\":[${std.text.join(compared.map({ c => compared_json(c) }), ",")}]" }}}"
+    let proved = "{\"complete\":${faults.len() == 0},\"tests\":[${std.text.join(picked, ",")}],\"pairs\":[${std.text.join(pairs, ",")}],\"rules\":[${rules_json(outcomes)}],\"questions\":${std.json.encode(questions_of(outcomes))},\"flaky\":[${std.text.join(flaky, ",")}],\"quarantined\":[${std.text.join(apart, ",")}]${if compared.len() == 0 { "" } else { ",\"browsers\":[${std.text.join(compared.map({ c => compared_json(c) }), ",")}]" }}}"
     let selection = if regression.is_empty() { "" } else { "\"regression\":${regression}," }
     if !coverage.is_empty() { selection.push("\"coverage\":${coverage},") }
     "{${selection}\"config\":{},\"suites\":[${suites_json(stated, outcomes)}],\"errors\":[${std.text.join(errors, ",")}],\"stats\":${stats},\"bloodtest\":${proved}}\n"
@@ -64,8 +70,8 @@ fn attempt_json(o: Outcome, retry: u64) -> str {
     let verdict = match o.status { "passed" => "expected", "failed" => "unexpected", _ => "skipped" }
     // The format has no word for a test that ended without a verdict: it counts as skipped, and its note says which it is.
     let accepted = json_text(line, "accepted") ?? ""
-    let failed = (o.status == "failed") != !accepted.is_empty()
-    let status = if verdict == "skipped" { "skipped" } else if !failed { "passed" } else if json_part(line, "late") is .Some(_) { "timedOut" } else { "failed" }
+    let failed = (o.status == "failed" || o.status == "quarantined") != !accepted.is_empty()
+    let status = if verdict == "skipped" && o.status != "quarantined" { "skipped" } else if !failed { "passed" } else if json_part(line, "late") is .Some(_) { "timedOut" } else { "failed" }
     "{\"retry\":${retry},\"status\":\"${status}\",\"duration\":${o.ms}${error},\"attachments\":[${attached}],\"steps\":${json_part(line, "steps") ?? "[]"},\"pageErrors\":${json_part(line, "pageErrors") ?? "[]"}}"
 }
 
@@ -76,14 +82,16 @@ fn spec_json(o: Outcome) -> str {
     let verdict = match o.status { "passed" => if retried { "flaky" } else { "expected" }, "failed" => "unexpected", _ => "skipped" }
     let told = if o.note.is_empty() { json_text(line, "reason") ?? "" } else { o.note.clone() }
     let notes: Vec<str> = []
-    if !told.is_empty() { notes.push(note_json(if !o.note.is_empty() { "browser" } else if o.status == "skipped" { "skip" } else { o.status.clone() }, told)) }
+    if !told.is_empty() { notes.push(note_json(if o.note.contains("quarantine") { "quarantined" } else if o.note.starts_with("flaky") { "flaky" } else if !o.note.is_empty() { "browser" } else if o.status == "skipped" { "skip" } else { o.status.clone() }, told)) }
     if !accepted.is_empty() { notes.push(note_json("fail", accepted)) }
     for what in std.json.decode<Vec<str>>(json_part(line, "awaited") ?? "[]") ?? [] { notes.push(note_json("missing-behaviour", what)) }
     let id = json_at(line, "case.id") ?? ""
     if !id.is_empty() { notes.push(note_json("case", id)) }
     for r in std.json.decode<Vec<str>>(json_at(line, "case.rules") ?? "[]") ?? [] { notes.push(note_json("requirement", r)) }
     for r in std.json.decode<Vec<str>>(json_part(line, "exercisedOnly") ?? "[]") ?? [] { notes.push(note_json("exercised-only", r)) }
-    let result = if retried { "${o.first_result},${attempt_json(o, 1)}" } else { attempt_json(o, 0) }
+    for d in o.differences { notes.push(note_json("flaky", d)) }
+    for tag in tags_of(o.title) { notes.push(note_json("tag", tag)) }
+    let result = if retried { "${o.first_result},${attempt_json(o, o.tries)}" } else { attempt_json(o, 0) }
     let expected = if accepted.is_empty() { "" } else { "\"expectedStatus\":\"failed\"," }
     "{\"index\":${o.index},\"title\":${quoted(o.title)},\"ok\":${o.status != "failed"},\"tests\":[{${expected}\"status\":\"${verdict}\",\"annotations\":[${std.text.join(notes, ",")}],\"results\":[${result}]}]}"
 }
@@ -94,10 +102,18 @@ fn summary(stated: Vec<Stated>, outcomes: Vec<Outcome>, faults: Vec<str>, ms: u6
         if p.verdict == "both correct" { continue }
         std.sys.Stdio.eprintln("  ${p.id} (${std.text.join(p.rules, ", ")}): ${p.verdict}\n      API: ${p.api}\n      screen: ${p.screen}")
     }
-    for o in outcomes { if o.note.contains(". ") { std.sys.Stdio.eprintln("  ${o.title}: ${o.note}") } }
+    for o in outcomes { if o.note.contains(". ") || o.note.contains("quarantine") { std.sys.Stdio.eprintln("  ${o.title}: ${o.note}") } }
+    let flaky = 0u64
+    for o in outcomes {
+        if o.status != "passed" || o.first_result.is_empty() { continue }
+        flaky += 1
+        std.sys.Stdio.eprintln("  ~ ${o.title}: ${o.note}")
+        for d in o.differences { std.sys.Stdio.eprintln("      ${d}") }
+    }
     for q in questions_of(outcomes) { std.sys.Stdio.eprintln("  A question: ${q}") }
     for f in faults { std.sys.Stdio.eprintln(f) }
     let failed = tally(outcomes, "failed")
-    std.sys.Stdio.eprintln("${tally(outcomes, "passed")} passed, ${failed} failed, ${tally(outcomes, "skipped")} skipped in ${ms} ms, up to ${most} at once")
+    let apart = tally(outcomes, "quarantined")
+    std.sys.Stdio.eprintln("${tally(outcomes, "passed")} passed${if flaky > 0 { " (${flaky} flaky)" } else { "" }}, ${failed} failed, ${tally(outcomes, "skipped")} skipped${if apart > 0 { ", ${apart} failed in quarantine" } else { "" }} in ${ms} ms, up to ${most} at once")
     if faults.len() > 0 { 2 } else if failed > 0 { 1 } else { 0 }
 }
