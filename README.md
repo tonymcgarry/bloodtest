@@ -14,9 +14,9 @@ It is early: [version 0.2.0](https://github.com/tonymcgarry/bloodtest/releases/t
 | [CI](docs/CI.md) | GitHub Actions, GitLab, Jenkins, Azure DevOps, Docker, TestRail, Xray, Allure |
 | [Editor](docs/EDITOR.md) | Completion for `page.` and errors as you type |
 
-![HTML trace viewer showing a failing locator inside an iframe, timeline, and step screenshot with card fields masked](docs/images/report-failure.png)
+![The HTML report, on a test whose locator found nothing inside an iframe](docs/images/report-failure.png)
 
-*Self-contained HTML report (`--html report.html`): timeline, step pictures with sensitive fields masked, network calls, and the locator trail showing which step stopped matching. [Open the interactive report](https://tonymcgarry.github.io/bloodtest/report-preview.html).*
+The report `--html` writes. [Open this one](https://tonymcgarry.github.io/bloodtest/report-preview.html).
 
 ## Set up
 
@@ -38,14 +38,14 @@ bloodtest doctor
 
 You also need a browser: any Chromium, Chrome or Edge, which `bloodtest` finds by itself, or [Blood Browser](https://bloodbrowser.context.dev/), which is faster.
 
-Or run it in **Docker** (Blood, `bloodtest` and Chromium included — also the way to run on Windows and on Intel Macs) or via the **GitHub Action** (`uses: tonymcgarry/bloodtest@v0.2.0`):
+On Windows and on Intel Macs, use the Docker image, which has Blood, bloodtest and Chromium in it:
 
 ```bash
 docker run --rm -v "$PWD/tests:/tests" --network host \
   ghcr.io/tonymcgarry/bloodtest:0.2.0 run /tests --base-url http://127.0.0.1:3000
 ```
 
-See [docs/CI.md](docs/CI.md) for GitHub Actions, GitLab, Jenkins, Azure DevOps, TestRail, Xray and Allure recipes.
+In GitHub Actions, `uses: tonymcgarry/bloodtest@v0.2.0`. [CI](docs/CI.md) has the rest.
 
 ## Write tests in your own project
 
@@ -162,7 +162,7 @@ pub fn main() -> u8 {
 | `--evidence DIR` | Keep what every test did: pictures, and each call with its answer |
 | `--live` | Print each step as a JSON line while the suite runs |
 
-Set `BLOODTEST_HEADERS` to a JSON object to send those headers with every request, from the page and from `page.request`. HTTPS calls from `page.request` use Blood's built-in AWS-LC TLS 1.3 (`tls.awslc`) with the OS trust store; set `BLOODTEST_CA` to a PEM file to trust an extra certificate authority (such as a staging CA), or `BLOODTEST_RELAY` to route through an explicit HTTP relay (for a proxy or a TLS 1.2-only host).
+Set `BLOODTEST_HEADERS` to a JSON object to send those headers with every request, from the page and from `page.request`. `BLOODTEST_CA` names a PEM file of certificate authorities that `page.request` trusts besides the system's, as a staging site with its own authority needs.
 
 ## Run affected tests
 
@@ -244,9 +244,7 @@ The runner starts with one test for each core and looks at the machine ten times
 
 `--html report.html` writes one file you can open, attach to a ticket or keep as a CI artifact. For each test it has a timeline, the steps with a picture of the page after each, every network and API call with its answer, and for a failure what was wanted and what was there. When a locator found nothing, it shows each part of the locator with how many elements were left after it, so you can see which part stopped matching. A flaky test shows both attempts and what differed between them.
 
-Use the test explorer to filter by result or search for a test, file or tag. Switch between **Trace** and **Network**, use the arrow keys in the step list, and click a page snapshot to expand it. The report works offline, including its screenshots.
-
-[Open the example report](https://tonymcgarry.github.io/bloodtest/report-preview.html) to try it: the run behind the screenshots above, with a failing iframe locator, a flaky retry, soft expectations, quarantine and HTTPS API calls. It is the same single file `--html` writes, also kept in [`docs/report-preview.html`](docs/report-preview.html), and still works offline after you download it.
+[This report](https://tonymcgarry.github.io/bloodtest/report-preview.html) ([file](docs/report-preview.html)) is the run in the pictures here.
 
 `--junit` and `--allure` write the same results for [CI systems and test management](docs/CI.md).
 
@@ -254,9 +252,7 @@ Use the test explorer to filter by result or search for a test, file or tag. Swi
 
 With `--retries 2` a failed test runs again, up to twice. One that then passes is reported as flaky and does not fail the run. bloodtest keeps both attempts and compares them: the first step that went differently, a call that answered 503 in one run and 200 in the other or took far longer, a call made in only one of them, a page error. The reasons are in the summary, in every report, and in `bloodtest.flaky` of the JSON.
 
-![HTML report comparing a flaky test's failing and passing attempts](docs/images/report-flaky.png)
-
-*A flaky test in the HTML report: both attempts are kept alongside the specific network, timing and text differences between the failing and passing runs.*
+![The HTML report, on a flaky test: what differed between the run that failed and the one that passed](docs/images/report-flaky.png)
 
 `--quarantine quarantine.json` names tests that are known to fail, each with a reason and a date. They run and are reported, but do not fail the run until the date has passed.
 
@@ -287,8 +283,7 @@ Compiling comes first and isn't in these times. Your own site's response time wi
 - **Watch mode that runs only what a change affects.** `bloodtest watch` runs the folder again; `--regression` selects by Git changes.
 - Recording inside iframes, and of drags and uploads.
 - Clicking an SVG line whose stroke is transparent, in Blood Browser 0.1.6. Chromium does it.
-
-HTTPS calls from `page.request` use Blood's built-in AWS-LC TLS 1.3 (`tls.awslc`) directly, with no relay. Older TLS 1.2-only hosts still need a relay named with `BLOODTEST_RELAY`. Pages load over HTTPS as usual.
+- **TLS 1.2 from `page.request`.** Blood's TLS speaks only 1.3. A host without it needs a relay of your own, named in `BLOODTEST_RELAY`. Pages in the browser are not affected.
 
 Chromium keeps its sandbox. Where it cannot have one, as in a container run as root, `--no-sandbox` or `BLOODTEST_NO_SANDBOX=1` starts it without: point such a run only at sites you trust.
 
