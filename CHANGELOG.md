@@ -2,7 +2,7 @@
 
 What changed in each release, newest first. [COMPATIBILITY.md](COMPATIBILITY.md) says what a version number promises.
 
-## 0.2.0 (not yet released)
+## 0.2.0 (2027-01-01)
 
 Built on Blood 0.0.28.
 
