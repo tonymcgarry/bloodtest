@@ -48,7 +48,7 @@ jobs:
       - run: bloodtest doctor
       - name: Check and unit tests
         run: blood check && blood test
-      - name: Tests of the helpers
+      - name: Helper parity and integration unit tests
         run: node --test test/*.test.mjs
       - name: Suites against a browser
         run: |
@@ -61,6 +61,7 @@ jobs:
           node test/regression-web.mjs "$CHROME"
           node test/requirements.mjs "$CHROME"
           node test/visual.mjs "$CHROME"
+          node test/visual-plans-native.mjs "$CHROME"
 
   image:
     runs-on: ubuntu-24.04

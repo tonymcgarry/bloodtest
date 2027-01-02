@@ -1,0 +1,681 @@
+/// Requirement inventory, visual plan history fingerprints, impact analysis and coverage.
+namespace bloodtest
+
+struct RgCriterion { id: str, kind: str }
+struct RgCheck { id: str, kind: str, text: str }
+struct RgRow { id: str, tests: Vec<str>, revision: str, intent_sha: str, criteria: Vec<RgCriterion> }
+struct RgBind { rows: Vec<RgRow>, bound: bool }
+struct RgChange { id: str, reason: str, tests: Vec<str> }
+struct RgImpact { by_title: Vec<(str, str)>, changes: Vec<RgChange>, full: str }
+struct RgImpactState { by_title: Vec<(str, str)>, changes: Vec<RgChange> }
+
+fn rg_is_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    let first = id.byte(0)
+    let first_ok = (first >= 48 && first <= 57) || (first >= 65 && first <= 90) || (first >= 97 && first <= 122)
+    if !first_ok { return false }
+    for i in 1..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 46 || b == 58 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+fn rg_text_ok(s: str) -> bool { !s.trim().is_empty() }
+
+fn rg_req_fault(why: str) -> Fault { Fault.new("Requirements — ${why}") }
+
+fn rg_id_weight(b: u8) -> u32 {
+    if b == 95 { 1 }
+    else if b == 45 { 2 }
+    else if b == 58 { 3 }
+    else if b == 46 { 4 }
+    else if b >= 48 && b <= 57 { 10 + (b - 48).to_u32() }
+    else if b >= 65 && b <= 90 { 30 + (b - 65).to_u32() }
+    else if b >= 97 && b <= 122 { 30 + (b - 97).to_u32() }
+    else { 1000 + b.to_u32() }
+}
+
+/// The default ICU order of ASCII IDs: punctuation, digits, letters; then lowercase before uppercase.
+fn rg_id_cmp(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let xa = rg_id_weight(a.byte(i))
+        let xb = rg_id_weight(b.byte(i))
+        if xa != xb { return if xa < xb { .Less } else { .Greater } }
+    }
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    for i in 0..n {
+        let xa = a.byte(i)
+        let xb = b.byte(i)
+        if xa != xb {
+            let ua = xa >= 65 && xa <= 90
+            let ub = xb >= 65 && xb <= 90
+            if ua != ub { return if ua { .Greater } else { .Less } }
+            return if xa < xb { .Less } else { .Greater }
+        }
+    }
+    .Equal
+}
+
+fn rg_row_json(row: RgRow) -> RgJ {
+    let crit: Vec<RgJ> = []
+    for i in 0..row.criteria.len() {
+        let c = row.criteria[i].clone()
+        crit.push(RgJ.Obj { entries: [("id", RgJ.Str { value: c.id.clone() }), ("kind", RgJ.Str { value: c.kind.clone() })] })
+    }
+    RgJ.Obj { entries: [
+        ("id", RgJ.Str { value: row.id.clone() }),
+        ("tests", rg_str_array(row.tests.clone())),
+        ("revision", RgJ.Str { value: row.revision.clone() }),
+        ("intentSha256", RgJ.Str { value: row.intent_sha.clone() }),
+        ("criteria", RgJ.Arr { items: crit }),
+    ] }
+}
+
+fn rg_rows_json(rows: Vec<RgRow>) -> RgJ {
+    let items: Vec<RgJ> = []
+    for i in 0..rows.len() { items.push(rg_row_json(rows[i].clone())) }
+    RgJ.Arr { items }
+}
+
+fn rg_rows_text(rows: Vec<RgRow>) -> str {
+    rg_j_json(rg_rows_json(rows))
+}
+
+fn rg_inventory(path: Option<str>, titles: Option<Vec<str>>) -> Vec<RgRow> needs { std.sys.Fs } fails { Fault } {
+    let file = match path { .Some(p) => p, .None => return [] }
+    if file.is_empty() { return [] }
+    let raw = try { std.sys.Fs.read(file)? } catch { _ => fail Fault.new("Cannot read requirements JSON") }
+    let body = std.text.from_utf8_lossy(raw)
+    let spec = match rg_j_parse(body) { .Some(v) => v, .None => fail Fault.new("Cannot read requirements JSON") }
+    let version_ok = match rg_get(spec.clone(), "version") { .Some(v) => rg_num_eq_int(v, 1), _ => false }
+    let reqs = match rg_get(spec, "requirements") { .Some(.Arr { items }) => items.clone(), _ => fail rg_req_fault("expected version 1 with a nonempty requirements array") }
+    if !version_ok || reqs.is_empty() { fail rg_req_fault("expected version 1 with a nonempty requirements array") }
+    let has_titles = titles is .Some(_)
+    let title_list = match titles { .Some(v) => v.clone(), .None => [] }
+    let seen: Vec<str> = []
+    let rows: Vec<RgRow> = []
+    for ri in 0..reqs.len() {
+        let row = reqs[ri].clone()
+        if !rg_is_obj(row.clone()) { fail rg_req_fault("invalid or duplicate requirement ID") }
+        let id = match rg_get(row.clone(), "id") { .Some(.Str { value }) => value.clone(), _ => fail rg_req_fault("invalid or duplicate requirement ID") }
+        if !rg_is_id(id.clone()) || seen.contains(id.clone()) { fail rg_req_fault("invalid or duplicate requirement ID") }
+        seen.push(id.clone())
+        let intent = match rg_get(row.clone(), "intent") { .Some(.Str { value }) => value.clone(), _ => fail rg_req_fault("${id} needs intent and unique test titles") }
+        let linked_items = match rg_get(row.clone(), "tests") { .Some(.Arr { items }) => items.clone(), _ => fail rg_req_fault("${id} needs intent and unique test titles") }
+        if !rg_text_ok(intent.clone()) { fail rg_req_fault("${id} needs intent and unique test titles") }
+        let linked: Vec<str> = []
+        for li in 0..linked_items.len() {
+            let t = match linked_items[li].clone() { .Str { value } => value.clone(), _ => fail rg_req_fault("${id} needs intent and unique test titles") }
+            if !rg_text_ok(t.clone()) || linked.contains(t.clone()) { fail rg_req_fault("${id} needs intent and unique test titles") }
+            linked.push(t)
+        }
+        if has_titles {
+            for li in 0..linked.len() {
+                if !title_list.contains(linked[li].clone()) { fail rg_req_fault("${id} links an unknown test title") }
+            }
+        }
+        let crit_items = match rg_get(row.clone(), "criteria") { .Some(.Arr { items }) if !items.is_empty() => items.clone(), _ => fail rg_req_fault("${id} needs at least one criterion") }
+        let ids: Vec<str> = []
+        let checks: Vec<RgCheck> = []
+        for ci in 0..crit_items.len() {
+            let c = crit_items[ci].clone()
+            let cid = match rg_get(c.clone(), "id") { .Some(.Str { value }) => value.clone(), _ => fail rg_req_fault("${id} has an invalid or duplicate criterion") }
+            if !rg_is_id(cid.clone()) || ids.contains(cid.clone()) { fail rg_req_fault("${id} has an invalid or duplicate criterion") }
+            ids.push(cid.clone())
+            let ctext = match rg_get(c.clone(), "text") { .Some(.Str { value }) => value.clone(), _ => fail rg_req_fault("${id} has an invalid or duplicate criterion") }
+            if !rg_text_ok(ctext.clone()) { fail rg_req_fault("${id} has an invalid or duplicate criterion") }
+            let kind = match rg_get(c, "kind") {
+                .Some(.Str { value }) => value.clone(),
+                .Some(v) if rg_is_null(v) => "assertion".clone(),
+                .None => "assertion".clone(),
+                _ => fail rg_req_fault("${id} has an invalid criterion kind"),
+            }
+            if kind != "assertion" && kind != "visual" { fail rg_req_fault("${id} has an invalid criterion kind") }
+            checks.push(RgCheck { id: cid.clone(), kind: kind.clone(), text: ctext.clone() })
+        }
+        checks.sort_by { a, b => rg_id_cmp(a.id.clone(), b.id.clone()) }
+        let visual_count = 0u64
+        for ci in 0..checks.len() { if checks[ci].kind == "visual" { visual_count += 1 } }
+        if visual_count > 1 { fail rg_req_fault("${id} can have only one visual checkpoint") }
+        let names = rg_sort_strings(linked.clone())
+        let check_js: Vec<RgJ> = []
+        for ci in 0..checks.len() {
+            let c = checks[ci].clone()
+            check_js.push(RgJ.Obj { entries: [("id", RgJ.Str { value: c.id.clone() }), ("kind", RgJ.Str { value: c.kind.clone() }), ("text", RgJ.Str { value: c.text.clone() })] })
+        }
+        let rev = rg_digest_j(RgJ.Arr { items: [RgJ.Str { value: intent.clone() }, RgJ.Arr { items: check_js }, rg_str_array(names.clone())] })
+        let intent_sha = rg_sha256_text(intent.clone())
+        let outcrit: Vec<RgCriterion> = []
+        for ci in 0..checks.len() { outcrit.push(RgCriterion { id: checks[ci].id.clone(), kind: checks[ci].kind.clone() }) }
+        rows.push(RgRow { id: id.clone(), tests: names.clone(), revision: rev, intent_sha, criteria: outcrit })
+    }
+    rows.sort_by { a, b => rg_id_cmp(a.id.clone(), b.id.clone()) }
+    rows
+}
+
+fn rg_rows_from_json(v: RgJ) -> Vec<RgRow> {
+    let out: Vec<RgRow> = []
+    let items = match v { .Arr { items } => items, _ => [] }
+    for i in 0..items.len() {
+        let row = items[i].clone()
+        let id = match rg_get(row.clone(), "id") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+        let revision = match rg_get(row.clone(), "revision") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+        let intent_sha = match rg_get(row.clone(), "intentSha256") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+        let tests: Vec<str> = []
+        match rg_get(row.clone(), "tests") {
+            .Some(.Arr { items: ts }) => { for k in 0..ts.len() { match ts[k].clone() { .Str { value } => tests.push(value.clone()), _ => {} } } }
+            _ => {}
+        }
+        let criteria: Vec<RgCriterion> = []
+        match rg_get(row, "criteria") {
+            .Some(.Arr { items: cs }) => {
+                for k in 0..cs.len() {
+                    let c = cs[k].clone()
+                    let cid = match rg_get(c.clone(), "id") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+                    let kind = match rg_get(c, "kind") { .Some(.Str { value }) => value.clone(), _ => "assertion".clone() }
+                    criteria.push(RgCriterion { id: cid, kind })
+                }
+            }
+            _ => {}
+        }
+        out.push(RgRow { id, tests, revision, intent_sha, criteria })
+    }
+    out
+}
+
+fn rg_bind_runtime(rows_in: Vec<RgRow>, since_null: bool, regression: bool) -> RgBind needs { std.sys.Env } {
+    let rows = rows_in.clone()
+    let intent_opt = rg_env("BLOODTEST_REQUIREMENT")
+    let bound = false
+    match rg_env("BLOODTEST_REQUIREMENT_ID") {
+        .Some(id) => {
+            for i in 0..rows.len() {
+                if rows[i].id == id && since_null && regression {
+                    let intent_j = match intent_opt.clone() { .Some(v) => RgJ.Str { value: v }, .None => RgJ.Null }
+                    let rev = rg_digest_j(RgJ.Arr { items: [RgJ.Str { value: rows[i].revision.clone() }, intent_j] })
+                    rows[i].revision = rev
+                    bound = true
+                    break
+                }
+            }
+        }
+        .None => {}
+    }
+    RgBind { rows, bound }
+}
+
+fn rg_is_plan_id(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+fn rg_prop_or_null(v: RgJ, key: str) -> RgJ {
+    match rg_get(v, key) { .Some(x) => x.clone(), .None => RgJ.Null }
+}
+
+fn rg_visual_store_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    match rg_env("BLOODTEST_VISUAL_PLANS") {
+        .Some(v) => if !v.is_empty() { return v },
+        .None => {}
+    }
+    let base = match rg_env("XDG_CACHE_HOME") {
+        .Some(v) => if !v.is_empty() { v } else {
+            let home = rg_env("HOME") ?? ""
+            rg_join(home, ".cache")
+        },
+        .None => {
+            let home = rg_env("HOME") ?? ""
+            rg_join(home, ".cache")
+        }
+    }
+    let cwd = std.sys.Fs.resolve(".") ?? "/"
+    let stamp = rg_sha256_text(rg_json_quote(cwd))
+    rg_join(rg_join(rg_join(base, "bloodtest"), "visual-plans"), stamp)
+}
+
+fn rg_visual_default(key: str) -> RgJ {
+    RgJ.Obj { entries: [
+        ("schema", RgJ.Str { value: "visual-plans-v1".clone() }),
+        ("key", RgJ.Str { value: key.clone() }),
+        ("activeRevisionId", RgJ.Null),
+        ("revisions", RgJ.Arr { items: [] }),
+    ] }
+}
+
+fn rg_visual_read(key: str, file: str) -> RgJ needs { std.sys.Fs } fails { Fault } {
+    let unreadable = "Could not read visual plan history. Check permissions and file contents."
+    let invalid = "Invalid visual plan history. Restore a trusted copy."
+    let result: Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(file)?) } catch { e => .Err(e) }
+    let raw = match result {
+        .Ok(data) => data,
+        .Err(e) => match e {
+            std.sys.IoError { kind: .NotFound, .. } => return rg_visual_default(key.clone()),
+            _ => fail Fault.new(unreadable),
+        },
+    }
+    let body = std.text.from_utf8_lossy(raw)
+    let data = match rg_j_parse(body) { .Some(v) => v, .None => fail Fault.new(unreadable) }
+    let history = match rg_get(data.clone(), "history") { .Some(v) if rg_is_obj(v) => v, _ => fail Fault.new(invalid) }
+    let checksum = match rg_get(data, "checksum") { .Some(.Str { value }) => value.clone(), _ => fail Fault.new(invalid) }
+    let schema_ok = match rg_get(history.clone(), "schema") { .Some(.Str { value }) => value == "visual-plans-v1", _ => false }
+    let key_ok = match rg_get(history.clone(), "key") { .Some(.Str { value }) => value == key, _ => false }
+    let active_id = match rg_get(history.clone(), "activeRevisionId") { .Some(.Str { value }) => value.clone(), _ => fail Fault.new(invalid) }
+    let revs = match rg_get(history.clone(), "revisions") { .Some(.Arr { items }) => items.clone(), _ => fail Fault.new(invalid) }
+    let digest_ok = rg_digest_j(history.clone()) == checksum
+    if !schema_ok || !key_ok || !digest_ok || !rg_is_plan_id(active_id.clone()) { fail Fault.new(invalid) }
+    let active_found = false
+    for i in 0..revs.len() {
+        let entry = revs[i].clone()
+        if !rg_is_obj(entry.clone()) { fail Fault.new(invalid) }
+        let rid = match rg_get(entry.clone(), "revisionId") { .Some(.Str { value }) => value.clone(), _ => fail Fault.new(invalid) }
+        let expected = rg_digest_j(RgJ.Arr { items: [
+            RgJ.Str { value: key.clone() },
+            rg_prop_or_null(entry.clone(), "parent"),
+            rg_prop_or_null(entry.clone(), "context"),
+            rg_prop_or_null(entry.clone(), "criteriaPlan"),
+        ] })
+        if rid != expected { fail Fault.new(invalid) }
+        if rid == active_id.clone() { active_found = true }
+    }
+    if !active_found { fail Fault.new(invalid) }
+    history
+}
+
+fn rg_visual_fingerprint(requirement_id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    if requirement_id.is_empty() { return .None }
+    if rg_env_is("BLOODTEST_VISUAL_PLAN_MODE", "off") { return .None }
+    if requirement_id.trim().is_empty() { fail Fault.new("Missing visual checkpoint ID.") }
+    let dir = rg_visual_store_dir()
+    let key = rg_sha256_text(rg_json_quote(requirement_id))
+    let file = rg_join(dir, "${key}.json")
+    let history = rg_visual_read(key, file)?
+    match rg_get(history, "activeRevisionId") {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+fn rg_revisions(rows: Vec<RgRow>) -> RgJ needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    let ids: Vec<str> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        let visual = row.criteria.any({ c => c.kind == "visual" })
+        if visual && !ids.contains(row.id.clone()) { ids.push(row.id.clone()) }
+    }
+    match rg_env("BLOODTEST_REQUIREMENT_ID") {
+        .Some(v) => { if !v.is_empty() && !ids.contains(v.clone()) { ids.push(v.clone()) } }
+        .None => {}
+    }
+    let entries: Vec<(str, RgJ)> = []
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        let value = match rg_visual_fingerprint(id.clone())? {
+            .Some(s) => RgJ.Str { value: s },
+            .None => RgJ.Null,
+        }
+        entries.push((id, value))
+    }
+    RgJ.Obj { entries }
+}
+
+fn rg_find_row(rows: Vec<RgRow>, id: str) -> Option<u64> {
+    for i in 0..rows.len() { if rows[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn rg_env_from(env: Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0..env.len() { if env[i].0 == name { return .Some(env[i].1.clone()) } }
+    .None
+}
+
+fn rg_change_tests(now: Vec<RgRow>, old: Vec<RgRow>, titles: Vec<str>, id: str) -> Vec<str> {
+    let linked: Vec<str> = []
+    match rg_find_row(now, id.clone()) {
+        .Some(i) => {
+            let ts = now[i].tests.clone()
+            for k in 0..ts.len() {
+                if titles.contains(ts[k].clone()) && !linked.contains(ts[k].clone()) { linked.push(ts[k].clone()) }
+            }
+        }
+        .None => {}
+    }
+    match rg_find_row(old, id.clone()) {
+        .Some(i) => {
+            let ts = old[i].tests.clone()
+            for k in 0..ts.len() {
+                if titles.contains(ts[k].clone()) && !linked.contains(ts[k].clone()) { linked.push(ts[k].clone()) }
+            }
+        }
+        .None => {}
+    }
+    linked
+}
+
+fn rg_record_change(mut st: RgImpactState, now: Vec<RgRow>, old: Vec<RgRow>, titles: Vec<str>, id: str, reason: str) {
+    let linked = rg_change_tests(now, old, titles, id.clone())
+    let owner = "requirement ${id} — ${reason}"
+    st.changes.push(RgChange { id: id.clone(), reason: reason.clone(), tests: linked.clone() })
+    for k in 0..linked.len() {
+        let t = linked[k].clone()
+        let found = false
+        for j in 0..st.by_title.len() {
+            if st.by_title[j].0 == t {
+                st.by_title[j].1 = owner.clone()
+                found = true
+            }
+        }
+        if !found { st.by_title.push((t.clone(), owner.clone())) }
+    }
+}
+
+fn rg_impacts_with(rows: Vec<RgRow>, previous: Vec<RgRow>, active: RgJ, prior_active: RgJ, since_null: bool, titles: Vec<str>, env: Vec<(str, str)>) -> RgImpact {
+    let state = RgImpactState { by_title: [], changes: [] }
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        let old_opt = rg_find_row(previous.clone(), row.id.clone())
+        let old_has = old_opt is .Some(_)
+        let old_rev = match old_opt { .Some(k) => previous[k].revision.clone(), .None => "".clone() }
+        if !old_has || old_rev != row.revision {
+            let reason = if old_has { "changed".clone() } else { "new or no baseline".clone() }
+            rg_record_change(mut state, rows.clone(), previous.clone(), titles.clone(), row.id.clone(), reason)
+        } else {
+            match rg_get(active.clone(), row.id.clone()) {
+                .Some(active_val) => {
+                    let mismatch = if since_null {
+                        match rg_get(prior_active.clone(), row.id.clone()) {
+                            .Some(prior_val) => !rg_scalar_equal(prior_val, active_val.clone()),
+                            .None => true,
+                        }
+                    } else { true }
+                    if mismatch {
+                        let reason = if since_null { "visual plan changed".clone() } else { "visual plan outside Git".clone() }
+                        rg_record_change(mut state, rows.clone(), previous.clone(), titles.clone(), row.id.clone(), reason)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    for i in 0..previous.len() {
+        let id = previous[i].id.clone()
+        let present = match rg_find_row(rows.clone(), id.clone()) { .Some(_) => true, .None => false }
+        if !present {
+            rg_record_change(mut state, rows.clone(), previous.clone(), titles.clone(), id.clone(), "removed".clone())
+        }
+    }
+    let full = "".clone()
+    if since_null {
+        let active_entries = rg_entries(active.clone())
+        let standalone = false
+        for i in 0..active_entries.len() {
+            let id = active_entries[i].0.clone()
+            let present = match rg_find_row(rows.clone(), id.clone()) { .Some(_) => true, .None => false }
+            if !present {
+                let av = active_entries[i].1.clone()
+                let same = match rg_get(prior_active.clone(), id.clone()) {
+                    .Some(pv) => rg_scalar_equal(pv, av),
+                    .None => false,
+                }
+                if !same { standalone = true }
+            }
+        }
+        if standalone { full = "visual plan changed without linked tests".clone() }
+    }
+    if !since_null {
+        let id_opt = rg_env_from(env.clone(), "BLOODTEST_REQUIREMENT_ID")
+        let intent_opt = rg_env_from(env.clone(), "BLOODTEST_REQUIREMENT")
+        let has_id = match id_opt.clone() { .Some(v) => !v.is_empty(), .None => false }
+        let has_intent = match intent_opt { .Some(v) => !v.is_empty(), .None => false }
+        if has_id || has_intent {
+            let id_val = match id_opt { .Some(v) => v, .None => "".clone() }
+            let present = if has_id { match rg_find_row(rows.clone(), id_val.clone()) { .Some(_) => true, .None => false } } else { false }
+            if has_id && present {
+                let already = state.changes.any({ c => c.id == id_val })
+                if !already {
+                    rg_record_change(mut state, rows.clone(), previous.clone(), titles.clone(), id_val.clone(), "runtime intent outside Git".clone())
+                }
+            } else {
+                full = "runtime requirement outside Git".clone()
+            }
+        }
+        match rg_env_from(env.clone(), "BLOODTEST_REGRESSION_KEY") {
+            .Some(v) => { if !v.is_empty() { full = "external revision outside Git".clone() } }
+            .None => {}
+        }
+    }
+    match rg_env_from(env.clone(), "BLOODTEST_VISUAL_PLAN_MODE") {
+        .Some(v) => { if v == "refresh" { full = "visual plan refresh requested".clone() } }
+        .None => {}
+    }
+    let any_unlinked = state.changes.any({ c => c.tests.is_empty() })
+    if any_unlinked { full = "changed requirement without linked tests".clone() }
+    RgImpact { by_title: state.by_title.clone(), changes: state.changes.clone(), full }
+}
+
+fn rg_impacts(rows: Vec<RgRow>, previous: Vec<RgRow>, active: RgJ, prior_active: RgJ, since_null: bool, titles: Vec<str>) -> RgImpact needs { std.sys.Env } {
+    rg_impacts_with(rows, previous, active, prior_active, since_null, titles, std.sys.Env.vars())
+}
+
+fn rg_cov_array(v: RgJ, key: str) -> Vec<RgJ> {
+    match rg_get(v, key) { .Some(.Arr { items }) => items.clone(), _ => [] }
+}
+
+fn rg_status_of(evidence: Vec<RgJ>) -> str {
+    if evidence.is_empty() { return "untested".clone() }
+    let any_unless = false
+    for i in 0..evidence.len() {
+        let status = rg_get_str(evidence[i].clone(), "status") ?? ""
+        if status == "failed" { return "failed".clone() }
+        if status != "passed" { any_unless = true }
+    }
+    if any_unless { "inconclusive".clone() } else { "verified".clone() }
+}
+
+fn rg_coverage(rows: RgJ, report: RgJ) -> RgJ {
+    let out_rows: Vec<RgJ> = []
+    let total = 0u64
+    let verified = 0u64
+    let partial = 0u64
+    let failed = 0u64
+    let inconclusive = 0u64
+    let untested = 0u64
+    let row_items = match rows { .Arr { items } => items.clone(), _ => [] }
+    let suites = rg_cov_array(report.clone(), "suites")
+    for ri in 0..row_items.len() {
+        let row = row_items[ri].clone()
+        let row_id = match rg_get(row.clone(), "id") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+        let row_revision = match rg_get(row.clone(), "revision") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+        let row_intent_sha = match rg_get(row.clone(), "intentSha256") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+        let row_tests: Vec<str> = []
+        match rg_get(row.clone(), "tests") {
+            .Some(.Arr { items: ts }) => { for k in 0..ts.len() { match ts[k].clone() { .Str { value } => row_tests.push(value.clone()), _ => {} } } }
+            _ => {}
+        }
+        let crit_items = match rg_get(row.clone(), "criteria") { .Some(.Arr { items }) => items.clone(), _ => [] }
+        let crit_ids: Vec<str> = []
+        let crit_kinds: Vec<str> = []
+        let visual_id: Option<str> = .None
+        for ci in 0..crit_items.len() {
+            let c = crit_items[ci].clone()
+            let cid = match rg_get(c.clone(), "id") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+            let ckind = match rg_get(c, "kind") { .Some(.Str { value }) => value.clone(), _ => "assertion".clone() }
+            crit_ids.push(cid.clone())
+            crit_kinds.push(ckind.clone())
+            if ckind == "visual" && visual_id is .None { visual_id = .Some(cid.clone()) }
+        }
+        let evidence: Vec<Vec<RgJ>> = []
+        for _ in 0..crit_items.len() { evidence.push([]) }
+        for si in 0..suites.len() {
+            let specs = rg_cov_array(suites[si].clone(), "specs")
+            for pi in 0..specs.len() {
+                let spec = specs[pi].clone()
+                let spec_title = match rg_get(spec.clone(), "title") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+                let title_matches = row_tests.contains(spec_title.clone())
+                if !title_matches { continue }
+                let spec_index = match rg_get(spec.clone(), "index") { .Some(v) => v.clone(), _ => RgJ.Null }
+                let test_items = rg_cov_array(spec, "tests")
+                for ti in 0..test_items.len() {
+                    let test_obj = test_items[ti].clone()
+                    let results = rg_cov_array(test_obj.clone(), "results")
+                    let results_len = results.len()
+                    let last_passed = if results_len > 1 {
+                        let last = results[results_len - 1].clone()
+                        match rg_get(last, "status") { .Some(.Str { value }) => value == "passed", _ => false }
+                    } else { false }
+                    for qri in 0..results_len {
+                        let result = results[qri].clone()
+                        let result_status = match rg_get(result.clone(), "status") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+                        if result_status == "skipped" { continue }
+                        let result_retry = match rg_get(result.clone(), "retry") { .Some(v) => v.clone(), _ => RgJ.Null }
+                        let steps = rg_cov_array(result, "steps")
+                        for sti in 0..steps.len() {
+                            let step = steps[sti].clone()
+                            let visual_opt: Option<RgJ> = match rg_get(step.clone(), "visual") {
+                                .Some(v) => if rg_truthy(v.clone()) { Option<RgJ>.Some(v.clone()) } else { Option<RgJ>.None },
+                                .None => Option<RgJ>.None,
+                            }
+                            let is_visual = match visual_opt { .Some(_) => true, .None => false }
+                            let ref_opt: Option<RgJ> = match rg_get(step.clone(), "requirement") {
+                                .Some(v) => if rg_truthy(v.clone()) { Option<RgJ>.Some(v.clone()) } else { Option<RgJ>.None },
+                                .None => Option<RgJ>.None,
+                            }
+                            let criterion: Option<str> = if is_visual { visual_id.clone() } else {
+                                match ref_opt.clone() {
+                                    .Some(rv) => match rg_get(rv, "criterionId") { .Some(.Str { value }) => .Some(value.clone()), _ => .None },
+                                    .None => .None,
+                                }
+                            }
+                            let actual_id: Option<str> = if is_visual {
+                                match visual_opt.clone() {
+                                    .Some(vv) => match rg_get(vv, "requirementId") { .Some(.Str { value }) => .Some(value.clone()), _ => .None },
+                                    .None => .None,
+                                }
+                            } else {
+                                match ref_opt.clone() {
+                                    .Some(rv) => match rg_get(rv, "id") { .Some(.Str { value }) => .Some(value.clone()), _ => .None },
+                                    .None => .None,
+                                }
+                            }
+                            let id_match = match actual_id { .Some(a) => a == row_id, .None => false }
+                            if !id_match { continue }
+                            let crit_idx_opt = rg_find_str(crit_ids.clone(), criterion.clone())
+                            let crit_idx = match crit_idx_opt { .Some(k) => k, .None => continue }
+                            let crit_name = match criterion.clone() { .Some(c) => c, .None => continue }
+                            if !is_visual {
+                                match visual_id.clone() { .Some(vid) => if crit_name == vid { continue }, .None => {} }
+                            }
+                            let status = match rg_get(step.clone(), "status") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+                            if is_visual {
+                                let vis = match visual_opt.clone() { .Some(v) => v.clone(), .None => RgJ.Null }
+                                let vis_sha: Option<str> = match rg_get(vis.clone(), "intentSha256") { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+                                let sha_ok = match vis_sha { .Some(s) => s == row_intent_sha, .None => false }
+                                let verdict = match rg_get(vis.clone(), "verdict") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+                                if !sha_ok { status = "inconclusive".clone() }
+                                else if verdict == "fail" { status = "failed".clone() }
+                                else {
+                                    let crit_arr = rg_cov_array(vis.clone(), "criteria")
+                                    let every_pass = !crit_arr.is_empty()
+                                    if every_pass {
+                                        for ci in 0..crit_arr.len() {
+                                            let vv = crit_arr[ci].clone()
+                                            let cv = match rg_get(vv, "verdict") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+                                            if cv != "pass" { every_pass = false }
+                                        }
+                                    }
+                                    if verdict != "pass" || !every_pass { status = "inconclusive".clone() }
+                                }
+                            }
+                            if last_passed { status = "inconclusive".clone() }
+                            else if result_status != "passed" && status == "passed" { status = "inconclusive".clone() }
+                            let entries: Vec<(str, RgJ)> = [
+                                ("test", RgJ.Str { value: spec_title.clone() }),
+                                ("index", spec_index.clone()),
+                                ("attempt", result_retry.clone()),
+                                ("step", RgJ.Num { text: "${sti}" }),
+                                ("status", RgJ.Str { value: status.clone() }),
+                            ]
+                            if is_visual {
+                                match visual_opt.clone() {
+                                    .Some(vis) => match rg_get(vis, "planId") {
+                                        .Some(pv) => if rg_truthy(pv.clone()) { entries.push(("planId", pv.clone())) },
+                                        .None => {}
+                                    },
+                                    .None => {}
+                                }
+                            }
+                            evidence[crit_idx].push(RgJ.Obj { entries })
+                        }
+                    }
+                }
+            }
+        }
+        let out_criteria: Vec<RgJ> = []
+        let has_failed = false
+        let has_inconclusive = false
+        let has_verified = false
+        let has_untested = false
+        for ci in 0..crit_items.len() {
+            let ev = evidence[ci].clone()
+            let cstatus = rg_status_of(ev.clone())
+            if cstatus == "failed" { has_failed = true }
+            else if cstatus == "inconclusive" { has_inconclusive = true }
+            else if cstatus == "verified" { has_verified = true }
+            else { has_untested = true }
+            out_criteria.push(RgJ.Obj { entries: [
+                ("id", RgJ.Str { value: crit_ids[ci].clone() }),
+                ("kind", RgJ.Str { value: crit_kinds[ci].clone() }),
+                ("status", RgJ.Str { value: cstatus.clone() }),
+                ("evidence", RgJ.Arr { items: ev }),
+            ] })
+        }
+        let row_status = if has_failed { "failed".clone() }
+            else if has_inconclusive { "inconclusive".clone() }
+            else if !has_verified { "untested".clone() }
+            else if has_untested { "partial".clone() }
+            else { "verified".clone() }
+        total += 1
+        if row_status == "failed" { failed += 1 }
+        else if row_status == "inconclusive" { inconclusive += 1 }
+        else if row_status == "untested" { untested += 1 }
+        else if row_status == "partial" { partial += 1 }
+        else { verified += 1 }
+        out_rows.push(RgJ.Obj { entries: [
+            ("id", RgJ.Str { value: row_id.clone() }),
+            ("revision", RgJ.Str { value: row_revision.clone() }),
+            ("status", RgJ.Str { value: row_status.clone() }),
+            ("criteria", RgJ.Arr { items: out_criteria }),
+        ] })
+    }
+    let complete = total > 0 && verified == total
+    let summary = RgJ.Obj { entries: [
+        ("total", RgJ.Num { text: "${total}" }),
+        ("verified", RgJ.Num { text: "${verified}" }),
+        ("partial", RgJ.Num { text: "${partial}" }),
+        ("failed", RgJ.Num { text: "${failed}" }),
+        ("inconclusive", RgJ.Num { text: "${inconclusive}" }),
+        ("untested", RgJ.Num { text: "${untested}" }),
+    ] }
+    RgJ.Obj { entries: [
+        ("version", RgJ.Num { text: "1".clone() }),
+        ("complete", RgJ.Bool { value: complete }),
+        ("summary", summary),
+        ("requirements", RgJ.Arr { items: out_rows }),
+    ] }
+}
+
+fn rg_find_str(xs: Vec<str>, value: Option<str>) -> Option<u64> {
+    match value {
+        .Some(want) => {
+            for i in 0..xs.len() { if xs[i] == want { return .Some(i) } }
+            .None
+        }
+        .None => .None,
+    }
+}

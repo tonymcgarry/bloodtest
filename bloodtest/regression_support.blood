@@ -1,0 +1,444 @@
+/// Shared value, hashing, path and file helpers for native regression selection.
+namespace bloodtest
+
+enum RgJ {
+    Null,
+    Bool { value: bool },
+    Num { text: str },
+    Str { value: str },
+    Arr { items: Vec<RgJ> },
+    Obj { entries: Vec<(str, RgJ)> },
+}
+
+enum RgFileError {
+    Missing,
+    Invalid,
+    Io { message: str },
+}
+
+fn rg_j_from(v: std.json.Value) -> RgJ {
+    match v {
+        .Null => RgJ.Null
+        .Bool { value } => RgJ.Bool { value }
+        .Number { value } => RgJ.Num { text: value.text.clone() }
+        .Str { value } => RgJ.Str { value: value.clone() }
+        .List { items } => {
+            let out: Vec<RgJ> = []
+            for i in 0..items.len() { out.push(rg_j_from(items[i].clone())) }
+            RgJ.Arr { items: out }
+        }
+        .Object { keys, values } => {
+            let entries: Vec<(str, RgJ)> = []
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let val = rg_j_from(values[i].clone())
+                let at: Option<u64> = .None
+                for j in 0..entries.len() { if entries[j].0 == key { at = .Some(j) } }
+                match at {
+                    .Some(j) => entries[j].1 = val,
+                    .None => entries.push((key, val)),
+                }
+            }
+            RgJ.Obj { entries }
+        }
+    }
+}
+
+fn rg_j_parse(text: str) -> Option<RgJ> {
+    try { Option<RgJ>.Some(rg_j_from(std.json.Value.parse(text)?)) } catch {
+        _ => .None
+    }
+}
+
+fn rg_is_obj(v: RgJ) -> bool { match v { .Obj { .. } => true, _ => false } }
+fn rg_is_arr(v: RgJ) -> bool { match v { .Arr { .. } => true, _ => false } }
+fn rg_is_str(v: RgJ) -> bool { match v { .Str { .. } => true, _ => false } }
+fn rg_is_null(v: RgJ) -> bool { match v { .Null => true, _ => false } }
+
+fn rg_get(v: RgJ, key: str) -> Option<RgJ> {
+    match v {
+        .Obj { entries } => {
+            for e in entries { if e.0 == key { return .Some(e.1.clone()) } }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+fn rg_has(v: RgJ, key: str) -> bool {
+    match v {
+        .Obj { entries } => {
+            for e in entries { if e.0 == key { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn rg_get_str(v: RgJ, key: str) -> Option<str> {
+    match rg_get(v, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+fn rg_get_bool(v: RgJ, key: str) -> Option<bool> {
+    match rg_get(v, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+fn rg_get_arr(v: RgJ, key: str) -> Option<Vec<RgJ>> {
+    match rg_get(v, key) {
+        .Some(.Arr { items }) => .Some(items),
+        _ => .None,
+    }
+}
+
+fn rg_get_obj(v: RgJ, key: str) -> Option<Vec<(str, RgJ)>> {
+    match rg_get(v, key) {
+        .Some(.Obj { entries }) => .Some(entries),
+        _ => .None,
+    }
+}
+
+fn rg_str(v: RgJ) -> Option<str> {
+    match v { .Str { value } => .Some(value.clone()), _ => .None }
+}
+
+fn rg_bool(v: RgJ) -> Option<bool> {
+    match v { .Bool { value } => .Some(value), _ => .None }
+}
+
+fn rg_num_text(v: RgJ) -> Option<str> {
+    match v { .Num { text } => .Some(text.clone()), _ => .None }
+}
+
+fn rg_arr(v: RgJ) -> Vec<RgJ> {
+    match v { .Arr { items } => items.clone(), _ => [] }
+}
+
+fn rg_entries(v: RgJ) -> Vec<(str, RgJ)> {
+    match v { .Obj { entries } => entries.clone(), _ => [] }
+}
+
+fn rg_truthy(v: RgJ) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Num { text } => {
+            let x = std.num.parse_f64(text) ?? 0.0
+            x != 0.0
+        }
+        .Str { value } => !value.is_empty(),
+        .Arr { .. } => true,
+        .Obj { .. } => true,
+    }
+}
+
+fn rg_num_eq_int(v: RgJ, n: i64) -> bool {
+    match v {
+        .Num { text } => (std.num.parse_f64(text) ?? 0.0) == n.to_f64(),
+        _ => false,
+    }
+}
+
+fn rg_num_f64(v: RgJ) -> Option<f64> {
+    match v {
+        .Num { text } => .Some(std.num.parse_f64(text) ?? 0.0),
+        _ => .None,
+    }
+}
+
+fn rg_array_index(key: str) -> Option<u64> {
+    if key.is_empty() || key.len() > 10 { return .None }
+    if key.len() > 1 && key.byte(0) == 48 { return .None }
+    for b in std.bytes.of_str(key) {
+        if b < 48 || b > 57 { return .None }
+    }
+    let n = std.text.parse_u64(key) ?? 4294967295
+    if n > 4294967294 { return .None }
+    .Some(n)
+}
+
+fn rg_js_number(text: str) -> str {
+    let x = std.num.parse_f64(text) ?? 0.0
+    if x == 0.0 { return "0" }
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let raw = ""
+    std.text.push_f64_shortest_compact(mut raw, ax)
+    let parts = raw.split("e")
+    let mant = parts[0].clone()
+    let ev: i64 = 0
+    if parts.len() > 1 { ev = std.num.parse_i64(parts[1]) ?? 0 }
+    let dot = rg_find_opt(mant, ".")
+    let intlen = match dot { .Some(d) => d, .None => mant.len() }
+    let combined = mant.replace(".", "")
+    let lead: u64 = 0
+    while lead < combined.len() && combined.byte(lead) == 48 { lead += 1 }
+    if lead == combined.len() { return "0" }
+    let digits = combined[lead..].clone()
+    let exp10: i64 = ev + intlen.to_i64() - 1 - lead.to_i64()
+    let out = if exp10 >= -6 && exp10 <= 20 {
+        if exp10 >= 0 {
+            let before = (exp10 + 1).to_u64()
+            if digits.len() <= before {
+                let s = digits.clone()
+                let k = digits.len()
+                while k < before { s.push("0"); k += 1 }
+                s
+            } else {
+                "${digits[0..before]}.${digits[before..]}"
+            }
+        } else {
+            let s = "0."
+            let k: i64 = 0
+            let zeros = -exp10 - 1
+            while k < zeros { s.push("0"); k += 1 }
+            s.push(digits)
+            s
+        }
+    } else {
+        let s = if digits.len() > 1 { "${digits[0..1]}.${digits[1..]}" } else { digits.clone() }
+        s.push("e")
+        if exp10 >= 0 { s.push("+"); std.text.push_u64(mut s, exp10.to_u64()) } else { s.push("-"); std.text.push_u64(mut s, (-exp10).to_u64()) }
+        s
+    }
+    if neg { let s = "-"; s.push(out); s } else { out }
+}
+
+fn rg_j_json(v: RgJ) -> str {
+    match v {
+        .Null => "null"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Num { text } => rg_js_number(text)
+        .Str { value } => quoted(value)
+        .Arr { items } => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(rg_j_json(item)) }
+            "[${std.text.join(parts, ",")}]"
+        }
+        .Obj { entries } => {
+            let numeric: Vec<(u64, str, RgJ)> = []
+            let rest: Vec<(str, RgJ)> = []
+            for e in entries {
+                match rg_array_index(e.0) {
+                    .Some(n) => numeric.push((n, e.0.clone(), e.1.clone())),
+                    .None => rest.push((e.0.clone(), e.1.clone())),
+                }
+            }
+            numeric.sort_by { a, b => a.0.cmp(b.0) }
+            let parts: Vec<str> = []
+            for e in numeric { parts.push("${quoted(e.1)}:${rg_j_json(e.2)}") }
+            for e in rest { parts.push("${quoted(e.0)}:${rg_j_json(e.1)}") }
+            "{${std.text.join(parts, ",")}}"
+        }
+    }
+}
+
+fn rg_sha256_text(text: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+fn rg_sha256_bytes(data: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(data))
+}
+
+fn rg_sha1_text(text: str) -> str {
+    std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(text)))
+}
+
+fn rg_sha1_bytes(data: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha1(data))
+}
+
+fn rg_digest_j(v: RgJ) -> str { rg_sha256_text(rg_j_json(v)) }
+
+fn rg_json_quote(text: str) -> str { rg_j_json(RgJ.Str { value: text.clone() }) }
+
+fn rg_cwd() -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(".") ?? "/"
+}
+
+fn rg_norm_abs(path: str) -> str {
+    let parts: Vec<str> = []
+    for seg in path.split("/") {
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if !parts.is_empty() { let _ = parts.pop() ?? "" }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    let s = "/"
+    s.push(std.text.join(parts, "/"))
+    s
+}
+
+fn rg_resolve_path(p: str, cwd: str) -> str {
+    if p.starts_with("/") { return rg_norm_abs(p) }
+    if cwd.starts_with("/") { rg_norm_abs("${cwd}/${p}") } else { rg_norm_abs("/${cwd}/${p}") }
+}
+
+fn rg_join(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if a == "/" { return "/${b}" }
+    if a.ends_with("/") { return "${a}${b}" }
+    "${a}/${b}"
+}
+
+fn rg_relative(from: str, to: str, cwd: str) -> str {
+    let a = rg_resolve_path(from, cwd)
+    let b = rg_resolve_path(to, cwd)
+    let ap: Vec<str> = []
+    let bp: Vec<str> = []
+    for s in a.split("/") { if !s.is_empty() { ap.push(s.clone()) } }
+    for s in b.split("/") { if !s.is_empty() { bp.push(s.clone()) } }
+    let common: u64 = 0
+    let n = std.num.min(ap.len(), bp.len())
+    while common < n && ap[common] == bp[common] { common += 1 }
+    let out: Vec<str> = []
+    let i = common
+    while i < ap.len() { out.push(".."); i += 1 }
+    let j = common
+    while j < bp.len() { out.push(bp[j].clone()); j += 1 }
+    std.text.join(out, "/")
+}
+
+fn rg_find_opt(s: str, needle: str) -> Option<u64> {
+    try { Option<u64>.Some(std.text.find(s, needle)?) } catch { _ => .None }
+}
+
+fn rg_find_from_opt(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    try { Option<u64>.Some(std.text.find_from(s, needle, from)?) } catch { _ => .None }
+}
+
+fn rg_utf16_units(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let u: u32 = c
+        if u <= 65535 { out.push(u) } else {
+            let v = u - 65536
+            out.push(55296 + (v >> 10))
+            out.push(56320 + (v & 1023))
+        }
+    }
+    out
+}
+
+fn rg_str_cmp(a: str, b: str) -> Ordering {
+    let aa = rg_utf16_units(a)
+    let bb = rg_utf16_units(b)
+    let n = std.num.min(aa.len(), bb.len())
+    for i in 0..n {
+        if aa[i] != bb[i] { return if aa[i] < bb[i] { .Less } else { .Greater } }
+    }
+    aa.len().cmp(bb.len())
+}
+
+fn rg_sort_strings(xs: Vec<str>) -> Vec<str> {
+    let out = xs.clone()
+    out.sort_by { a, b => rg_str_cmp(a, b) }
+    out
+}
+
+fn rg_read_json(path: str) -> RgJ needs { std.sys.Fs } fails { RgFileError } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail RgFileError.Missing,
+        std.sys.IoError { path: at, .. } => fail RgFileError.Io { message: "Cannot read ${at}" },
+    }
+    let text = std.text.from_utf8_lossy(raw)
+    match rg_j_parse(text) {
+        .Some(v) => v,
+        .None => fail RgFileError.Invalid,
+    }
+}
+
+fn rg_file_error_text(e: RgFileError, path: str) -> str {
+    match e {
+        RgFileError.Missing => "ENOENT: no such file or directory, open '${path}'",
+        RgFileError.Invalid => "Invalid JSON in ${path}",
+        RgFileError.Io { message } => message.clone(),
+    }
+}
+
+fn rg_load_json(path: str) -> RgJ needs { std.sys.Fs } fails { Fault } {
+    try { rg_read_json(path)? } catch { e => fail Fault.new(rg_file_error_text(e, path)) }
+}
+
+fn rg_write_text(path: str, text: str) needs { std.sys.Fs } fails { Fault } {
+    try { std.sys.write_text(path, text)? } catch {
+        std.sys.IoError { path: at, .. } => fail Fault.new("Cannot write ${at}"),
+    }
+}
+
+fn rg_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+}
+
+fn rg_read_state(path: str) -> Option<RgJ> needs { std.sys.Fs } fails { Fault } {
+    let data = try { rg_read_json(path)? } catch {
+        RgFileError.Missing => return .None,
+        RgFileError.Invalid => return .None,
+        RgFileError.Io { message } => fail Fault.new(message),
+    }
+    if rg_is_null(data) { fail Fault.new("Cannot destructure state from the regression baseline") }
+    let state = match rg_get(data, "state") { .Some(v) => v, .None => return .None }
+    let checksum = match rg_get(data, "checksum") { .Some(.Str { value }) => value, _ => return .None }
+    if !rg_is_obj(state) { return .None }
+    let version_ok = match rg_get(state, "version") { .Some(v) => rg_num_eq_int(v, 2), .None => false }
+    let files_obj = match rg_get(state, "files") { .Some(v) => rg_is_obj(v), .None => false }
+    let learned_arr = match rg_get(state, "learned") { .Some(v) => rg_is_arr(v), .None => false }
+    if !version_ok || !files_obj || !learned_arr { return .None }
+    if rg_digest_j(state) != checksum { return .None }
+    .Some(state)
+}
+
+fn rg_uuid_v4() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16) ?? []
+    let bytes: Vec<u8> = []
+    for b in raw {
+        if bytes.len() < 16 { bytes.push(b) }
+    }
+    while bytes.len() < 16 { bytes.push(0) }
+    bytes[6] = (bytes[6] & 15) | 64
+    bytes[8] = (bytes[8] & 63) | 128
+    let hx = std.enc.hex_str(bytes)
+    "${hx[0..8]}-${hx[8..12]}-${hx[12..16]}-${hx[16..20]}-${hx[20..32]}"
+}
+
+fn rg_obj_json(entries: Vec<(str, RgJ)>) -> str {
+    rg_j_json(RgJ.Obj { entries: entries.clone() })
+}
+
+fn rg_str_array(items: Vec<str>) -> RgJ {
+    let out: Vec<RgJ> = []
+    for item in items { out.push(RgJ.Str { value: item.clone() }) }
+    RgJ.Arr { items: out }
+}
+
+fn rg_env(name: str) -> Option<str> needs { std.sys.Env } {
+    for kv in std.sys.Env.vars() { if kv.0 == name { return .Some(kv.1.clone()) } }
+    .None
+}
+
+fn rg_env_is(name: str, value: str) -> bool needs { std.sys.Env } {
+    match rg_env(name) { .Some(v) => v == value, .None => false }
+}
+
+fn rg_env_truthy(name: str) -> bool needs { std.sys.Env } {
+    match rg_env(name) { .Some(v) => !v.is_empty(), .None => false }
+}
+
+fn rg_scalar_equal(a: RgJ, b: RgJ) -> bool {
+    match (a, b) {
+        (RgJ.Null, RgJ.Null) => true,
+        (RgJ.Bool { value: x }, RgJ.Bool { value: y }) => x == y,
+        (RgJ.Num { text: x }, RgJ.Num { text: y }) => (std.num.parse_f64(x) ?? 0.0) == (std.num.parse_f64(y) ?? 0.0),
+        (RgJ.Str { value: x }, RgJ.Str { value: y }) => x == y,
+        _ => false,
+    }
+}

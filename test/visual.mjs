@@ -1,4 +1,5 @@
-/** Run the compiled checkpoint on a loopback site. By default all provider calls are intercepted.
+/** Run the compiled checkpoint on a loopback site. By default all provider calls are intercepted
+ *  by a loopback relay.
  *  node test/visual.mjs /path/to/chromium [--live [--wrong]]
  */
 import assert from 'node:assert/strict';
@@ -8,7 +9,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const [browser, ...flags] = process.argv.slice(2);
 if (!browser) throw new Error('Supply the path to Chromium or Blood Browser.');
@@ -18,7 +19,6 @@ if (live && !['claude', 'codex', 'openrouter'].includes(process.env.BLOODTEST_VI
 const root = fileURLToPath(new URL('../', import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), 'bloodtest-visual-'));
 const program = join(scratch, 'visual'), report = join(scratch, 'report.json');
-const stub = join(scratch, 'offline.mjs');
 const manifest = join(scratch, 'requirements.json');
 let wrong = false;
 const server = createServer((_, res) => {
@@ -30,9 +30,46 @@ const server = createServer((_, res) => {
     </style><main><h1>Payee saved</h1><p>${wrong ? 'Eastside Books' : 'Northwind Bakery'} is now in your payee list.</p>
     <a href="/payees">Back to Payees</a></main></html>`);
 });
+let planned = false, relayMode = 'pass';
+const relay = createServer((req, res) => {
+  let text = '';
+  req.setEncoding('utf8').on('data', chunk => { text += chunk; }).on('end', () => {
+    try {
+      assert.equal(req.headers['x-bloodtest-url'], 'https://openrouter.ai/api/v1/chat/completions');
+      assert.equal(req.headers.authorization, 'Bearer private-fixture-key');
+      const content = JSON.parse(text).messages[0].content;
+      const mode = relayMode;
+      let answer;
+      if (typeof content === 'string') {
+        assert.equal(planned, false);
+        assert.ok(content.includes('Northwind Bakery') && !content.includes('DEMO-PAYEE-01'));
+        planned = true;
+        answer = {criteria: [
+          {source:'save succeeded',check:'The save was successful.'},
+          {source:'Northwind Bakery',check:'The saved payee is Northwind Bakery.',literal:'Northwind Bakery'}
+        ],outside:[],questions:[]};
+      } else {
+        assert.equal(content[1].type, 'image_url');
+        writeFileSync(join(scratch, 'received.png'), Buffer.from(content[1].image_url.url.split(',')[1], 'base64'));
+        answer = {findings: [
+          {id:'C1',verdict:'pass',evidence:'Payee saved',region:'heading'},
+          {id:'C2',verdict:mode,observed:mode === 'fail' ? 'Eastside Books' : 'Northwind Bakery',evidence:'private-fixture-key and private-fixture-value',region:'card'}
+        ]};
+        if (mode === 'partial') answer.findings.pop();
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify(answer)}}]}));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: String(err) }));
+    }
+  });
+});
 
 async function run(expected, env, evidence = true) {
   wrong = expected === 'fail';
+  planned = false;
+  relayMode = env.FIXTURE ?? 'pass';
   const args = ['--browser', browser, '--base-url', 'http://127.0.0.1:' + server.address().port,
     '--workers', '1', '--report', report, '--timeout', live ? '180000' : '15000', '--live',
     '--requirements', manifest, '--require-coverage'];
@@ -82,6 +119,7 @@ async function run(expected, env, evidence = true) {
 try {
   execFileSync('blood', ['build', 'suites.visual.main', '--dev', '-o', program], { cwd: root, stdio: 'inherit' });
   await new Promise(done => server.listen(0, '127.0.0.1', done));
+  await new Promise(done => relay.listen(0, '127.0.0.1', done));
   const env = { ...process.env, BLOODTEST_VISUAL_PLANS: join(scratch, 'plans'), BLOODTEST_VISUAL_PLAN_MODE: 'reuse', BLOODTEST_HEADERS: '{}', BLOODTEST_SECRETS: '[]',
     BLOODTEST_REQUIREMENT_ID: 'DEMO-PAYEE-01', BLOODTEST_SCREEN: '/', BLOODTEST_READY: 'main',
     BLOODTEST_REQUIREMENT: 'After adding a payee, the customer can see that the save succeeded, identify the new payee as Northwind Bakery, and find a way back to Payees.' };
@@ -95,36 +133,7 @@ try {
   if (live) {
     await run(flags.includes('--wrong') ? 'fail' : 'pass', env);
   } else {
-    // Use the real helper and HTTP adapter. The fake transport gets the same bytes as OpenRouter would.
-    writeFileSync(stub, `
-      import { writeFileSync } from 'node:fs';
-      import assert from 'node:assert/strict';
-      let planned = false;
-      globalThis.fetch = async (_, init) => {
-        const content = JSON.parse(init.body).messages[0].content;
-        const mode = process.env.FIXTURE;
-        let answer;
-        if (typeof content === 'string') {
-          assert.equal(planned, false);
-          assert.equal(typeof content, 'string');
-          assert.ok(content.includes('Northwind Bakery') && !content.includes('DEMO-PAYEE-01'));
-          planned = true;
-          answer = {criteria: [
-            {source:'save succeeded',check:'The save was successful.'},
-            {source:'Northwind Bakery',check:'The saved payee is Northwind Bakery.',literal:'Northwind Bakery'}
-          ],outside:[],questions:[]};
-        } else {
-          assert.equal(content[1].type, 'image_url');
-          writeFileSync(new URL('received.png', import.meta.url), Buffer.from(content[1].image_url.url.split(',')[1], 'base64'));
-          answer = {findings: [
-            {id:'C1',verdict:'pass',evidence:'Payee saved',region:'heading'},
-            {id:'C2',verdict:mode,observed:mode === 'fail' ? 'Eastside Books' : 'Northwind Bakery',evidence:'private-fixture-key and private-fixture-value',region:'card'}
-          ]};
-          if (mode === 'partial') answer.findings.pop();
-        }
-        return Response.json({choices:[{finish_reason:'stop',message:{content:JSON.stringify(answer)}}]});
-      };`);
-    Object.assign(env, { NODE_OPTIONS: '--import=' + pathToFileURL(stub).href,
+    Object.assign(env, { BLOODTEST_RELAY: 'http://127.0.0.1:' + relay.address().port,
       BLOODTEST_VISION: 'openrouter', BLOODTEST_VISION_MODEL: 'fixture/vision',
       OPENROUTER_API_KEY: 'private-fixture-key', BLOODTEST_SECRETS: '["private-fixture-value"]' });
     for (const mode of ['pass', 'fail', 'inconclusive', 'partial']) {
@@ -141,5 +150,6 @@ try {
   }
 } finally {
   server.close();
+  relay.close();
   rmSync(scratch, { recursive: true, force: true });
 }

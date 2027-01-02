@@ -1,5 +1,5 @@
 name: bloodtest
-description: Run browser and API tests written in Blood, with a JUnit and an HTML report
+description: Run the browser and API tests of a Blood app, with a JUnit and an HTML report
 branding:
   icon: check-circle
   color: red

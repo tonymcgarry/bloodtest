@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { learn, select } from '../tools/regression.mjs';
+import { learn, select } from './native-regression.mjs';
 
 const tests = [
   { title: 'save card', paths: ['cards/', 'app/session.js'] },

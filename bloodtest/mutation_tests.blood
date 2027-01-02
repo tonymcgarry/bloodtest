@@ -1,0 +1,211 @@
+/// The mutation campaign's own parts: changing one literal, reading a run's evidence, and scoring it.
+/// The campaign as a whole, against a suite program, is covered by test/mutation-native.test.mjs.
+namespace bloodtest
+
+fn mutt_binary() -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push(0)
+    data.push(255)
+    data.push(61)
+    data
+}
+
+fn mutt_files() -> Vec<(str, Vec<u8>)> {
+    [("index.html", std.bytes.of_str("Café Acme aaa")), ("binary", mutt_binary()), ("overlap.html", std.bytes.of_str("ééé"))]
+}
+
+fn mutt_text(files: Vec<(str, Vec<u8>)>, key: str) -> str {
+    for entry in files { if entry.0 == key { return std.text.from_utf8_lossy(entry.1) } }
+    ""
+}
+
+fn mutt_apply_refused(files: Vec<(str, Vec<u8>)>, file: str, find: str, replace: str) -> bool {
+    let refused: Result<Vec<(str, Vec<u8>)>, Fault> = try { .Ok(mut_apply(files, file, find, replace)?) } catch { f => .Err(f) }
+    refused is .Err(_)
+}
+
+test "each mutation replaces one literal on its own pristine copy" {
+    let files = mutt_files()
+    let out = mut_apply(files, "index.html", "Acme", "Beta")?
+    assert mutt_text(out, "index.html") == "Café Beta aaa"
+    let dollar = "$"
+    let literal = "${dollar}1"
+    let out2 = mut_apply(files, "index.html", "Acme", literal)?
+    assert mutt_text(out2, "index.html") == "Café ${dollar}1 aaa"
+    assert mutt_text(files, "index.html") == "Café Acme aaa"
+    assert mutt_apply_refused(files, "index.html", "", "x")
+    assert mutt_apply_refused(files, "index.html", "aa", "b")
+    assert mutt_apply_refused(files, "overlap.html", "éé", "é")
+    assert mutt_apply_refused(files, "index.html", "missing", "x")
+    assert mutt_apply_refused(files, "index.html", "Acme", "Acme")
+    assert mutt_apply_refused(files, "../other", "Acme", "Beta")
+    assert mutt_apply_refused(files, "/etc/a", "Acme", "Beta")
+    assert mutt_apply_refused(files, "binary", "a", "b")
+    assert mutt_apply_refused(files, "absent.html", "Acme", "Beta")
+}
+
+test "fixture paths and mutation ids keep to the safe shapes" {
+    assert mut_local("index.html")
+    assert mut_local("api/inventory")
+    assert !mut_local("")
+    assert !mut_local("../other")
+    assert !mut_local("/etc/a")
+    assert !mut_local("a//b")
+    assert !mut_local("a/")
+    assert !mut_local(".hidden")
+    assert !mut_local("dir/.hidden/page.html")
+    assert !mut_local("a\\b")
+    assert mut_valid_id("wrong-name")
+    assert mut_valid_id("BR-1")
+    assert mut_valid_id("a.b_c9")
+    assert !mut_valid_id("")
+    assert !mut_valid_id("has space")
+    assert !mut_valid_id("a/b")
+    let long = "a"
+    let n: u64 = 0
+    while n < 120 { long.push("a"); n += 1 }
+    assert !mut_valid_id(long)
+}
+
+test "a fixture key is served as its extension says, else as JSON" {
+    assert mut_media("page.html") == "text/html; charset=utf-8"
+    assert mut_media("app.js") == "text/javascript"
+    assert mut_media("app.mjs") == "text/javascript"
+    assert mut_media("site.css") == "text/css"
+    assert mut_media("logo.png") == "image/png"
+    assert mut_media("photo.jpg") == "image/jpeg"
+    assert mut_media("icon.svg") == "image/svg+xml"
+    assert mut_media("data.json") == "application/json"
+    assert mut_media("notes.txt") == "text/plain"
+    assert mut_media("api/inventory") == "application/json"
+    assert mut_media("page.HTML") == "application/json"
+}
+
+/// One single-test report, shaped as a suite writes it.
+fn mutt_report(title: str, index: u64, ok: bool, status: str, steps: str) -> str {
+    let held = if ok { "true" } else { "false" }
+    let attempt_status = if ok { "expected" } else { "unexpected" }
+    "{\"errors\":[],\"suites\":[{\"title\":\"suite\",\"specs\":[{\"title\":${quoted(title)},\"index\":${index},\"ok\":${held},\"tests\":[{\"status\":\"${attempt_status}\",\"results\":[{\"status\":\"${status}\",\"steps\":${steps}}]}]}]}]}"
+}
+
+fn mutt_refused_inspect(report: str, code: u64) -> bool {
+    let refused: Result<Vec<MutRow>, Fault> = try { .Ok(mut_inspect(report, code)?) } catch { f => .Err(f) }
+    refused is .Err(_)
+}
+
+fn mutt_refused_classify(baseline: Vec<MutRow>, rows: Vec<MutRow>, requirement_id: str, reached: bool) -> bool {
+    let refused: Result<MutVerdict, Fault> = try { .Ok(mut_classify(baseline, rows, requirement_id, reached)?) } catch { f => .Err(f) }
+    refused is .Err(_)
+}
+
+test "alignment with a passing baseline and evidence of the seeded change are required" {
+    let step_pass = "[{\"status\":\"passed\",\"requirement\":{\"id\":\"BR-1\",\"criterionId\":\"name\"}}]"
+    let step_fail = "[{\"status\":\"failed\",\"requirement\":{\"id\":\"BR-1\",\"criterionId\":\"name\"}}]"
+    let baseline = mut_inspect(mutt_report("payee", 0, true, "passed", step_pass), 0)?
+    assert baseline.len() == 1
+    assert baseline[0].title == "payee"
+    assert !baseline[0].failed
+    let failed = mut_inspect(mutt_report("payee", 0, false, "failed", step_fail), 1)?
+    assert failed[0].failed
+    assert failed[0].requirementId == "BR-1"
+    let verdict = mut_classify(baseline, failed, "BR-1", true)?
+    assert verdict.status == "killed"
+    assert verdict.reached
+    assert verdict.killedBy.len() == 1 && verdict.killedBy[0] == "payee"
+    let survived = mut_classify(baseline, baseline, "BR-1", false)?
+    assert survived.status == "survived"
+    assert !survived.reached
+    assert mutt_refused_classify(baseline, failed, "BR-1", false)
+    assert mutt_refused_classify(baseline, failed, "OTHER", true)
+    let renamed = mut_inspect(mutt_report("other", 0, false, "failed", step_fail), 1)?
+    assert mutt_refused_classify(baseline, renamed, "BR-1", true)
+    let reindexed = mut_inspect(mutt_report("payee", 1, false, "failed", step_fail), 1)?
+    assert mutt_refused_classify(baseline, reindexed, "BR-1", true)
+    let none = mut_inspect(mutt_report("payee", 0, true, "passed", "[]"), 0)?
+    assert mutt_refused_classify(baseline, none, "BR-1", true)
+}
+
+test "an observed mismatch with no named criterion still earns the kill" {
+    let step_fail = "[{\"status\":\"failed\",\"expected\":\"Acme\",\"actual\":\"Beta\"}]"
+    let baseline = mut_inspect(mutt_report("payee", 0, true, "passed", "[{\"status\":\"passed\"}]"), 0)?
+    let failed = mut_inspect(mutt_report("payee", 0, false, "failed", step_fail), 1)?
+    assert failed[0].requirementId == ""
+    let verdict = mut_classify(baseline, failed, "BR-9", true)?
+    assert verdict.status == "killed"
+}
+
+test "a null visual field does not hide the criterion a step carries" {
+    let step_fail = "[{\"status\":\"failed\",\"visual\":null,\"requirement\":{\"id\":\"BR-1\",\"criterionId\":\"name\"}}]"
+    let step_pass = "[{\"status\":\"passed\",\"visual\":null,\"requirement\":{\"id\":\"BR-1\",\"criterionId\":\"name\"}}]"
+    let baseline = mut_inspect(mutt_report("payee", 0, true, "passed", step_pass), 0)?
+    let failed = mut_inspect(mutt_report("payee", 0, false, "failed", step_fail), 1)?
+    assert failed[0].checks.len() == 1
+    let verdict = mut_classify(baseline, failed, "BR-1", true)?
+    assert verdict.status == "killed"
+}
+
+test "runner failures, skipped, empty, contradictory, retried and unsubstantiated failures earn no credit" {
+    let plain = mutt_report("payee", 0, true, "passed", "[]")
+    assert mutt_refused_inspect(plain, 2)
+    assert mutt_refused_inspect(plain, 1)
+    assert mutt_refused_inspect("{\"errors\":[{}],\"suites\":[]}", 0)
+    assert mutt_refused_inspect("{\"errors\":[],\"suites\":[]}", 0)
+    assert mutt_refused_inspect(mutt_report("payee", 0, true, "skipped", "[]"), 0)
+    let retried = "{\"errors\":[],\"suites\":[{\"specs\":[{\"title\":\"payee\",\"ok\":true,\"tests\":[{\"status\":\"expected\",\"results\":[{\"status\":\"passed\",\"steps\":[]},{\"status\":\"passed\",\"steps\":[]}]}]}]}]}"
+    assert mutt_refused_inspect(retried, 0)
+    assert mutt_refused_inspect(mutt_report("payee", 0, true, "failed", "[]"), 1)
+    assert mutt_refused_inspect(mutt_report("payee", 0, false, "failed", "[{\"status\":\"failed\",\"error\":\"timeout\"}]"), 1)
+    let no_ok = "{\"errors\":[],\"suites\":[{\"specs\":[{\"title\":\"payee\",\"tests\":[{\"status\":\"unexpected\",\"results\":[{\"status\":\"failed\",\"steps\":[{\"status\":\"failed\",\"expected\":\"a\",\"actual\":\"b\"}]}]}]}]}]}"
+    assert mutt_refused_inspect(no_ok, 1)
+}
+
+fn mutt_visual_report(verdict: str, plan_id: str) -> str {
+    let ok = verdict == "pass"
+    let status = if ok { "passed" } else { "failed" }
+    mutt_report("look", 0, ok, status, "[{\"status\":\"${status}\",\"visual\":{\"requirementId\":\"BR-1\",\"verdict\":\"${verdict}\",\"planId\":\"${plan_id}\"}}]")
+}
+
+test "a visual failure earns credit only against the same visual criteria" {
+    let baseline = mut_inspect(mutt_visual_report("pass", "plan-1"), 0)?
+    let failed = mut_inspect(mutt_visual_report("fail", "plan-1"), 1)?
+    let verdict = mut_classify(baseline, failed, "BR-1", true)?
+    assert verdict.status == "killed"
+    let other_plan = mut_inspect(mutt_visual_report("fail", "plan-2"), 1)?
+    assert mutt_refused_classify(baseline, other_plan, "BR-1", true)
+    assert mutt_refused_inspect(mutt_visual_report("inconclusive", "plan-1"), 1)
+}
+
+test "no signal is reported without a watcher" {
+    let none: Option<std.sys.SignalWatcher> = .None
+    provide { std.sys.Signals.Live, std.sys.SystemProcess } {
+        assert !mut_signalled(none)
+        match move none {
+            .Some(w) => { let _ = try { std.sys.Signals.close(w)?; true } catch { std.sys.IoError { .. } => false } }
+            .None => {}
+        }
+    }
+}
+
+test "the score is the killed share of the assessed, as JavaScript rounds it" {
+    let none = mut_score([])
+    assert none.percent is .None
+    assert none.assessed == 0
+    let unassessed = mut_score(["invalid", "inconclusive"])
+    assert unassessed.percent is .None
+    assert unassessed.invalid == 1 && unassessed.inconclusive == 1
+    let half = mut_score(["killed", "survived"])
+    assert half.percent == .Some("50")
+    assert half.assessed == 2
+    let third = mut_score(["killed", "survived", "survived"])
+    assert third.percent == .Some("33.33")
+    let two_thirds = mut_score(["killed", "killed", "survived"])
+    assert two_thirds.percent == .Some("66.67")
+    let eighth = mut_score(["killed", "survived", "survived", "survived", "survived", "survived", "survived", "survived"])
+    assert eighth.percent == .Some("12.5")
+    let all = mut_score(["killed", "killed", "killed"])
+    assert all.percent == .Some("100")
+    let zero = mut_score(["survived"])
+    assert zero.percent == .Some("0")
+    let sixth = mut_score(["killed", "survived", "survived", "survived", "survived", "survived"])
+    assert sixth.percent == .Some("16.67")
+}

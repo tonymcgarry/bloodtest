@@ -59,7 +59,7 @@ export BLOODTEST_READY=main
 
 `BLOODTEST_SCREEN` defaults to `/`. Set `BLOODTEST_READY` to a CSS selector that only appears when the screen is ready. It defaults to `main`. The assertion captures the current viewport once. It does not scroll, wait for later data or retry a judgment. Avoid `--confirm` if you need a single observation. A second browser reruns failures and retains the evidence from both attempts.
 
-Keep [the Node helper](tools/visual-outcome.mjs), [its adapters](tools/vision-providers.mjs) and [the plan store](tools/visual-plans.mjs) together. When the working directory differs from the repository root, point `BLOODTEST_VISION_HELPER` at the trusted absolute path of `visual-outcome.mjs`. The helper shares the remaining test budget across both calls, up to five minutes. Checkpoints for unrelated tests require no Node process or credentials.
+Visual planning, observation and plan storage run inside the compiled suite. No Node.js helper or helper-path configuration is needed. Both provider calls share the remaining test budget, up to five minutes. Checkpoints for unrelated tests require no model credentials.
 
 ## Reuse and review acceptance criteria
 
@@ -81,15 +81,15 @@ For example, after running the compiled suite above, use the following commands 
 ```bash
 BLOODTEST_VISUAL_PLAN_MODE=refresh ./out-visual --browser /path/to/chromium \
   --base-url http://localhost:3000 --timeout 180000 --report refresh.json
-node tools/visual-plans.mjs history "$BLOODTEST_REQUIREMENT_ID"
-node tools/visual-plans.mjs show "$BLOODTEST_REQUIREMENT_ID"
+bloodtest visual-plans history "$BLOODTEST_REQUIREMENT_ID"
+bloodtest visual-plans show "$BLOODTEST_REQUIREMENT_ID"
 ```
 
 If a proposal appears, copy its full 64-character `visual.plan.revisionId` into `REVISION`. Review it before accepting it for future runs. The tool rejects stale proposals that were based on a different active revision.
 
 ```bash
-node tools/visual-plans.mjs show "$BLOODTEST_REQUIREMENT_ID" "$REVISION"
-node tools/visual-plans.mjs accept "$BLOODTEST_REQUIREMENT_ID" "$REVISION"
+bloodtest visual-plans show "$BLOODTEST_REQUIREMENT_ID" "$REVISION"
+bloodtest visual-plans accept "$BLOODTEST_REQUIREMENT_ID" "$REVISION"
 BLOODTEST_VISUAL_PLAN_MODE=locked BLOODTEST_VISUAL_PLAN_ID="$REVISION" \
   ./out-visual --browser /path/to/chromium --base-url http://localhost:3000 \
   --timeout 180000 --report report.json
@@ -127,3 +127,7 @@ This is a bloodtest reporting interface. A GrailTest consumer can read it withou
 Use synthetic data and trusted test sites. Plan generation sends the masked requirement to the provider. Observation sends the selected criteria and masked viewport to that service. The helper does not submit the DOM, cookies, network logs or repository files. Provider retention and account settings still apply. Treat saved screenshots and reports as sensitive.
 
 Bloodtest covers recognized sensitive fields and listed secrets. `BLOODTEST_SECRETS` takes a JSON array of strings of at least four characters. A masked requirement is inconclusive. Images, canvas content, custom controls or unlisted text can still contain private data. Use a separate synthetic fixture if the screen could include confidential information. The helper limits input to 12,000 characters and PNGs to 10 MiB. Providers may impose tighter limits.
+
+### Native literal comparison
+
+Literal observations collapse whitespace before comparison. Unicode NFC normalization is not currently applied: canonically equivalent text with different combining-character encodings may be reported as a mismatch. Use consistent Unicode encoding in expected text and application content.

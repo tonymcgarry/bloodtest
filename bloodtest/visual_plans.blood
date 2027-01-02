@@ -1,0 +1,476 @@
+/// One private, atomically replaced history per checkpoint. A refresh may propose a
+/// new revision, but only an explicit acceptance can move an existing baseline.
+namespace bloodtest
+
+const PLAN_SCHEMA: str = "visual-plans-v1"
+
+@derive(Eq, Show)
+pub struct PlanError { pub message: str, pub timed_out: bool = false, pub public: bool = false }
+
+fn PlanError.new(message: str) -> PlanError { PlanError { message: message.clone() } }
+
+/// An offline planner and observer script, used by the native tests.
+pub struct VisualScript { pub plan: str, pub review: str = "", pub fail_plan: bool = false, pub fail_review: bool = false }
+
+pub enum VisualCall { Live, Script(VisualScript) }
+
+/// `public` marks a fixed adapter message that is safe to show in a report.
+pub struct VisualError { pub message: str, pub timed_out: bool = false, pub public: bool = false }
+
+pub struct VisualLog {
+    pub steps: Vec<str> = [],
+    pub prompts: Vec<str> = [],
+    pub stage: str = "loading the visual plan",
+    pub error: Option<VisualError> = .None,
+}
+
+@derive(std.Json)
+pub struct PlanCriterion { pub id: str, pub source: str, pub check: str, pub literal: Option<str> = .None }
+
+@derive(std.Json)
+pub struct CriteriaPlan { pub criteria: Vec<PlanCriterion>, pub outside: Vec<str>, pub questions: Vec<str> }
+
+@derive(std.Json)
+pub struct PlanContext { pub intent: str, pub planner: str, pub provider: str, pub model: str }
+
+@derive(std.Json)
+pub struct PlanRevision {
+    pub revisionId: str,
+    pub parent: Option<str> = .None,
+    pub context: PlanContext,
+    pub criteriaPlan: CriteriaPlan,
+    pub createdAt: str,
+}
+
+@derive(std.Json)
+pub struct PlanHistory {
+    pub schema: str,
+    pub key: str,
+    pub activeRevisionId: Option<str> = .None,
+    pub revisions: Vec<PlanRevision>,
+}
+
+@derive(std.Json)
+struct StoredPlanFile { history: PlanHistory, checksum: str }
+
+pub struct PlanLocation { dir: str, key: str, file: str }
+
+@derive(std.Json)
+pub struct PlanChanges {
+    pub inputs: Vec<str>,
+    pub added: Vec<str>,
+    pub removed: Vec<str>,
+    pub changed: Vec<str>,
+    pub outside: bool,
+    pub questions: bool,
+}
+
+@derive(std.Json)
+pub struct PlanProvenance {
+    pub mode: str,
+    pub status: str,
+    pub revisionId: Option<str> = .None,
+    pub activeRevisionId: Option<str> = .None,
+    @std.Json(omit_empty: true) pub changes: Option<PlanChanges> = .None,
+}
+
+pub struct ResolvedPlan { pub criteriaPlan: CriteriaPlan, pub provenance: Option<PlanProvenance> = .None }
+
+pub struct PlanRequest {
+    pub requirement_id: str,
+    pub requirement: str,
+    pub planner: str,
+    pub provider: str,
+    pub model: str,
+    pub secrets: Vec<str> = [],
+    pub until_ns: u64 = 0,
+    pub call: VisualCall = .Live,
+}
+
+/// SHA-256 as the lowercase 64-character hex used by the plan store and reports.
+fn sha256_hex(bytes: [u8]) -> str { std.text.to_hex(std.slice.to_vec(std.crypto.sha256(bytes))) }
+
+fn digest_text(text: str) -> str { sha256_hex(std.bytes.of_str(text)) }
+
+/// Digest matching `createHash("sha256").update(JSON.stringify(value))` in the JS tools.
+fn digest_json_str(value: str) -> str { digest_text(quoted(value)) }
+
+fn is_revision_id(id: str) -> bool {
+    if id.len() != 64 { return false }
+    for b in std.bytes.of_str(id) {
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+fn plan_check(ok: bool, message: str = "Invalid visual plan history. Restore a trusted copy.") fails { PlanError } {
+    if !ok { fail PlanError.new(message) }
+}
+
+/// Canonical JSON, byte for byte with the compact `JSON.stringify` used by the plan store.
+fn json_or_null(value: Option<str>) -> str {
+    match value { .Some(s) => quoted(s), .None => "null" }
+}
+
+fn canonical_criterion(c: PlanCriterion) -> str {
+    let out = "{\"id\":${quoted(c.id)},\"source\":${quoted(c.source)},\"check\":${quoted(c.check)}"
+    if c.literal is .Some(value) { out.push(",\"literal\":${quoted(value)}") }
+    out.push("}")
+    out.clone()
+}
+
+fn canonical_plan(plan: CriteriaPlan) -> str {
+    let criteria: Vec<str> = []
+    for c in plan.criteria { criteria.push(canonical_criterion(c)) }
+    let outside: Vec<str> = []
+    for s in plan.outside { outside.push(quoted(s)) }
+    let questions: Vec<str> = []
+    for s in plan.questions { questions.push(quoted(s)) }
+    "{\"criteria\":[${std.text.join(criteria, ",")}],\"outside\":[${std.text.join(outside, ",")}],\"questions\":[${std.text.join(questions, ",")}]}"
+}
+
+fn canonical_context(context: PlanContext) -> str {
+    "{\"intent\":${quoted(context.intent)},\"planner\":${quoted(context.planner)},\"provider\":${quoted(context.provider)},\"model\":${quoted(context.model)}}"
+}
+
+fn canonical_revision(entry: PlanRevision) -> str {
+    "{\"revisionId\":${quoted(entry.revisionId)},\"parent\":${json_or_null(entry.parent)},\"context\":${canonical_context(entry.context)},\"criteriaPlan\":${canonical_plan(entry.criteriaPlan)},\"createdAt\":${quoted(entry.createdAt)}}"
+}
+
+fn canonical_history(history: PlanHistory) -> str {
+    let revisions: Vec<str> = []
+    for entry in history.revisions { revisions.push(canonical_revision(entry)) }
+    "{\"schema\":${quoted(history.schema)},\"key\":${quoted(history.key)},\"activeRevisionId\":${json_or_null(history.activeRevisionId)},\"revisions\":[${std.text.join(revisions, ",")}]}"
+}
+
+fn revision_digest(key: str, entry: PlanRevision) -> str {
+    digest_text("[${quoted(key)},${json_or_null(entry.parent)},${canonical_context(entry.context)},${canonical_plan(entry.criteriaPlan)}]")
+}
+
+fn plan_digest(plan: CriteriaPlan) -> str { digest_text(canonical_plan(plan)) }
+
+fn criterion_digest(c: PlanCriterion) -> str { digest_text(canonical_criterion(c)) }
+
+fn active_revision(history: PlanHistory) -> Option<PlanRevision> {
+    match history.activeRevisionId {
+        .Some(id) => history.revisions.find({ e => e.revisionId == id }),
+        .None => .None,
+    }
+}
+
+fn empty_history(key: str) -> PlanHistory {
+    PlanHistory { schema: PLAN_SCHEMA, key: key.clone(), activeRevisionId: .None, revisions: [] }
+}
+
+fn plan_location(requirement_id: str) -> PlanLocation needs { std.sys.Env, std.sys.Fs } fails { PlanError } {
+    plan_check(!requirement_id.trim().is_empty(), "Missing visual checkpoint ID.")?
+    let custom = std.sys.Env.var_non_empty("BLOODTEST_VISUAL_PLANS") ?? ""
+    let base = if !custom.is_empty() { custom.clone() } else {
+        let xdg = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? ""
+        let home = if !xdg.is_empty() { xdg.clone() } else {
+            let h = std.sys.home_dir() ?? ""
+            plan_check(!h.is_empty(), "Cannot locate the visual plan cache.")?
+            "${h}/.cache"
+        }
+        "${home}/bloodtest/visual-plans"
+    }
+    let cwd = try { std.path.resolve(".")? } catch {
+        std.sys.IoError { .. } => fail PlanError.new("Cannot resolve the working directory for visual plans.")
+    }
+    let dir = if custom.is_empty() { "${base}/${digest_json_str(cwd)}" } else { base.clone() }
+    let key = digest_json_str(requirement_id)
+    PlanLocation { dir, key, file: "${dir}/${key}.json" }
+}
+
+fn read_history(store: PlanLocation) -> PlanHistory needs { std.sys.Fs } fails { PlanError } {
+    let raw = try { std.sys.Fs.read_text(store.file)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return empty_history(store.key.clone())
+        std.sys.IoError { .. } => fail PlanError.new("Could not read visual plan history. Check permissions and file contents.")
+        std.Malformed { .. } => fail PlanError.new("Could not read visual plan history. Check permissions and file contents.")
+    }
+    let file = try { std.json.decode<StoredPlanFile>(raw)? } catch {
+        std.json.Bad { .. } => fail PlanError.new("Invalid visual plan history. Restore a trusted copy.")
+    }
+    let history = file.history
+    plan_check(history.schema == PLAN_SCHEMA && history.key == store.key &&
+        digest_text(canonical_history(history)) == file.checksum &&
+        active_revision(history) is .Some(_))?
+    for entry in history.revisions {
+        plan_check(entry.revisionId == revision_digest(store.key, entry))?
+    }
+    history
+}
+
+/// The active revision ID of a checkpoint, for regression selection outside Git.
+pub fn visual_plan_fingerprint(requirement_id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { PlanError } {
+    if requirement_id.is_empty() || (std.sys.Env.var("BLOODTEST_VISUAL_PLAN_MODE") ?? "") == "off" { return .None }
+    (read_history(plan_location(requirement_id)?)?).activeRevisionId
+}
+
+/// Report the changed IDs, without re-exposing potentially sensitive historical text.
+fn plan_diff(before: PlanRevision, context: PlanContext, plan: CriteriaPlan) -> PlanChanges {
+    let old = before.criteriaPlan
+    let inputs: Vec<str> = []
+    let a = before.context
+    if a.intent != context.intent { inputs.push("intent") }
+    if a.planner != context.planner { inputs.push("planner") }
+    if a.provider != context.provider { inputs.push("provider") }
+    if a.model != context.model { inputs.push("model") }
+    let added: Vec<str> = []
+    for i in old.criteria.len()..plan.criteria.len() { added.push(plan.criteria[i].id.clone()) }
+    let removed: Vec<str> = []
+    for i in plan.criteria.len()..old.criteria.len() { removed.push(old.criteria[i].id.clone()) }
+    let changed: Vec<str> = []
+    for i in 0..std.num.min(old.criteria.len(), plan.criteria.len()) {
+        if criterion_digest(plan.criteria[i]) != criterion_digest(old.criteria[i]) { changed.push(plan.criteria[i].id.clone()) }
+    }
+    PlanChanges { inputs, added, removed, changed,
+        outside: digest_text(std.text.join(old.outside, ",")) != digest_text(std.text.join(plan.outside, ",")),
+        questions: digest_text(std.text.join(old.questions, ",")) != digest_text(std.text.join(plan.questions, ",")) }
+}
+
+
+fn plan_output(req: PlanRequest, mode: str, status: str, entry: PlanRevision, current: PlanRevision,
+    context: Option<PlanContext> = .None) -> ResolvedPlan fails { PlanError } {
+    let criteria_plan = validate_plan_fields(entry.criteriaPlan.clone(), req.requirement.clone(), req.secrets.clone())?
+    plan_check(plan_digest(criteria_plan) == plan_digest(entry.criteriaPlan))?
+    let changes: Option<PlanChanges> = match context {
+        .Some(ctx) => .Some(plan_diff(current.clone(), ctx, criteria_plan.clone()))
+        .None => .None,
+    }
+    let provenance = PlanProvenance { mode: mode.clone(), status: status.clone(),
+        revisionId: .Some(entry.revisionId.clone()), activeRevisionId: .Some(current.revisionId.clone()), changes }
+    ResolvedPlan { criteriaPlan: criteria_plan, provenance: .Some(provenance) }
+}
+
+fn same_context(a: PlanContext, b: PlanContext) -> bool {
+    a.intent == b.intent && a.planner == b.planner && a.provider == b.provider && a.model == b.model
+}
+
+fn timestamp() -> str needs { std.sys.Clock } {
+    let s = std.time.format_rfc3339(std.sys.Clock.wall())
+    if s.len() >= 24 { "${s[0..23]}Z" } else { s.clone() }
+}
+
+fn plan_mode() -> str needs { std.sys.Env } fails { PlanError } {
+    let mode = std.sys.Env.var("BLOODTEST_VISUAL_PLAN_MODE") ?? "reuse"
+    plan_check(mode == "reuse" || mode == "refresh" || mode == "locked" || mode == "off",
+        "Invalid BLOODTEST_VISUAL_PLAN_MODE.")?
+    let pin = std.sys.Env.var("BLOODTEST_VISUAL_PLAN_ID") ?? ""
+    plan_check(pin.is_empty() || (mode == "locked" && is_revision_id(pin)), "Use a full revision ID with locked mode.")?
+    mode.clone()
+}
+
+/// Resolve the criteria for a checkpoint. The planner is called only when no stored revision fits.
+pub fn resolve_plan(mut req: PlanRequest, mut log: VisualLog) -> ResolvedPlan
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup }
+    fails { PlanError } {
+    let mode = plan_mode()?
+    let pin = std.sys.Env.var("BLOODTEST_VISUAL_PLAN_ID") ?? ""
+    if req.requirement_id.trim().is_empty() {
+        let plan = validate_plan_fields(derive_plan(req.clone(), mut log)?, req.requirement.clone(), req.secrets.clone())?
+        return ResolvedPlan { criteriaPlan: plan }
+    }
+    if mode == "off" {
+        let plan = validate_plan_fields(derive_plan(req.clone(), mut log)?, req.requirement.clone(), req.secrets.clone())?
+        return ResolvedPlan { criteriaPlan: plan,
+            provenance: .Some(PlanProvenance { mode: mode.clone(), status: "ephemeral" }) }
+    }
+    let store = plan_location(req.requirement_id.clone())?
+    let history = read_history(store.clone())?
+    let previous = active_revision(history.clone())
+    let context = PlanContext { intent: digest_json_str(req.requirement.clone()), planner: digest_json_str(req.planner.clone()),
+        provider: req.provider.clone(), model: req.model.clone() }
+    if mode == "locked" {
+        let base = previous ?? fail PlanError.new("No active visual plan matches the locked requirement, planner, model and revision.")
+        plan_check(same_context(base.context.clone(), context.clone()) && (pin.is_empty() || pin == base.revisionId),
+            "No active visual plan matches the locked requirement, planner, model and revision.")?
+        return plan_output(req.clone(), mode.clone(), "locked", base.clone(), base.clone())?
+    }
+    if mode == "reuse" {
+        if previous is .Some(base) {
+            if same_context(base.context.clone(), context.clone()) {
+                return plan_output(req.clone(), mode.clone(), "reused", base.clone(), base.clone())?
+            }
+            let candidate: Option<PlanRevision> = .None
+            for e in history.revisions {
+                if e.parent == .Some(base.revisionId.clone()) && same_context(e.context, context) { candidate = .Some(e.clone()) }
+            }
+            if candidate is .Some(revision) {
+                return plan_output(req.clone(), mode.clone(), "pending", revision.clone(), base.clone(), .Some(context.clone()))?
+            }
+        }
+    }
+    let criteria_plan = validate_plan_fields(derive_plan(req.clone(), mut log)?, req.requirement.clone(), req.secrets.clone())?
+    update_plan(req.clone(), mode.clone(), context.clone(), criteria_plan.clone(), previous.clone(), mut log)?
+}
+
+/// Store a new revision under the store lock, never promoting it over an active baseline.
+fn update_plan(req: PlanRequest, mode: str, context: PlanContext, criteria_plan: CriteriaPlan,
+    previous: Option<PlanRevision>, mut log: VisualLog) -> ResolvedPlan
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { PlanError } {
+    let dir = plan_location(req.requirement_id.clone())?.dir.clone()
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => fail PlanError.new("Visual plan store is busy or inaccessible.")
+    }
+    let store = plan_location(req.requirement_id.clone())?
+    // The flock sentinel is persistent: unlinking it would let another process lock a new inode.
+    let handle = try { std.sys.Fs.lock_path_within(store.file.clone(), std.time.millis(500))? } catch {
+        std.sys.IoError { .. } => fail PlanError.new("Visual plan store is busy or inaccessible.")
+    }
+    defer std.sys.Fs.Lock.release(move handle)
+    let history = read_history(store.clone())?
+    let base = active_revision(history.clone())
+    if base is .Some(active) && same_context(active.context.clone(), context.clone()) &&
+        plan_digest(active.criteriaPlan.clone()) == plan_digest(criteria_plan.clone()) {
+        let status = if mode == "refresh" { "refreshed" } else { "reused" }
+        return plan_output(req.clone(), mode.clone(), status, active.clone(), active.clone())?
+    }
+    let previous_id: Option<str> = match previous { .Some(r) => .Some(r.revisionId.clone()), .None => .None }
+    let base_id: Option<str> = match base { .Some(r) => .Some(r.revisionId.clone()), .None => .None }
+    if previous_id is .Some(prev) {
+        plan_check(Option<str>.Some(prev.clone()) == base_id, "The active visual plan changed during planning. Retry the check.")?
+    }
+    if criteria_plan.criteria.is_empty() || !criteria_plan.questions.is_empty() {
+        let provenance: PlanProvenance = match base {
+            .Some(b) => PlanProvenance { mode: mode.clone(), status: "unresolved",
+                activeRevisionId: base_id.clone(), changes: .Some(plan_diff(b.clone(), context.clone(), criteria_plan.clone())) }
+            .None => PlanProvenance { mode: mode.clone(), status: "unresolved", activeRevisionId: base_id.clone() },
+        }
+        return ResolvedPlan { criteriaPlan: criteria_plan.clone(), provenance: .Some(provenance) }
+    }
+    let parent = base_id.clone()
+    let revision_id = digest_text("[${quoted(store.key.clone())},${json_or_null(parent.clone())},${canonical_context(context.clone())},${canonical_plan(criteria_plan.clone())}]")
+    let entry = PlanRevision { revisionId: revision_id.clone(), parent: parent.clone(), context: context.clone(),
+        criteriaPlan: criteria_plan.clone(), createdAt: timestamp() }
+    if !history.revisions.any({ e => e.revisionId == revision_id }) { history.revisions.push(entry.clone()) }
+    if base is .None { history.activeRevisionId = .Some(revision_id.clone()) }
+    let text = "{\"history\":${canonical_history(history.clone())},\"checksum\":${quoted(digest_text(canonical_history(history.clone())))}}"
+    try { std.sys.Fs.write(store.file.clone(), std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail PlanError.new("Visual plan store is busy or inaccessible.")
+    }
+    let status = if base.is_some() { "pending" } else { "generated" }
+    plan_output(req.clone(), mode.clone(), status, entry.clone(), base ?? entry.clone(), .Some(context.clone()))?
+}
+
+/// Promote a proposed revision. Only the direct child of the active revision can be accepted.
+pub fn accept_plan(requirement_id: str, revision_id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { PlanError } {
+    plan_check(is_revision_id(revision_id), "Supply the complete visual revision ID to accept.")?
+    let store = plan_location(requirement_id)?
+    try { std.sys.Fs.make_dir_all(store.dir.clone())? } catch {
+        std.sys.IoError { .. } => fail PlanError.new("Visual plan store is busy or inaccessible.")
+    }
+    // The flock sentinel is persistent: unlinking it would let another process lock a new inode.
+    let handle = try { std.sys.Fs.lock_path_within(store.file.clone(), std.time.millis(500))? } catch {
+        std.sys.IoError { .. } => fail PlanError.new("Visual plan store is busy or inaccessible.")
+    }
+    defer std.sys.Fs.Lock.release(move handle)
+    let history = read_history(store.clone())?
+    let candidate = history.revisions.find({ e => e.revisionId == revision_id })
+    plan_check(candidate is .Some(entry) && entry.parent == history.activeRevisionId,
+        "Unknown or superseded proposal for this checkpoint.")?
+    history.activeRevisionId = .Some(revision_id.clone())
+    let text = "{\"history\":${canonical_history(history.clone())},\"checksum\":${quoted(digest_text(canonical_history(history.clone())))}}"
+    try { std.sys.Fs.write(store.file.clone(), std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail PlanError.new("Visual plan store is busy or inaccessible.")
+    }
+    revision_id.clone()
+}
+
+/// Read-only summary of a checkpoint's revisions.
+pub fn plan_history_json(requirement_id: str) -> str needs { std.sys.Env, std.sys.Fs } fails { PlanError } {
+    let history = read_history(plan_location(requirement_id)?)?
+    let rows: Vec<str> = []
+    for e in history.revisions {
+        rows.push("{\"revisionId\":${quoted(e.revisionId)},\"parent\":${json_or_null(e.parent.clone())},\"context\":${canonical_context(e.context.clone())},\"createdAt\":${quoted(e.createdAt)},\"planId\":${quoted(plan_digest(e.criteriaPlan.clone()))}}")
+    }
+    "{\"activeRevisionId\":${json_or_null(history.activeRevisionId.clone())},\"revisions\":[${std.text.join(rows, ",")}]}"
+}
+
+/// One stored revision, including its criteria plan, redacted by the caller before display.
+pub fn plan_show_json(requirement_id: str, revision_id: str = "") -> str needs { std.sys.Env, std.sys.Fs } fails { PlanError } {
+    let history = read_history(plan_location(requirement_id)?)?
+    let wanted = if revision_id.is_empty() { history.activeRevisionId.clone() ?? "" } else { revision_id.clone() }
+    let entry = history.revisions.find({ e => e.revisionId == wanted }) ??
+        fail PlanError.new("Unknown visual revision.")
+    canonical_revision(entry)
+}
+
+/// Strict secrets for plan inspection, matching the Node CLI's validation.
+fn cli_secrets() -> Vec<str> needs { std.sys.Env } fails { PlanError } {
+    let raw = std.sys.Env.var("BLOODTEST_SECRETS") ?? "[]"
+    let secrets: Vec<str> = try { std.json.decode<Vec<str>>(raw)? } catch {
+        std.json.Bad { .. } => fail PlanError.new("Invalid BLOODTEST_SECRETS for plan inspection.")
+    }
+    for s in secrets {
+        if s.len() < 4 { fail PlanError.new("Invalid BLOODTEST_SECRETS for plan inspection.") }
+    }
+    let key = (std.sys.Env.var("OPENROUTER_API_KEY") ?? "").trim()
+    if !key.is_empty() { secrets.push(key.clone()) }
+    secrets
+}
+
+/// Redact string values in decoded JSON (never substring replacement in serialized text).
+fn redact_value(cur: std.json.Cursor, secrets: Vec<str>, out: str) -> str fails { std.json.Bad } {
+    let result = out.clone()
+    match cur.kind()? {
+        .Null => result.push("null")
+        .Bool => result.push(if cur.as_bool()? { "true" } else { "false" })
+        .Number => result.push(std.text.from_utf8_lossy(cur.raw()?))
+        .Str => result.push(quoted(without(cur.as_str()?, secrets)))
+        .Array => {
+            result.push("[")
+            let items = cur
+            let first = true
+            while items.next_elem()? is .Some(elem) {
+                if !first { result.push(",") }
+                first = false
+                result = redact_value(elem, secrets, result.clone())?
+            }
+            result.push("]")
+        }
+        .Object => {
+            result.push("{")
+            let fields = cur
+            let first = true
+            while fields.next_field()? is .Some(field) {
+                if !first { result.push(",") }
+                first = false
+                result.push(quoted(std.text.from_utf8_lossy(field.key_raw)))
+                result.push(":")
+                result = redact_value(field.value, secrets, result.clone())?
+            }
+            result.push("}")
+        }
+    }
+    result.clone()
+}
+
+fn redact_json_text(text: str, secrets: Vec<str>) -> str fails { PlanError } {
+    try { redact_value(std.json.Cursor.new(std.bytes.of_str(text)), secrets, "")? } catch {
+        std.json.Bad { .. } => fail PlanError.new("Invalid visual plan history. Restore a trusted copy.")
+    }
+}
+
+/// Native plan inspection and acceptance CLI: history|show|accept REQUIREMENT_ID [REVISION_ID].
+pub fn visual_plans_cli(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { PlanError } {
+    let usage = "Usage: visual-plans history|show|accept REQUIREMENT_ID [REVISION_ID]"
+    plan_check(args.len() >= 2, usage)?
+    let action = args[0].clone()
+    plan_check(action == "history" || action == "show" || action == "accept", usage)?
+    // Every action validates secrets before touching the store.
+    let secrets = cli_secrets()?
+    let id = args[1].clone()
+    let extra = if args.len() > 2 { args[2].clone() } else { "" }
+    let raw = if action == "history" {
+        plan_check(args.len() == 2, usage)?
+        plan_history_json(id)?
+    } else if action == "show" {
+        plan_check(args.len() == 2 || args.len() == 3, usage)?
+        plan_show_json(id, extra)?
+    } else {
+        plan_check(args.len() == 3, usage)?
+        "{\"activeRevisionId\":${quoted(accept_plan(id, extra)?)}}"
+    }
+    redact_json_text(raw, secrets)?
+}

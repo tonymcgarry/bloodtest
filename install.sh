@@ -31,8 +31,8 @@ fi
 
 mkdir -p "$prefix/bin"
 ( cd "$repo" && BLOOD_TOOLCHAIN="$version" "$blood" build command.main -o "$prefix/bin/bloodtest" )
-# The library the command compiles tests with, and the helpers it names to them.
-for part in bloodtest tools; do
+# The library the command compiles tests with.
+for part in bloodtest; do
   staged="$prefix/$part.new"
   [[ ! -e "$staged" ]] || { echo "install: $staged is in the way; move it and run this again" >&2; exit 1; }
   cp -R "$repo/$part" "$staged"

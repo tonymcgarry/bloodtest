@@ -36,8 +36,11 @@ fn Page.review_viewport(mut p: Page, dir: str, id: str, requirement: str, step: 
         fail Fault.new("Set BLOODTEST_VISION to claude, codex or openrouter.")
     }
     let raw = std.sys.Env.var_non_empty("BLOODTEST_SECRETS") ?? "[]"
-    try { let _ = std.json.decode<Vec<str>>(raw)? } catch {
+    let secrets = try { std.json.decode<Vec<str>>(raw)? } catch {
         std.json.Bad { .. } => fail Fault.new("BLOODTEST_SECRETS must be a JSON list of strings.")
+    }
+    for s in secrets {
+        if s.len() < 4 { fail Fault.new("Each BLOODTEST_SECRETS entry must be at least four characters.") }
     }
     let document = p.documents
     let at = p.record.at()
@@ -48,26 +51,24 @@ fn Page.review_viewport(mut p: Page, dir: str, id: str, requirement: str, step: 
     if p.documents != document { fail Fault.new("The page changed while taking the screenshot.") }
     let now = std.sys.Clock.now()
     if now + 1_000_000_000 >= p.until { fail Fault.new("Too little test time left for visual review.") }
-    let ms = (p.until - now) / 1_000_000 - 750
-    let intent = masked(requirement, p.setup.secrets)
+    let image = try { std.sys.Fs.read(png)? } catch {
+        std.sys.IoError { .. } => fail Fault.new("Could not read the masked screenshot.")
+    }
     let file = if p.record.on() { "visual-${p.steps.len()}.png" } else { "" }
-    try {
-        if p.record.on() { let _ = std.sys.Fs.copy_file(png, "${p.record.folder}/${file}")? }
-        std.sys.write_text("${dir}/request.json", "{\"requirementId\":${quoted(id)},\"requirement\":${quoted(intent)},\"snapshot\":${quoted(file)},\"timeoutMs\":${ms}}")?
-    } catch { std.sys.IoError { .. } => fail Fault.new("Could not write the visual check files.") }
-    let helper = std.sys.Env.var_non_empty("BLOODTEST_VISION_HELPER") ?? "tools/visual-outcome.mjs"
-    let ran = try { launch(p.setup.claims, "", ["node", "--", helper, dir.clone()], p.until)? } catch {
-        Fault { .. } => fail Fault.new("The visual helper could not start or timed out.")
+    if p.record.on() {
+        try { let _ = std.sys.Fs.copy_file(png, "${p.record.folder}/${file}")? } catch {
+            std.sys.IoError { .. } => fail Fault.new("Could not write the visual check files.")
+        }
     }
-    if ran.code != 0 { fail Fault.new("Check Node.js and BLOODTEST_VISION_HELPER.") }
-    // Re-encode as one JSON line for both the worker channel and --live.
-    let review = try { std.json.decode_value_bytes(std.bytes.of_str(ran.out), 12)?.encode() } catch {
-        std.json.Bad { .. } => fail Fault.new("Invalid visual helper response.")
-    }
+    let model = (std.sys.Env.var_non_empty("BLOODTEST_VISION_MODEL") ?? "").trim()
+    let input = VisualInput { requirement_id: id.clone(), snapshot: file.clone(), requirement: requirement.clone(), provider: provider.clone(),
+        model: model.clone(), image, secrets, until_ns: now + std.num.min(p.until - now, 300_000_000_000), call: .Live }
+    let outcome = evaluate_visual(mut input, mut VisualLog {})
+    let review = std.json.encode(outcome.result)
     let verdict = json_text(review, "verdict") ?? ""
-    if json_text(review, "version") != .Some("visual-v1") || json_text(review, "requirementId") != .Some(id.clone()) ||
+    if json_text(review, "version") != .Some(VISUAL_VERSION) || json_text(review, "requirementId") != .Some(id.clone()) ||
         json_text(review, "provider") != .Some(provider) || (verdict != "pass" && verdict != "fail" && verdict != "inconclusive") ||
-        (verdict == "pass" && !all_visible(review, intent)) {
+        (verdict == "pass" && !all_visible(review, masked(requirement, p.setup.secrets))) {
         fail Fault.new("Invalid visual verdict or mismatched requirement.")
     }
     if p.record.on() {
@@ -77,9 +78,6 @@ fn Page.review_viewport(mut p: Page, dir: str, id: str, requirement: str, step: 
 }
 
 /// A helper cannot turn an empty, partial, contradictory or ungrounded review into a pass.
-@derive(std.Json)
-struct VisualFinding { id: str, source: str, check: str, verdict: str, evidence: str, r#region: str }
-
 fn all_visible(review: str, intent: str) -> bool {
     if json_part(review, "questions") != .Some("[]") { return false }
     let checks = std.json.decode<Vec<VisualFinding>>(json_part(review, "criteria") ?? "") ?? return false

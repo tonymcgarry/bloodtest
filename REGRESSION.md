@@ -22,7 +22,7 @@ blood build suites.payees.main --dev -o payees
 
 Repeat the command after editing the app. The first local run exercises the whole suite. A successful run remembers the file contents it tested, including uncommitted edits. Repeating it with the same inputs runs zero tests unless you configured an always-run case. Rebuild the suite when its Blood source changes.
 
-Keep the [tools directory](tools/) together. When running the executable from another directory, set `BLOODTEST_REGRESSION_HELPER` to the absolute path of the trusted `regression.mjs` file.
+Regression selection is built into the compiled suite. Git must be available on PATH; no Node.js runtime or helper-directory configuration is needed.
 
 ## How bloodtest finds dependencies
 

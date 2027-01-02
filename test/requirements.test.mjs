@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { inventory, coverage, impacts } from '../tools/requirements.mjs';
+import { inventory, coverage, impacts } from './native-regression.mjs';
 
 const tests = [{ title: 'payees' }, { title: 'stock' }];
 const rows = [

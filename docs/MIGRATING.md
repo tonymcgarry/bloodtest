@@ -1,6 +1,6 @@
 # Coming from Playwright or Cypress
 
-The ideas are the same: locators that say what a person sees, actions that wait, expectations that retry. What differs is the language, and three habits. This page puts the two side by side; the [cookbook](COOKBOOK.md) has more of each.
+bloodtest is a test runner for Blood apps. If your app is written in Blood and its tests were started in Playwright or Cypress, the ideas are the same: locators that say what a person sees, actions that wait, expectations that retry. What differs is the language, and three habits. This page puts the two side by side; the [cookbook](COOKBOOK.md) has more of each.
 
 ## Three habits to change
 

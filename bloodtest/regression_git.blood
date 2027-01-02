@@ -1,0 +1,263 @@
+/// Git worktree identities for change-based regression selection. Never write to the index or object store.
+namespace bloodtest
+
+enum RgGitError {
+    Missing,
+    Failed { message: str },
+}
+
+struct RgExclude { files: Vec<str>, dirs: Vec<str> }
+
+fn rg_git_error_message(e: RgGitError) -> str {
+    match e {
+        RgGitError.Missing => "Git executable or repository directory not found",
+        RgGitError.Failed { message } => message.clone(),
+    }
+}
+
+fn rg_git_run(root: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { RgGitError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = root.clone()
+    let envs: Vec<str> = []
+    for kv in std.sys.Env.vars() {
+        let key = kv.0
+        if key == "GIT_DIR" || key == "GIT_WORK_TREE" || key == "GIT_INDEX_FILE" ||
+            key == "GIT_COMMON_DIR" || key == "GIT_PREFIX" || key == "GIT_OPTIONAL_LOCKS" ||
+            key == "GIT_TERMINAL_PROMPT" { continue }
+        envs.push("${key}=${kv.1}")
+    }
+    envs.push("GIT_OPTIONAL_LOCKS=0")
+    envs.push("GIT_TERMINAL_PROMPT=0")
+    cmd.env = .Some(envs)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.filemode=true")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    let res: std.sys.BytesOutput = try { std.sys.run_bytes(cmd, 268_435_456)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail RgGitError.Missing,
+        std.sys.IoError { .. } => fail RgGitError.Failed { message: "Git command failed" },
+    }
+    if res.spawn is .Some(std.sys.IoError { kind: .NotFound, .. }) { fail RgGitError.Missing }
+    if res.spawn is .Some(_) { fail RgGitError.Failed { message: "Git command failed" } }
+    let ok = match res.status {
+        std.sys.Exit.Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok { fail RgGitError.Failed { message: "Git command failed" } }
+    try { std.text.from_utf8(res.stdout)? } catch {
+        std.Malformed { .. } => fail RgGitError.Failed { message: "Git output is not valid UTF-8" },
+    }
+}
+
+fn rg_repository(root: str) -> str needs { std.sys.Env, std.sys.Process } fails { Fault } {
+    let info = try { rg_git_run(root, ["rev-parse", "--is-inside-work-tree", "--show-prefix", "--show-object-format"])? } catch {
+        RgGitError.Missing => fail Fault.new("Git executable or repository directory not found"),
+        RgGitError.Failed { .. } => fail Fault.new("Expected the top-level directory of a Git worktree"),
+    }
+    if info == "true\n\nsha1\n" { return "sha1" }
+    if info == "true\n\nsha256\n" { return "sha256" }
+    fail Fault.new("Expected the top-level directory of a Git worktree")
+}
+
+fn rg_exclusions(exclude: Vec<str>) -> RgExclude fails { Fault } {
+    let files: Vec<str> = []
+    let dirs: Vec<str> = []
+    for path in exclude {
+        let bad = path.is_empty() || path.starts_with("/")
+        for seg in path.split("/") { if seg == ".." { bad = true } }
+        if bad { fail Fault.new("Exclusions must be repository-relative paths") }
+        if path.ends_with("/") { dirs.push(path.clone()) } else { files.push(path.clone()) }
+    }
+    RgExclude { files, dirs }
+}
+
+fn rg_excluded(ex: RgExclude, path: str) -> bool {
+    if ex.files.contains(path) { return true }
+    for dir in ex.dirs {
+        if path.starts_with(dir) || "${path}/" == dir { return true }
+    }
+    false
+}
+
+fn rg_git_fault(e: RgGitError) -> Fault {
+    Fault.new(rg_git_error_message(e))
+}
+
+fn rg_git_directory(root: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fault } {
+    let cwd = rg_cwd()
+    let here = rg_resolve_path(root, cwd)
+    let _ = rg_repository(here.clone())?
+    let out = try { rg_git_run(here, ["rev-parse", "--absolute-git-dir"])? } catch { e => fail rg_git_fault(e) }
+    if out.ends_with("\n") { out[0..out.len() - 1].clone() } else { out }
+}
+
+fn rg_records(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split("\0") { if !part.is_empty() { out.push(part.clone()) } }
+    out
+}
+
+fn rg_strip_trailing_slash(s: str) -> str {
+    if s.ends_with("/") && s.len() > 0 { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+fn rg_changed_since(root: str, ref: str, exclude: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fault } {
+    let cwd = rg_cwd()
+    let here = rg_resolve_path(root, cwd)
+    let _ = rg_repository(here.clone())?
+    let ex = rg_exclusions(exclude)?
+    let invalid = "Invalid Git reference: ${quoted(ref)}"
+    if ref.trim().is_empty() { fail Fault.new(invalid) }
+    let tree_out = try { rg_git_run(here.clone(), ["rev-parse", "--verify", "--quiet", "--end-of-options", "${ref}^{tree}"])? } catch {
+        _ => fail Fault.new(invalid),
+    }
+    let tree = tree_out.trim().clone()
+    let tracked = try { rg_git_run(here.clone(), ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", tree, "--"])? } catch { e => fail rg_git_fault(e) }
+    let untracked = try { rg_git_run(here, ["ls-files", "-z", "--others", "--exclude-standard"])? } catch { e => fail rg_git_fault(e) }
+    let paths: Vec<str> = []
+    for record in rg_records(tracked) {
+        let p = rg_strip_trailing_slash(record)
+        if !paths.contains(p) { paths.push(p.clone()) }
+    }
+    for record in rg_records(untracked) {
+        let p = rg_strip_trailing_slash(record)
+        if !paths.contains(p) { paths.push(p.clone()) }
+    }
+    let kept: Vec<str> = []
+    for p in paths { if !rg_excluded(ex, p) { kept.push(p.clone()) } }
+    rg_sort_strings(kept)
+}
+
+fn rg_stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Fault } {
+    try { Option<std.sys.Stat>.Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind: .NotDir, .. } => .None,
+        std.sys.IoError { path: at, .. } => fail Fault.new("Cannot access ${at}"),
+    }
+}
+
+fn rg_worktree_stat(root: str, path: str, mut parents: std.Map<str, bool>) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Fault } {
+    let at = rg_find_opt(path, "/")
+    while at is .Some(pos) {
+        let parent = path[0..pos].clone()
+        if parents.lookup(parent) is .None {
+            let st = rg_stat_opt(rg_join(root, parent.clone()))?
+            let is_dir = false
+            match st { .Some(s) => { if s.kind is .Dir { is_dir = true } }, .None => {} }
+            parents.insert(parent.clone(), is_dir)
+        }
+        let is_dir = parents.lookup(parent) ?? false
+        if !is_dir { return .None }
+        at = rg_find_from_opt(path, "/", pos + 1)
+    }
+    rg_stat_opt(rg_join(root, path))?
+}
+
+fn rg_add_unique(mut xs: Vec<str>, x: str) {
+    if !xs.contains(x) { xs.push(x.clone()) }
+}
+
+fn rg_hash_files(root: str, files: Vec<(str, str)>, mut entries: std.Map<str, str>) needs { std.sys.Env, std.sys.Process } fails { Fault } {
+    let i: u64 = 0
+    while i < files.len() {
+        let batch: Vec<(str, str)> = []
+        let bytes: u64 = 0
+        while i < files.len() && bytes < 65536 {
+            let item = files[i].clone()
+            let size = item.0.len() + 1
+            batch.push(item)
+            bytes += size
+            i += 1
+        }
+        let args: Vec<str> = ["hash-object", "--"]
+        let all: Vec<str> = []
+        for a in args { all.push(a.clone()) }
+        for item in batch { all.push(item.0.clone()) }
+        let out = try { rg_git_run(root, all)? } catch { e => fail rg_git_fault(e) }
+        let trimmed = out.trim().clone()
+        let hashes = trimmed.split("\n")
+        if hashes.len() != batch.len() { fail Fault.new("Git returned an incomplete list of file hashes") }
+        for k in 0..batch.len() {
+            entries.insert(batch[k].0.clone(), "${batch[k].1}:${hashes[k]}")
+        }
+    }
+}
+
+fn rg_snapshot(root: str, exclude: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fault } {
+    let cwd = rg_cwd()
+    let here = rg_resolve_path(root, cwd)
+    let algorithm = rg_repository(here.clone())?
+    let ex = rg_exclusions(exclude)?
+    let index = try { rg_git_run(here.clone(), ["ls-files", "--stage", "-v", "-z"])? } catch { e => fail rg_git_fault(e) }
+    let changes = try { rg_git_run(here.clone(), ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none"])? } catch { e => fail rg_git_fault(e) }
+    let entries = std.Map.new<str, str>()
+    let inspect: Vec<str> = []
+    for record in rg_records(index) {
+        let tab = record.find("\t") ?? record.len()
+        if tab >= record.len() { continue }
+        let header = record[0..tab].clone()
+        let path = record[tab + 1..].clone()
+        let parts = header.split(" ")
+        if parts.len() < 4 { continue }
+        let tag = parts[0].clone()
+        let mode = parts[1].clone()
+        let oid = parts[2].clone()
+        let stage = parts[3].clone()
+        if rg_excluded(ex, path) { continue }
+        entries.insert(path.clone(), "${mode}:${oid}")
+        if tag != "H" || stage != "0" || mode == "160000" { rg_add_unique(mut inspect, path) }
+    }
+    for record in rg_records(changes) {
+        if record.len() < 3 { continue }
+        let path = rg_strip_trailing_slash(record[3..].clone())
+        if record.byte(1) != 32 && !rg_excluded(ex, path) { rg_add_unique(mut inspect, path) }
+    }
+    let files: Vec<(str, str)> = []
+    let parents = std.Map.new<str, bool>()
+    for path in inspect {
+        let previous = entries.lookup(path)
+        let _ = entries.remove(path)
+        let info = rg_worktree_stat(here.clone(), path.clone(), mut parents)?
+        let info = match info { .Some(s) => s, .None => continue }
+        if info.kind is .File {
+            let mode = if (info.mode & 0o100) != 0 { "100755" } else { "100644" }
+            files.push((path.clone(), mode.clone()))
+        } else if info.kind is .Symlink {
+            let link = try { std.sys.Fs.read_link(rg_join(here.clone(), path.clone()))? } catch { std.sys.IoError { path: at, .. } => fail Fault.new("Cannot read link ${at}") }
+            let b = std.bytes.Bytes.new()
+            b.push_str("blob ${link.len()}")
+            b.push_byte(0)
+            b.push_bytes(std.bytes.of_str(link))
+            let dig = if algorithm == "sha256" { rg_sha256_bytes(b.view_of()) } else { rg_sha1_bytes(b.view_of()) }
+            entries.insert(path.clone(), "120000:${dig}")
+        } else if info.kind is .Dir {
+            let nested = rg_join(here.clone(), path.clone())
+            let dot = rg_stat_opt(rg_join(nested.clone(), ".git"))?
+            let is_git = false
+            match dot { .Some(st) => { if st.kind is .Dir || st.kind is .File { is_git = true } }, .None => {} }
+            if is_git {
+                let head = try { rg_git_run(nested.clone(), ["rev-parse", "--verify", "HEAD"])? } catch { e => fail rg_git_fault(e) }
+                let head = head.trim().clone()
+                let contents = rg_snapshot(nested, [])?
+                // Object.fromEntries keeps sorted keys; JSON.stringify applies JS property order.
+                let obj_entries: Vec<(str, RgJ)> = []
+                for item in contents { obj_entries.push((item.0.clone(), RgJ.Str { value: item.1.clone() })) }
+                let digest = rg_digest_j(RgJ.Obj { entries: obj_entries })
+                entries.insert(path.clone(), "160000:${head}:${digest}")
+            } else if previous is .Some(prev) {
+                if prev.starts_with("160000:") { entries.insert(path.clone(), "${prev}:uninitialized") }
+            }
+        } else {
+            fail Fault.new("Unsupported file type in Git worktree: ${quoted(path)}")
+        }
+    }
+    rg_hash_files(here, files, mut entries)?
+    let sorted = rg_sort_strings(entries.keys())
+    let out: Vec<(str, str)> = []
+    for path in sorted {
+        let val = entries.lookup(path) ?? ""
+        out.push((path.clone(), val))
+    }
+    out
+}

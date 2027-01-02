@@ -4,6 +4,10 @@ What changed in each release, newest first. [COMPATIBILITY.md](COMPATIBILITY.md)
 
 ## Unreleased
 
+- bloodtest is a test runner for Blood apps — tests written in Blood beside the Blood code they check. The README, the command's help and the GitHub Action now say so plainly.
+- No Node.js at runtime any more. Regression selection, requirement coverage and the visual checks are built into the compiled program, and mutation testing is `bloodtest mutation`. Node remains only for this repository's development test harnesses and provider fixtures.
+- Visual plan inspection and acceptance use `bloodtest visual-plans history|show|accept`. Existing visual plan histories retain their format.
+
 - Redesigned the offline HTML report with a test explorer, clearer failure and locator details, separate trace and network views, larger expandable snapshots, and a responsive layout. Refreshed the README screenshots and added a link to an interactive example report ([docs/report-preview.html](docs/report-preview.html)).
 
 ## 0.2.0 (2027-01-01)

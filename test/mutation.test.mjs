@@ -5,11 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { apply } from '../tools/mutation.mjs';
-import { classify, inspect, score } from '../tools/mutation-results.mjs';
+import { apply } from './reference/mutation.mjs';
+import { classify, inspect, score } from './reference/mutation-results.mjs';
 
 const mutation = { id: 'wrong-name', requirementId: 'BR-1', file: 'index.html', find: 'Acme', replace: 'Beta' };
-const tool = fileURLToPath(new URL('../tools/mutation.mjs', import.meta.url));
+const tool = fileURLToPath(new URL('./reference/mutation.mjs', import.meta.url));
 
 test('each mutation replaces one literal on its own pristine copy', () => {
   const files = new Map([['index.html', Buffer.from('Café Acme aaa')], ['binary', Buffer.from([0, 255])]]);

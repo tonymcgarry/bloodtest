@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/tonymcgarry/bloodtest/actions/workflows/ci.yml/badge.svg)](https://github.com/tonymcgarry/bloodtest/actions/workflows/ci.yml)
 
-A browser and API test runner written in [Blood](https://github.com/anomalyco/blood). A suite compiles to one program, which starts the browser, runs the tests side by side and writes the report.
+A test runner for [Blood](https://github.com/anomalyco/blood) apps: browser and API tests of a Blood app, written in Blood beside the code they check. A suite compiles to one program, which starts the browser, runs the tests side by side and writes the report. If the app is not written in Blood, a TypeScript runner such as Playwright will fit it better; [coming from Playwright or Cypress](docs/MIGRATING.md) is for Blood apps whose tests were started there.
 
 It is early: [version 0.2.0](https://github.com/tonymcgarry/bloodtest/releases/tag/v0.2.0), on Blood 0.0.28, a language that is itself pre-alpha. See [what it can't do yet](#not-there-yet), the [changelog](CHANGELOG.md), and [what a version promises](COMPATIBILITY.md) when Blood changes. MIT licensed.
 
@@ -36,7 +36,7 @@ export PATH="$HOME/.bloodtest/bin:$PATH"
 bloodtest doctor
 ```
 
-You also need a browser: any Chromium, Chrome or Edge, which `bloodtest` finds by itself, or [Blood Browser](https://bloodbrowser.context.dev/), which is faster.
+You also need a browser: any Chromium, Chrome or Edge, which `bloodtest` finds by itself, or [Blood Browser](https://bloodbrowser.context.dev/), which is faster. Nothing else — no Node.js: regression selection, requirement coverage, the visual checks and `bloodtest mutation` all run inside the compiled program.
 
 On Windows and on Intel Macs, use the Docker image, which has Blood, bloodtest and Chromium in it:
 
@@ -300,14 +300,13 @@ node test/structure.mjs /path/to/chromium
 node test/authoring.mjs /path/to/chromium
 ```
 
-These need Node 20 or newer. The first runs `suites/selftest.blood`, `suites/tour.blood` and the folder `test/suite` in each browser you name and checks the report, including the tests that are meant to fail. The second does the same for groups, hooks, frames, retries, quarantine and the HTML, JUnit and Allure reports; the third for recording, picking and stepping. The page of the HTML report is [`tools/viewer.html`](tools/viewer.html); after changing it, `python3 tools/make-viewer.py`.
+These harnesses check this repository itself, so they need Node 20 or newer; running bloodtest does not. The first runs `suites/selftest.blood`, `suites/tour.blood` and the folder `test/suite` in each browser you name and checks the report, including the tests that are meant to fail. The second does the same for groups, hooks, frames, retries, quarantine and the HTML, JUnit and Allure reports; the third for recording, picking and stepping. The page of the HTML report is [`tools/viewer.html`](tools/viewer.html); after changing it, `python3 tools/make-viewer.py`.
 
-[RELEASING.md](RELEASING.md) says how a version is made.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers setup, verification and pull requests. [RELEASING.md](RELEASING.md) says how a version is made.
 
 The [visual outcome tests](VISUAL.md) and [regression tests](REGRESSION.md) run offline by default.
 
 ```bash
-node --test test/*.test.mjs
 node test/visual.mjs /path/to/chromium
 node test/regression.mjs
 node test/regression-web.mjs /path/to/chromium

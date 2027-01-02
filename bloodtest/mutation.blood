@@ -1,0 +1,740 @@
+/// Controlled mutation testing against a disposable local HTTP fixture: one compiled bloodtest suite runs
+/// against a clean fixture, then against one deliberately changed version at a time, and each defect earns a
+/// kill only when a new, evidenced assertion fails. The campaign is "bloodtest mutation CONFIG --suite PROGRAM";
+/// no source or test is rewritten in place.
+namespace bloodtest
+
+/// What the command line says when it is not understood.
+const MUT_USAGE: str = "usage: bloodtest mutation CONFIG --suite PROGRAM [--browser PATH] [--report FILE] [--timeout-ms N]"
+
+/// The most files a fixture may hold.
+const MUT_MAX_FILES: u64 = 2048
+
+/// The most bytes a fixture may hold.
+const MUT_MAX_BYTES: u64 = 33_554_432
+
+/// The longest a fixture server runs when its campaign gave it no deadline of its own.
+const MUT_LONGEST_NS: u64 = 600_000_000_000
+
+/// How often a fixture server looks whether its run is still there.
+const MUT_STILL_THERE_NS: u64 = 250_000_000
+
+/// The milliseconds a suite is given within a campaign run, and what the campaign keeps back from it.
+const MUT_SUITE_TIMEOUT: u64 = 10_000
+const MUT_SUITE_MIN: u64 = 100
+
+/// How long after a run's deadline its fixture server may still be answering.
+const MUT_GRACE_NS: u64 = 5_000_000_000
+
+/// How often a running suite is looked at while waiting for it.
+const MUT_LOOK_NS: u64 = 5_000_000
+
+/// One mutation as the configuration states it.
+pub struct MutSpec { pub id: str, pub requirementId: str, pub file: str, pub find: str, pub replace: str }
+
+/// One test as a report's rows are read: its checks, whether it failed, and the requirement that failed.
+pub struct MutRow { pub index: u64, pub path: Vec<str>, pub title: str, pub checks: Vec<str>, pub failed: bool, pub requirementId: str }
+
+/// What a mutant's run says about it.
+pub struct MutVerdict { pub status: str, pub reached: bool, pub killedBy: Vec<str> }
+
+/// One mutant as the campaign records it.
+pub struct MutOutcome { pub id: str, pub requirementId: str, pub file: str, pub status: str, pub reason: str, pub reached: bool, pub killedBy: Vec<str> }
+
+/// How many of each outcome there were, and the score they make.
+pub struct MutScore { pub killed: u64, pub survived: u64, pub invalid: u64, pub inconclusive: u64, pub assessed: u64, pub percent: Option<str> }
+
+/// A caller on the fixture server's line: what it has said so far, and the answer waiting to be sent.
+struct MutCaller { line: std.os.Fd, said: std.bytes.Bytes, heard: bool, answer: std.bytes.Bytes }
+
+/// A path a fixture may hold: relative, with no backslash or NUL, and no empty or dot-prefixed segment.
+fn mut_local(name: str) -> bool {
+    let data = std.bytes.of_str(name)
+    if std.bytes.count_byte(data, 92) > 0 { return false }
+    if std.bytes.count_byte(data, 0) > 0 { return false }
+    if name.is_empty() { return false }
+    for part in name.split("/") { if part.is_empty() || part.starts_with(".") { return false } }
+    true
+}
+
+/// A mutation or requirement ID: letters, digits, dots, underscores or hyphens, up to 120 of them.
+fn mut_valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 120 { return false }
+    for b in std.bytes.of_str(id) {
+        let plain = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 46 || b == 45
+        if !plain { return false }
+    }
+    true
+}
+
+/// The last segment of a path.
+fn mut_basename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0 { return "" }
+    parts[parts.len() - 1].clone()
+}
+
+/// One mutation on its own pristine copy of the fixture: the file's one occurrence of `find` becomes
+/// `replace`, and nothing else changes.
+fn mut_apply(files: Vec<(str, Vec<u8>)>, file: str, find: str, replace: str) -> Vec<(str, Vec<u8>)> fails { Fault } {
+    if !mut_local(file) { fail Fault.new("missing or invalid target") }
+    let at: u64 = 0
+    let found = false
+    for i in 0..files.len() {
+        if files[i].0 == file { at = i; found = true }
+    }
+    if !found { fail Fault.new("missing or invalid target") }
+    if find.is_empty() || find == replace { fail Fault.new("expected two different strings and a nonempty search text") }
+    let data = files[at].1.clone()
+    if !std.bytes.is_valid_utf8(data) || std.bytes.count_byte(data, 0) > 0 { fail Fault.new("target must be UTF-8 text") }
+    let text = std.text.from_utf8_lossy(data)
+    let first = text.find(find) ?? fail Fault.new("expected exactly one occurrence")
+    let rest = text[first + find.len()..].clone()
+    // A second occurrence may overlap the first, so the search for it starts one byte on, at the next character boundary.
+    let probe: u64 = first + 1
+    while probe <= text.len() && !text.is_char_boundary(probe) { probe += 1 }
+    if probe <= text.len() && text[probe..].contains(find) { fail Fault.new("expected exactly one occurrence") }
+    let made = "${text[0..first]}${replace}${rest}"
+    let out: Vec<(str, Vec<u8>)> = []
+    for i in 0..files.len() {
+        if i == at { out.push((files[i].0.clone(), std.bytes.of_str(made))) } else { out.push((files[i].0.clone(), files[i].1.clone())) }
+    }
+    out
+}
+
+/// A fixture read once into memory, with its limits: at most 2048 ordinary files and 32 MiB between them.
+fn mut_snapshot(root: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { Fault } {
+    let files: Vec<(str, Vec<u8>)> = []
+    let bytes: u64 = 0
+    mut_snapshot_at(root, "", mut files, mut bytes)?
+    if files.len() == 0 { fail Fault.new("fixture is empty") }
+    files
+}
+
+fn mut_snapshot_at(root: str, prefix: str, mut files: Vec<(str, Vec<u8>)>, mut bytes: u64) needs { std.sys.Fs } fails { Fault } {
+    let entries = try { std.sys.Fs.list("${root}/${prefix}")? } catch { std.sys.IoError { kind, .. } => fail Fault.new("the fixture could not be read: ${kind}") }
+    for entry in entries {
+        let key = "${prefix}${entry.name}"
+        if !mut_local(key) { fail Fault.new("fixture contains a hidden or unsupported path") }
+        let at = "${root}/${key}"
+        let st = try { std.sys.Fs.stat(at)? } catch { std.sys.IoError { kind, .. } => fail Fault.new("the fixture could not be read: ${kind}") }
+        if st.kind is .Dir {
+            mut_snapshot_at(root, "${key}/", mut files, mut bytes)?
+            continue
+        }
+        if !(st.kind is .File) || st.nlink > 1 { fail Fault.new("fixture must contain only ordinary files and directories") }
+        bytes += st.len
+        if files.len() >= MUT_MAX_FILES || bytes > MUT_MAX_BYTES { fail Fault.new("fixture exceeds 2048 files or 32 MiB") }
+        let data = try { std.sys.Fs.read(at)? } catch { std.sys.IoError { kind, .. } => fail Fault.new("the fixture could not be read: ${kind}") }
+        files.push((key, data))
+    }
+}
+
+/// The content type a fixture key is served as: by its extension, anything else as JSON.
+fn mut_media(path: str) -> str {
+    let name = mut_basename(path)
+    let parts = name.split(".")
+    let ext = if parts.len() > 1 { ".${parts[parts.len() - 1]}" } else { "" }
+    match ext {
+        ".html" => "text/html; charset=utf-8"
+        ".js" | ".mjs" => "text/javascript"
+        ".css" => "text/css"
+        ".png" => "image/png"
+        ".jpg" => "image/jpeg"
+        ".svg" => "image/svg+xml"
+        ".json" => "application/json"
+        ".txt" => "text/plain"
+        _ => "application/json"
+    }
+}
+
+/// A field's value as JSON text, with a JSON `null` counted as absent, as a truthiness test counts it.
+fn mut_present(text: str, key: str) -> Option<str> {
+    let part = json_part(text, key)
+    if part == .Some("null") { return .None }
+    part
+}
+
+/// Interprets a single bloodtest invocation: only a new, evidenced assertion failure earns a kill.
+fn mut_inspect(report: str, code: u64) -> Vec<MutRow> fails { Fault } {
+    if code != 0 && code != 1 { fail Fault.new("suite or runner error") }
+    let errors = json_part(report, "errors") ?? fail Fault.new("suite or runner error")
+    if !errors.starts_with("[") || json_items(errors).len() > 0 { fail Fault.new("suite or runner error") }
+    let rows: Vec<MutRow> = []
+    for suite in json_items(json_part(report, "suites") ?? "[]") { mut_walk_suite(suite, [], mut rows)? }
+    if rows.len() == 0 { fail Fault.new("empty or inconsistent suite") }
+    let any = rows.any({ row => row.failed })
+    let failed_code: u64 = if any { 1 } else { 0 }
+    if failed_code != code { fail Fault.new("empty or inconsistent suite") }
+    rows
+}
+
+fn mut_walk_suite(suite: str, parent: Vec<str>, mut rows: Vec<MutRow>) fails { Fault } {
+    let path: Vec<str> = []
+    for part in parent { path.push(part.clone()) }
+    path.push(json_text(suite, "title") ?? "")
+    for spec in json_items(json_part(suite, "specs") ?? "[]") {
+        let title = json_text(spec, "title") ?? fail Fault.new("missing or repeated attempt")
+        let tests = json_items(json_part(spec, "tests") ?? "[]")
+        if tests.len() != 1 { fail Fault.new("missing or repeated attempt") }
+        let attempt = tests[0].clone()
+        let results = json_items(json_part(attempt, "results") ?? "[]")
+        if results.len() != 1 { fail Fault.new("missing or repeated attempt") }
+        let result = results[0].clone()
+        let status = json_text(result, "status") ?? ""
+        let steps_json = json_part(result, "steps") ?? fail Fault.new("skipped or incomplete test")
+        if (status != "passed" && status != "failed") || !steps_json.starts_with("[") { fail Fault.new("skipped or incomplete test") }
+        let ok_part = json_part(spec, "ok") ?? fail Fault.new("missing or inconsistent step evidence")
+        if ok_part != "true" && ok_part != "false" { fail Fault.new("missing or inconsistent step evidence") }
+        let held = ok_part == "true"
+        if (json_text(attempt, "status") ?? "") != (if held { "expected" } else { "unexpected" }) || held != (status == "passed") { fail Fault.new("missing or inconsistent step evidence") }
+        let failed_steps: Vec<str> = []
+        let checks: Vec<str> = []
+        for step in json_items(steps_json) {
+            let step_status = json_text(step, "status") ?? ""
+            if step_status != "passed" && step_status != "failed" { fail Fault.new("missing or inconsistent step evidence") }
+            if step_status == "failed" { failed_steps.push(step.clone()) }
+            if mut_present(step, "visual") is .Some(v) {
+                let plan_id = json_text(v, "planId") ?? ""
+                let requirement_id = json_text(v, "requirementId") ?? ""
+                let verdict = json_text(v, "verdict") ?? ""
+                if plan_id.is_empty() || requirement_id.is_empty() || verdict != (if step_status == "passed" { "pass" } else { "fail" }) { fail Fault.new("inconclusive visual assessment") }
+                checks.push("[\"visual\",${quoted(requirement_id)},${quoted(plan_id)}]")
+            } else if mut_present(step, "requirement") is .Some(req) {
+                let id = json_text(req, "id") ?? ""
+                let criterion = json_text(req, "criterionId") ?? ""
+                if id.is_empty() || criterion.is_empty() { fail Fault.new("missing criterion identity") }
+                checks.push("[\"criterion\",${quoted(id)},${quoted(criterion)}]")
+            }
+        }
+        if held != (failed_steps.len() == 0) { fail Fault.new("missing or inconsistent step evidence") }
+        let requirement_id = ""
+        let failed = failed_steps.len() > 0
+        if failed {
+            let fault = failed_steps[0].clone()
+            let wanted = json_text(fault, "expected")
+            let got = json_text(fault, "actual")
+            let mismatch = wanted is .Some(w) && got is .Some(g) && w != g
+            if mut_present(fault, "requirement") is .None && mut_present(fault, "visual") is .None && !mismatch { fail Fault.new("failure without an observed assertion mismatch") }
+            requirement_id = json_at(fault, "requirement.id") ?? json_at(fault, "visual.requirementId") ?? ""
+        }
+        rows.push(MutRow { index: json_number(spec, "index"), path: path.clone(), title, checks, failed, requirementId: requirement_id })
+    }
+    for child in json_items(json_part(suite, "suites") ?? "[]") { mut_walk_suite(child, path, mut rows)? }
+}
+
+/// Compares a mutant's rows with the baseline's: the inventory must be unchanged, every observed
+/// requirement must match, and a failure earns a kill only with a request for the mutated file.
+fn mut_classify(baseline: Vec<MutRow>, rows: Vec<MutRow>, requirement_id: str, reached: bool) -> MutVerdict fails { Fault } {
+    if rows.len() != baseline.len() { fail Fault.new("test inventory changed") }
+    let killed_by: Vec<str> = []
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let previous = baseline[i]
+        if row.index != previous.index || row.title != previous.title || row.path.len() != previous.path.len() { fail Fault.new("test inventory changed") }
+        let j: u64 = 0
+        while j < row.path.len() {
+            if row.path[j] != previous.path[j] { fail Fault.new("test inventory changed") }
+            j += 1
+        }
+        // A failing assertion can stop later steps. Every observed requirement must match the baseline.
+        if row.failed {
+            if row.checks.len() > previous.checks.len() { fail Fault.new("acceptance criteria changed") }
+        } else if row.checks.len() != previous.checks.len() { fail Fault.new("acceptance criteria changed") }
+        let k: u64 = 0
+        while k < row.checks.len() {
+            if row.checks[k] != previous.checks[k] { fail Fault.new("acceptance criteria changed") }
+            k += 1
+        }
+        if row.failed {
+            if !row.requirementId.is_empty() && row.requirementId != requirement_id { fail Fault.new("another requirement failed") }
+            killed_by.push(row.title.clone())
+        }
+    }
+    if killed_by.len() > 0 && !reached { fail Fault.new("failure without a request for the mutated file") }
+    MutVerdict { status: if killed_by.len() > 0 { "killed" } else { "survived" }, reached, killedBy: killed_by }
+}
+
+/// How many of each outcome there were, and the score they make: the killed over the assessed.
+/// `percent` is its JSON text, or none when nothing was assessed.
+fn mut_score(statuses: Vec<str>) -> MutScore {
+    let killed = statuses.filter({ s => s == "killed" }).len()
+    let survived = statuses.filter({ s => s == "survived" }).len()
+    let invalid = statuses.filter({ s => s == "invalid" }).len()
+    let inconclusive = statuses.filter({ s => s == "inconclusive" }).len()
+    let assessed = killed + survived
+    MutScore { killed, survived, invalid, inconclusive, assessed, percent: if assessed == 0 { .None } else { .Some(mut_percent(assessed, killed)) } }
+}
+
+/// The score as JavaScript's `Math.round(10000 * killed / assessed) / 100` would print it.
+fn mut_percent(assessed: u64, killed: u64) -> str {
+    let rounded = (20_000 * killed + assessed) / (2 * assessed)
+    let whole = rounded / 100
+    let frac = rounded % 100
+    if frac == 0 { "${whole}" }
+    else if frac % 10 == 0 { "${whole}.${frac / 10}" }
+    else if frac < 10 { "${whole}.0${frac}" }
+    else { "${whole}.${frac}" }
+}
+
+// The campaign.
+
+/// One mutant as the campaign records it.
+fn mut_outcome(spec: MutSpec, status: str, reason: str, reached: bool, killed_by: Vec<str>) -> MutOutcome {
+    MutOutcome { id: spec.id.clone(), requirementId: spec.requirementId.clone(), file: spec.file.clone(), status: status.clone(), reason: reason.clone(), reached, killedBy: killed_by.clone() }
+}
+
+/// The campaign: parse the command line, read the configuration, run the baseline, then each mutant.
+fn mut_campaign(args: Vec<str>, watcher: Option<std.sys.SignalWatcher>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { Fault } {
+    let config_path = ""
+    let suite_name: Option<str> = .None
+    let browser: Option<str> = .None
+    let report_path: Option<str> = .None
+    let timeout_text = "60000"
+    let seen_positional = false
+    let past_ddash = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if past_ddash {
+            if seen_positional { fail Fault.new(MUT_USAGE) }
+            seen_positional = true
+            config_path = a
+            i += 1
+            continue
+        }
+        if a == "--" { past_ddash = true; i += 1; continue }
+        if a == "--suite" || a == "--browser" || a == "--report" || a == "--timeout-ms" {
+            if i + 1 >= args.len() { fail Fault.new(MUT_USAGE) }
+            let value = args[i + 1].clone()
+            if a == "--suite" { suite_name = .Some(value) } else if a == "--browser" { browser = .Some(value) } else if a == "--report" { report_path = .Some(value) } else { timeout_text = value }
+            i += 2
+            continue
+        }
+        if a.starts_with("--suite=") { suite_name = .Some(a["--suite=".len()..].clone()); i += 1; continue }
+        if a.starts_with("--browser=") { browser = .Some(a["--browser=".len()..].clone()); i += 1; continue }
+        if a.starts_with("--report=") { report_path = .Some(a["--report=".len()..].clone()); i += 1; continue }
+        if a.starts_with("--timeout-ms=") { timeout_text = a["--timeout-ms=".len()..].clone(); i += 1; continue }
+        if a.starts_with("--") { fail Fault.new(MUT_USAGE) }
+        if seen_positional { fail Fault.new(MUT_USAGE) }
+        seen_positional = true
+        config_path = a
+        i += 1
+    }
+    let suite_path = match suite_name { .Some(found) => found, .None => fail Fault.new(MUT_USAGE) }
+    if config_path.is_empty() { fail Fault.new(MUT_USAGE) }
+    let timeout_ms: u64 = try { std.text.parse_u64(timeout_text)? } catch { _ => fail Fault.new("invalid timeout") }
+    if timeout_ms == 0 || timeout_ms > 3_600_000 { fail Fault.new("invalid timeout") }
+    let manifest = try { std.sys.Fs.resolve(config_path)? } catch { std.sys.IoError { .. } => fail Fault.new("cannot read mutation configuration") }
+    let suite_at = try { std.sys.Fs.resolve(suite_path)? } catch { std.sys.IoError { .. } => fail Fault.new("cannot resolve the suite program") }
+    let config = try { std.sys.Fs.read_text(manifest)? } catch { _ => fail Fault.new("cannot read mutation configuration") }
+    let shaped = try { let _ = std.json.decode_value_bytes(std.bytes.of_str(config), 100)?; true } catch { std.json.Bad { .. } => false }
+    if !shaped { fail Fault.new("cannot read mutation configuration") }
+    let root_rel = json_text(config, "root") ?? ""
+    let items = json_items(json_part(config, "mutations") ?? "[]")
+    if !mut_local(root_rel) || items.len() == 0 { fail Fault.new("invalid fixture directory or empty mutation list") }
+    let specs: Vec<MutSpec> = []
+    let ids: Vec<str> = []
+    for item in items {
+        let id = json_text(item, "id") ?? ""
+        let requirement_id = json_text(item, "requirementId") ?? ""
+        let file = json_text(item, "file") ?? ""
+        if !mut_valid_id(id) || !mut_valid_id(requirement_id) || ids.contains(id) { fail Fault.new("invalid or duplicate mutation ID or missing requirement ID") }
+        if !mut_local(file) { fail Fault.new("mutation path must be a relative fixture path") }
+        let found = json_text(item, "find") ?? ""
+        let replaced = json_text(item, "replace") ?? ""
+        let strings_ok = json_text(item, "find") is .Some(_) && json_text(item, "replace") is .Some(_)
+        specs.push(MutSpec { id: id.clone(), requirementId: requirement_id.clone(), file: file.clone(), find: if strings_ok { found } else { "" }, replace: replaced })
+        ids.push(id)
+    }
+    let home = try { std.path.parent(manifest)? } catch { _ => fail Fault.new("fixture must be a real subdirectory") }
+    let root = std.path.join(home, root_rel)
+    let real = try { std.sys.Fs.resolve(root)? } catch { std.sys.IoError { .. } => fail Fault.new("fixture must be a real subdirectory") }
+    let st = try { std.sys.Fs.stat(root)? } catch { _ => fail Fault.new("fixture must be a real subdirectory") }
+    if real != root || !(st.kind is .Dir) { fail Fault.new("fixture must be a real subdirectory") }
+    let target: Option<str> = .None
+    if report_path is .Some(given) {
+        let file = try { std.sys.Fs.resolve(given)? } catch { std.sys.IoError { .. } => fail Fault.new("the report path could not be resolved") }
+        let dir = try { std.path.parent(file)? } catch { _ => fail Fault.new("the report path could not be resolved") }
+        let real_dir = try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => fail Fault.new("the report path could not be resolved") }
+        let at = std.path.join(real_dir, mut_basename(file))
+        if at == manifest || at == suite_at || at == root || at.starts_with("${root}/") { fail Fault.new("report path overlaps the suite, manifest or fixture") }
+        target = .Some(at)
+    }
+    let files = mut_snapshot(root)?
+    let outcomes: Vec<MutOutcome> = []
+    if mut_signalled(watcher) { fail Fault.new("interrupted") }
+    let baseline_run: Result<(Vec<MutRow>, Vec<str>), Fault> = try { .Ok(mut_run_suite(files, suite_at, browser, timeout_ms, watcher)?) } catch { f => .Err(f) }
+    let baseline_json = ""
+    let baseline_rows: Vec<MutRow> = []
+    let baseline_bad = false
+    match baseline_run {
+        .Err(f) => {
+            if f.message == "interrupted" { fail f }
+            baseline_bad = true
+            baseline_json = "{\"passed\":false,\"reason\":${quoted(f.message)}}"
+        }
+        .Ok((rows, _requested)) => {
+            if rows.any({ row => row.failed }) {
+                baseline_bad = true
+                baseline_json = "{\"passed\":false,\"reason\":\"baseline has failing tests\"}"
+            } else {
+                baseline_json = "{\"passed\":true,\"tests\":${rows.len()}}"
+                baseline_rows = rows
+            }
+        }
+    }
+    if baseline_bad {
+        for spec in specs { outcomes.push(mut_outcome(spec, "inconclusive", "baseline unavailable", false, [])) }
+        return mut_finish(target, outcomes, baseline_json)?
+    }
+    for spec in specs {
+        if mut_signalled(watcher) { fail Fault.new("interrupted") }
+        let outcome = mut_judge(baseline_rows, spec, files, suite_at, browser, timeout_ms, watcher)?
+        outcomes.push(outcome)
+    }
+    mut_finish(target, outcomes, baseline_json)?
+}
+
+/// Runs one mutant: applies it, runs the suite over it, and judges the run against the baseline.
+fn mut_judge(baseline_rows: Vec<MutRow>, spec: MutSpec, files: Vec<(str, Vec<u8>)>, suite_at: str, browser: Option<str>, timeout_ms: u64, watcher: Option<std.sys.SignalWatcher>) -> MutOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals } fails { Fault } {
+    let applied: Result<Vec<(str, Vec<u8>)>, Fault> = try { .Ok(mut_apply(files, spec.file, spec.find, spec.replace)?) } catch { f => .Err(f) }
+    match applied {
+        .Err(f) => mut_outcome(spec, "invalid", f.message, false, []),
+        .Ok(fixture) => {
+            let ran: Result<(Vec<MutRow>, Vec<str>), Fault> = try { .Ok(mut_run_suite(fixture, suite_at, browser, timeout_ms, watcher)?) } catch { f => .Err(f) }
+            match ran {
+                .Err(f) => {
+                    if f.message == "interrupted" { fail f }
+                    mut_outcome(spec, "inconclusive", f.message, false, [])
+                }
+                .Ok((rows, requested)) => {
+                    let reached = requested.contains(spec.file)
+                    let judged: Result<MutVerdict, Fault> = try { .Ok(mut_classify(baseline_rows, rows, spec.requirementId, reached)?) } catch { f => .Err(f) }
+                    match judged {
+                        .Err(f) => mut_outcome(spec, "inconclusive", f.message, false, []),
+                        .Ok(verdict) => mut_outcome(spec, verdict.status, "", verdict.reached, verdict.killedBy)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn statuses_of(outcomes: Vec<MutOutcome>) -> Vec<str> {
+    let statuses: Vec<str> = []
+    for o in outcomes { statuses.push(o.status.clone()) }
+    statuses
+}
+
+fn requirements_of(outcomes: Vec<MutOutcome>) -> Vec<(str, MutScore)> {
+    let ids: Vec<str> = []
+    for o in outcomes { if !ids.contains(o.requirementId) { ids.push(o.requirementId.clone()) } }
+    let scores: Vec<(str, MutScore)> = []
+    for id in ids {
+        let statuses: Vec<str> = []
+        for o in outcomes { if o.requirementId == id { statuses.push(o.status.clone()) } }
+        scores.push((id.clone(), mut_score(statuses)))
+    }
+    scores
+}
+
+/// Writes the report to a fresh temporary beside its destination, mode 0600 and refusing a name
+/// already taken, then renames it over the destination.
+fn mut_write_report(at: str, json: str) needs { std.sys.Fs, std.sys.Random } fails { Fault } {
+    let written = false
+    let attempt: u64 = 0
+    while attempt < 3 {
+        attempt += 1
+        let seed = try { std.sys.Random.bytes(8)? } catch { _ => fail Fault.new("no random name for the report could be made") }
+        let temp = "${at}.${std.enc.hex_str(seed)}"
+        let opened: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 384)?) } catch { e => .Err(e) }
+        match opened {
+            .Err(std.sys.IoError { kind: .Exists, .. }) => continue,
+            .Err(std.sys.IoError { kind, .. }) => fail Fault.new("could not write the report: ${kind}"),
+            .Ok(fd) => {
+                try { std.sys.Fs.write_all(fd, std.bytes.of_str(json))? } catch {
+                    std.sys.IoError { kind, .. } => {
+                        let _ = try { std.sys.Fs.close(fd)?; true } catch { std.sys.IoError { .. } => false }
+                        let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
+                        fail Fault.new("could not write the report: ${kind}")
+                    }
+                }
+                try { std.sys.Fs.close(fd)? } catch {
+                    std.sys.IoError { kind, .. } => {
+                        let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
+                        fail Fault.new("could not write the report: ${kind}")
+                    }
+                }
+                try { std.sys.Fs.rename(temp, at)? } catch {
+                    std.sys.IoError { kind, .. } => {
+                        let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
+                        fail Fault.new("could not write the report: ${kind}")
+                    }
+                }
+                written = true
+                break
+            }
+        }
+    }
+    if !written { fail Fault.new("could not write the report: a fresh name could not be made") }
+}
+
+/// Writes the report where it was asked for, or prints it, and says the tally.
+fn mut_finish(target: Option<str>, outcomes: Vec<MutOutcome>, baseline_json: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Fault } {
+    let summary = mut_score(statuses_of(outcomes))
+    let requirements = requirements_of(outcomes)
+    let json = mut_encode(outcomes, baseline_json, summary, requirements)
+    match target {
+        .Some(at) => mut_write_report(at, json)?,
+        .None => {
+            try { std.sys.Stdio.write_out(std.bytes.of_str(json))? } catch { std.sys.IoError { kind, .. } => fail Fault.new("could not write the report: ${kind}") }
+        }
+    }
+    std.sys.Stdio.eprintln("Mutations: ${summary.killed} killed, ${summary.survived} survived, ${summary.invalid} invalid, ${summary.inconclusive} inconclusive")
+    if summary.invalid > 0 || summary.inconclusive > 0 { 2 } else if summary.survived > 0 { 1 } else { 0 }
+}
+
+/// The folder a fixture key sits in, under `dir`.
+fn mut_dir_of(dir: str, key: str) -> str {
+    let parts = key.split("/")
+    let out = dir.clone()
+    for i in 0..parts.len() - 1 { out.push("/${parts[i]}") }
+    out
+}
+
+/// Runs the suite once over, against a private copy of the fixture served on a fresh loopback port.
+fn mut_run_suite(files: Vec<(str, Vec<u8>)>, suite_at: str, browser: Option<str>, timeout_ms: u64, watcher: Option<std.sys.SignalWatcher>) -> (Vec<MutRow>, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals } fails { Fault } {
+    let dir = mut_scratch()?
+    let until = std.sys.Clock.now() + timeout_ms * 1_000_000
+    for i in 0..files.len() {
+        if mut_signalled(watcher) { clear_away(dir); fail Fault.new("interrupted") }
+        let at = "${dir}/${files[i].0}"
+        let parent_dir = mut_dir_of(dir, files[i].0)
+        try { std.sys.Fs.make_dir_all(parent_dir)? } catch { std.sys.IoError { kind, .. } => { clear_away(dir); fail Fault.new("the fixture could not be written: ${kind}") } }
+        let data = files[i].1.clone()
+        try { std.sys.Fs.write(at, data)? } catch { std.sys.IoError { kind, .. } => { clear_away(dir); fail Fault.new("the fixture could not be written: ${kind}") } }
+    }
+    let _ = put_whole("${dir}/.until", "${until + MUT_GRACE_NS}")
+    let program = match std.sys.Env.arg0_bytes() { .Some(name) => std.text.from_utf8_lossy(name), .None => "" }
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "--mutation-serve")
+    std.sys.arg(mut cmd, dir)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let server = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { kind, .. } => { clear_away(dir); fail Fault.new("the fixture server could not start: ${kind}") } }
+    let done: Result<(Vec<MutRow>, Vec<str>), Fault> = try { .Ok(mut_drive(mut server, dir, suite_at, browser, timeout_ms, until, watcher)?) } catch { f => .Err(f) }
+    server.abort()
+    clear_away(dir)
+    match done { .Ok(got) => got, .Err(f) => fail f }
+}
+
+/// Serves the copy, runs the suite against it, and reads what the run and the server said.
+fn mut_drive(mut server: std.sys.IoChild, dir: str, suite_at: str, browser: Option<str>, timeout_ms: u64, until: u64, watcher: Option<std.sys.SignalWatcher>) -> (Vec<MutRow>, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { Fault } {
+    let port = ""
+    while port.is_empty() {
+        if mut_signalled(watcher) { fail Fault.new("interrupted") }
+        port = read_or_empty("${dir}/.port")
+        if port == "taken" { fail Fault.new("the fixture server could not listen") }
+        if port.is_empty() {
+            let exited: Option<std.sys.Exit> = try { server.try_wait()? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+            if exited is .Some(_) { fail Fault.new("the fixture server could not start") }
+            if std.sys.Clock.now() >= until { fail Fault.new("the fixture server did not start in time") }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    let given: u64 = if timeout_ms > MUT_SUITE_TIMEOUT { timeout_ms - MUT_SUITE_TIMEOUT } else { 0 }
+    let cmd = std.sys.command(suite_at)
+    for a in ["--report", "${dir}/run.json", "--base-url", "http://127.0.0.1:${port}", "--workers", "1", "--timeout", "${std.num.max(MUT_SUITE_MIN, given)}", "--expect-timeout", "1500"] { std.sys.arg(mut cmd, a) }
+    if browser is .Some(path) { std.sys.arg(mut cmd, "--browser"); std.sys.arg(mut cmd, path) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { kind, .. } => fail Fault.new("${suite_at} could not start: ${kind}") }
+    let exit: Option<std.sys.Exit> = .None
+    while exit is .None {
+        if mut_signalled(watcher) { child.abort(); fail Fault.new("interrupted") }
+        exit = try { child.wait_within(MUT_LOOK_NS)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None
+            std.sys.IoError { .. } => .Some(.Unknown)
+        }
+        if exit is .None && std.sys.Clock.now() >= until {
+            child.abort()
+            fail Fault.new("suite deadline exceeded")
+        }
+    }
+    // Its own children go with it, or a browser it left behind would outlive the run.
+    child.abort()
+    let code: u64 = match exit { .Some(.Code { code }) => code.to_u64(), .Some(.Signal { number }) => 128 + number.to_u64(), _ => 255 }
+    let text = try { std.sys.Fs.read_text("${dir}/run.json")? } catch { _ => fail Fault.new("missing or malformed bloodtest report") }
+    let shaped = try { let _ = std.json.decode_value_bytes(std.bytes.of_str(text), 100)?; true } catch { std.json.Bad { .. } => false }
+    if !shaped { fail Fault.new("missing or malformed bloodtest report") }
+    let rows = mut_inspect(text, code)?
+    let requested: Vec<str> = []
+    let heard = read_or_empty("${dir}/.requested")
+    for line in std.text.lines(heard) { if !line.is_empty() { requested.push(line.clone()) } }
+    (rows, requested)
+}
+
+/// A folder for one mutant's run that no other run has, under TMPDIR.
+fn mut_scratch() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { Fault } {
+    let base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let seed = try { std.sys.Random.bytes(8)? } catch { _ => fail Fault.new("no random name for a folder could be made") }
+    let folder = "${base}/bloodtest-mutant-${std.enc.hex_str(seed)}"
+    try { std.sys.Fs.create_dir_mode(folder, 448)? } catch { std.sys.IoError { kind, .. } => fail Fault.new("a folder for the run could not be made in ${base}: ${kind}") }
+    folder
+}
+
+/// The campaign's entry: "bloodtest mutation CONFIG --suite PROGRAM".
+pub fn mutation_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals } {
+    let watcher: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([.Int, .Term])?) } catch { std.sys.IoError { .. } => .None }
+    let done: Result<u8, Fault> = try { .Ok(mut_campaign(args, watcher)?) } catch { f => .Err(f) }
+    match move watcher {
+        .Some(w) => { let _ = try { std.sys.Signals.close(w)?; true } catch { std.sys.IoError { .. } => false } }
+        .None => {}
+    }
+    match done {
+        .Ok(code) => code
+        .Err(f) => { std.sys.Stdio.eprintln(f.message); 2 }
+    }
+}
+
+// The fixture server's own side.
+
+/// Stands in for the fixture until its campaign kills it, and returns the program's exit code.
+pub fn mutation_serve(folder: str) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => {
+        let _ = put_whole("${folder}/.port", "taken")
+        return 1
+    } }
+    let port: u16 = try { std.sys.Net.set_nonblocking(listener, true)?; std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => 0 }
+    let _ = put_whole("${folder}/.port", if port == 0 { "taken" } else { "${port}" })
+    if port == 0 { std.sys.Net.close_quiet(listener); return 1 }
+    let keys: Vec<str> = []
+    let walked = try { mut_serve_keys(folder, "", mut keys)?; true } catch { std.sys.IoError { .. } => false }
+    if !walked { std.sys.Net.close_quiet(listener); return 1 }
+    let until_text = std.text.parse_u64(read_or_empty("${folder}/.until")) ?? 0
+    let ends = if until_text > 0 { until_text } else { std.sys.Clock.now() + MUT_LONGEST_NS }
+    let callers: Vec<MutCaller> = []
+    let look: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= look {
+            if now >= ends || !(try { std.sys.Fs.exists(folder)? } catch { std.sys.IoError { .. } => false }) { break }
+            look = now + MUT_STILL_THERE_NS
+        }
+        let more = true
+        while more {
+            try {
+                let line = std.sys.Net.accept_nonblocking(listener)?
+                callers.push(MutCaller { line, said: std.bytes.Bytes.new(), heard: false, answer: std.bytes.Bytes.new() })
+                std.sys.Net.set_nonblocking(callers[callers.len() - 1].line, true)?
+            } catch { std.sys.IoError { .. } => { more = false } }
+        }
+        let staying: Vec<MutCaller> = []
+        for one in move callers {
+            let c = one
+            if mut_attend(mut c, folder, keys) { staying.push(c) } else {
+                let MutCaller { line, .. } = c
+                std.sys.Net.close_quiet(line)
+            }
+        }
+        callers = staying
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    for one in move callers {
+        let MutCaller { line, .. } = one
+        std.sys.Net.close_quiet(line)
+    }
+    std.sys.Net.close_quiet(listener)
+    0
+}
+
+/// The fixture's keys, captured once when the server starts; dotfiles of the run itself are never served.
+fn mut_serve_keys(root: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list("${root}/${prefix}")? {
+        if entry.name.starts_with(".") { continue }
+        if entry.kind is .Dir { mut_serve_keys(root, "${prefix}${entry.name}/", mut out)? } else if entry.kind is .File { out.push("${prefix}${entry.name}") }
+    }
+}
+
+/// Looks after one caller for a moment: takes in what it says, and answers it once the request is whole.
+/// Says whether it stays.
+fn mut_attend(mut c: MutCaller, folder: str, keys: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let gone = try { std.sys.Net.recv_upto(c.line, mut c.said, 65_536)? == 0 } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false
+        std.sys.IoError { .. } => true
+    }
+    if !c.heard && asked(c.said) is .Some(one) {
+        c.heard = true
+        c.answer = mut_answer(one, folder, keys)
+    }
+    if gone { return false }
+    if !c.heard { return true }
+    try {
+        std.sys.Net.set_nonblocking(c.line, false)?
+        std.sys.Net.send(c.line, c.answer.view_of())?
+    } catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("the fixture server could not answer a request: ${kind}") }
+    false
+}
+
+/// The answer to one whole request: only what the server walked at its start is served, and every key
+/// it serves is written down for the campaign.
+fn mut_answer(request: Asked, folder: str, keys: Vec<str>) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } {
+    let bare = request.path.split("?")[0]
+    let raw = if bare.len() > 1 { bare[1..].clone() } else { "" }
+    let decoded = try { std.enc.percent_decode_bytes(std.bytes.of_str(raw))? } catch { std.Malformed { .. } => Vec<u8>.new() }
+    if !std.bytes.is_valid_utf8(decoded) { return mut_bytes("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\ncache-control: no-store\r\nconnection: close\r\n\r\n") }
+    if decoded.is_empty() && !raw.is_empty() { return mut_bytes("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\ncache-control: no-store\r\nconnection: close\r\n\r\n") }
+    let text = std.text.from_utf8_lossy(decoded)
+    let path = if text.is_empty() || text.ends_with("/") { "${text}index.html" } else { text }
+    if !keys.contains(path) { return mut_bytes("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\ncache-control: no-store\r\nconnection: close\r\n\r\n") }
+    let data = try { std.sys.Fs.read("${folder}/${path}")? } catch { std.sys.IoError { .. } => return mut_bytes("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\ncache-control: no-store\r\nconnection: close\r\n\r\n") }
+    mut_note("${folder}/.requested", path)
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 200 OK\r\ncontent-type: ${mut_media(path)}\r\ncontent-length: ${data.len()}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n")
+    if request.method != "HEAD" { out.push_bytes(data) }
+    out
+}
+
+fn mut_bytes(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+/// Writes one served key down, a line each, for the campaign to read after the run.
+fn mut_note(path: str, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let file = std.sys.Fs.open(path, .Append)?
+        defer { let _ = try { std.sys.Fs.close(file)?; true } catch { std.sys.IoError { .. } => false } }
+        std.sys.Fs.write_all(file, std.bytes.of_str("${line}\n"))?
+    } catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("a fixture server could not write down what it was sent: ${kind}") }
+}
+
+/// Whether an interrupt or termination signal has arrived for the campaign. No watcher, none has.
+fn mut_signalled(watcher: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    if watcher is .Some(w) {
+        let hit: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(w)? } catch { std.sys.IoError { .. } => .None }
+        return !(hit is .None)
+    }
+    false
+}
+
+/// The campaign's report as JSON.
+fn mut_encode(outcomes: Vec<MutOutcome>, baseline_json: str, summary: MutScore, requirements: Vec<(str, MutScore)>) -> str {
+    let mutants: Vec<str> = []
+    for o in outcomes { mutants.push(mut_entry_json(o)) }
+    let reqs: Vec<str> = []
+    for r in requirements { reqs.push("{\"id\":${quoted(r.0)},${mut_score_fields(r.1)}}") }
+    "{\"version\":1,\"baseline\":${baseline_json},\"mutants\":[${std.text.join(mutants, ",")}],\"summary\":{${mut_score_fields(summary)}},\"requirements\":[${std.text.join(reqs, ",")}]}\n"
+}
+
+fn mut_entry_json(o: MutOutcome) -> str {
+    let head = "\"id\":${quoted(o.id)},\"requirementId\":${quoted(o.requirementId)},\"file\":${quoted(o.file)},\"status\":${quoted(o.status)}"
+    if o.status == "invalid" || o.status == "inconclusive" { return "{${head},\"reason\":${quoted(o.reason)}}" }
+    let killed: Vec<str> = []
+    for title in o.killedBy { killed.push(quoted(title)) }
+    "{${head},\"reached\":${if o.reached { "true" } else { "false" }},\"killedBy\":[${std.text.join(killed, ",")}]}"
+}
+
+fn mut_score_fields(s: MutScore) -> str {
+    "\"killed\":${s.killed},\"survived\":${s.survived},\"invalid\":${s.invalid},\"inconclusive\":${s.inconclusive},\"assessed\":${s.assessed},\"percent\":${if s.percent is .Some(text) { text } else { "null" }}"
+}

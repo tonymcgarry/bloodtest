@@ -1,0 +1,216 @@
+/// Offline checks of the visual decision logic with a scripted planner and observer.
+namespace bloodtest
+
+const VISUAL_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
+
+const VISUAL_REQUIREMENT: str = "After booking, show seat 12A and the total of $55. Save the reservation."
+
+const VISUAL_PLAN: str = "{\"criteria\":[{\"source\":\"show seat 12A\",\"check\":\"The selected seat is identified as 12A.\"},{\"source\":\"total of $55\",\"check\":\"The booking total is shown as $55.\"}],\"outside\":[\"Save the reservation.\"],\"questions\":[]}"
+
+const VISUAL_SEAT: str = "{\"id\":\"C1\",\"verdict\":\"pass\",\"evidence\":\"Seat 12A is marked.\",\"region\":\"map\"}"
+
+const VISUAL_TOTAL: str = "{\"id\":\"C2\",\"verdict\":\"pass\",\"evidence\":\"Total $55 is legible.\",\"region\":\"summary\"}"
+
+fn visual_png() -> Vec<u8> { std.enc.base64_decode_vec(VISUAL_PNG, .Standard) ?? [] }
+
+fn visual_run(plan: str, review: str, requirement: str = VISUAL_REQUIREMENT, provider: str = "codex",
+    model: str = "", image: Vec<u8> = visual_png(), until_ns: u64 = 0,
+    fail_plan: bool = false, fail_review: bool = false) -> VisualOutcome
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
+    let call: VisualCall = .Script(VisualScript { plan: plan.clone(), review: review.clone(), fail_plan, fail_review })
+    let input = VisualInput { requirement_id: "", requirement: requirement.clone(), provider: provider.clone(),
+        model: model.clone(), image: image.clone(), until_ns, call }
+    evaluate_visual(mut input, mut VisualLog {})
+}
+
+fn visual_review(findings: Vec<str>) -> str {
+    "{\"findings\":[${std.text.join(findings, ",")}]}"
+}
+
+fn visual_replace(text: str, from: str, to: str) -> str { std.text.replace(text, from, to) }
+
+test "only the requirement goes to planning, then the image and fixed numbered checks go to observation" {
+    provide { bloodtest.Host } {
+    let png = visual_png()
+    let result = visual_run(visual_replace(VISUAL_PLAN, "\"check\"", "\"id\":\"untrusted\",\"check\""),
+        "{\"verdict\":\"fail\",\"findings\":[${VISUAL_TOTAL},${VISUAL_SEAT}]}",
+        VISUAL_REQUIREMENT, "codex", "example/vision", png)
+    assert result.log.steps == ["plan", "image", "observe"]
+    assert result.log.prompts.len() == 2
+    assert result.log.prompts[0].contains("You design acceptance criteria")
+    assert result.log.prompts[0].contains(VISUAL_REQUIREMENT)
+    assert !result.log.prompts[0].contains("C1")
+    assert result.log.prompts[1].contains("You are reviewing one rendered viewport")
+    assert result.log.prompts[1].contains("\"id\":\"C1\"")
+    assert result.log.prompts[1].contains("\"id\":\"C2\"")
+    assert !result.log.prompts[1].contains("Save the reservation.")
+    assert result.result.verdict == "pass"
+    assert result.result.criteria.len() == 2
+    assert result.result.criteria[0].id == "C1"
+    assert result.result.criteria[1].id == "C2"
+    assert result.result.criteria[0].check == "The selected seat is identified as 12A."
+    assert result.result.outside == ["Save the reservation."]
+    assert result.result.imageSha256 == .Some("${sha256_hex(png.view_of())}")
+    match result.result.planId {
+        .Some(id) => assert is_revision_id(id)
+        .None => assert false
+    }
+    }
+}
+
+test "one contradiction outweighs uncertainty and the observer cannot override the overall verdict" {
+    provide { bloodtest.Host } {
+    let unclear = visual_replace(VISUAL_TOTAL, "pass", "inconclusive")
+    let fail = visual_replace(visual_replace(VISUAL_SEAT, "pass", "fail"), "Seat 12A is marked.", "The selected seat is 12B.")
+    let result = visual_run(VISUAL_PLAN, visual_review([unclear, fail]))
+    assert result.result.verdict == "fail"
+    assert result.result.reason.contains("C1 — The selected seat is 12B.")
+    }
+}
+
+test "unclear visual evidence, unknown location and unresolved questions each prevent a pass" {
+    provide { bloodtest.Host } {
+    let unclear = visual_replace(visual_replace(VISUAL_TOTAL, "pass", "inconclusive"), "Total $55 is legible.", "Summary is redacted.")
+    let result = visual_run(VISUAL_PLAN, visual_review([VISUAL_SEAT, unclear]))
+    assert result.result.verdict == "inconclusive"
+    assert result.result.reason.contains("Summary is redacted.")
+    let unknown = visual_run(VISUAL_PLAN, visual_review([visual_replace(VISUAL_SEAT, "map", "unknown"), VISUAL_TOTAL]))
+    assert unknown.result.verdict == "inconclusive"
+    assert unknown.result.reason.contains("could not locate")
+    let question = "Is the seat also required on the receipt?"
+    let ambiguous = visual_run("{\"criteria\":[{\"source\":\"show seat 12A\",\"check\":\"The selected seat is identified as 12A.\"}],\"outside\":[],\"questions\":[\"${question}\"]}",
+        visual_review([VISUAL_SEAT]))
+    assert ambiguous.result.verdict == "inconclusive"
+    assert ambiguous.result.reason.contains(question)
+    }
+}
+
+test "a nonvisual requirement stops before reading the screenshot" {
+    provide { bloodtest.Host } {
+    let result = visual_run("{\"criteria\":[],\"outside\":[\"Save the reservation.\"],\"questions\":[]}",
+        visual_review([]), "Save the reservation.")
+    assert result.log.steps == ["plan"]
+    assert result.result.verdict == "inconclusive"
+    assert result.result.outside == ["Save the reservation."]
+    }
+}
+
+test "invalid inputs stop before invoking a provider or reading the image" {
+    provide { bloodtest.Host } {
+    let long = std.text.repeat("x", 12001)
+    for req in ["Payee is ••••", "  ", long] {
+        let r = visual_run(VISUAL_PLAN, visual_review([VISUAL_SEAT, VISUAL_TOTAL]), req)
+        assert r.result.verdict == "inconclusive"
+        assert r.log.steps.is_empty()
+    }
+    let auto = visual_run(VISUAL_PLAN, visual_review([VISUAL_SEAT, VISUAL_TOTAL]), VISUAL_REQUIREMENT, "auto")
+    assert auto.result.verdict == "inconclusive"
+    assert auto.log.steps.is_empty()
+    let no_model = visual_run(VISUAL_PLAN, visual_review([VISUAL_SEAT, VISUAL_TOTAL]), VISUAL_REQUIREMENT, "openrouter")
+    assert no_model.result.verdict == "inconclusive"
+    assert no_model.log.steps.is_empty()
+    }
+}
+
+test "a fabricated quote, repeated check, excessive list or malformed draft cannot reach the observer" {
+    provide { bloodtest.Host } {
+    let first = "{\"source\":\"show seat 12A\",\"check\":\"The selected seat is identified as 12A.\"}"
+    let drafts = [
+        "{\"criteria\":[{\"source\":\"show seat 12B\",\"check\":\"The selected seat is identified as 12A.\"}],\"outside\":[],\"questions\":[]}",
+        "{\"criteria\":[${first},${std.text.upper(first)}],\"outside\":[],\"questions\":[]}",
+        "{\"criteria\":[],\"outside\":null,\"questions\":[]}",
+        "this is not JSON", "[]",
+    ]
+    for draft in drafts {
+        let r = visual_run(draft, visual_review([VISUAL_SEAT]))
+        assert r.result.verdict == "inconclusive"
+        assert r.log.steps == ["plan"]
+    }
+    let many: Vec<str> = []
+    for i in 0..9 { many.push("{\"source\":\"show seat 12A\",\"check\":\"Check ${i}\"}") }
+    let nine = visual_run("{\"criteria\":[${std.text.join(many, ",")}],\"outside\":[],\"questions\":[]}", visual_review([]))
+    assert nine.result.verdict == "inconclusive"
+    assert nine.log.steps == ["plan"]
+    }
+}
+
+test "every finding must have a unique known ID, allowed verdict, location and evidence" {
+    provide { bloodtest.Host } {
+    let bad = [
+        visual_review([VISUAL_SEAT]),
+        visual_review([VISUAL_SEAT, VISUAL_SEAT]),
+        visual_review([VISUAL_SEAT, visual_replace(VISUAL_TOTAL, "C2", "C3")]),
+        visual_review([VISUAL_SEAT, VISUAL_TOTAL, VISUAL_SEAT]),
+        visual_review([VISUAL_SEAT, "{\"verdict\":\"pass\",\"evidence\":\"x\",\"region\":\"top\"}"]),
+        visual_review([VISUAL_SEAT, visual_replace(VISUAL_TOTAL, "Total $55 is legible.", "  ")]),
+        visual_review([VISUAL_SEAT, visual_replace(VISUAL_TOTAL, "\"region\":\"summary\"", "\"region\":null")]),
+        visual_review([VISUAL_SEAT, visual_replace(VISUAL_TOTAL, "pass", "probably")]),
+    ]
+    for reply in bad {
+        let r = visual_run(VISUAL_PLAN, reply)
+        assert r.result.verdict == "inconclusive"
+        assert r.result.criteria.any({ c => c.verdict == "" })
+    }
+    }
+}
+
+test "accepts a single JSON fence but rejects extra prose, broken JSON or oversized output" {
+    provide { bloodtest.Host } {
+    let good = visual_review([VISUAL_SEAT, VISUAL_TOTAL])
+    let fenced = visual_run(VISUAL_PLAN, "```json\n${good}\n```")
+    assert fenced.result.verdict == "pass"
+    let prose = visual_run(VISUAL_PLAN, "answer: ${good}")
+    assert prose.result.verdict == "inconclusive"
+    let broken = visual_run(VISUAL_PLAN, good[0..good.len() - 1].clone())
+    assert broken.result.verdict == "inconclusive"
+    let spaces = std.text.repeat(" ", 32768)
+    let huge = visual_run(VISUAL_PLAN, "${spaces}${good}")
+    assert huge.result.verdict == "inconclusive"
+    }
+}
+
+test "bad screenshot data is rejected locally" {
+    provide { bloodtest.Host } {
+    let png = visual_png()
+    let bad: Vec<Vec<u8>> = [[], png.slice(0, 30), png.slice(0, 12), png.slice(0, png.len() - 1)]
+    for image in bad {
+        let r = visual_run(VISUAL_PLAN, visual_review([VISUAL_SEAT, VISUAL_TOTAL]), VISUAL_REQUIREMENT, "codex", "", image)
+        assert r.result.verdict == "inconclusive"
+        assert r.log.steps == ["plan", "image"]
+    }
+    }
+}
+
+test "a provider error is inconclusive and its details stay out of reports" {
+    provide { bloodtest.Host } {
+    let r = visual_run(VISUAL_PLAN, visual_review([VISUAL_SEAT, VISUAL_TOTAL]), VISUAL_REQUIREMENT, "codex", "", visual_png(), 0, false, true)
+    assert r.result.verdict == "inconclusive"
+    assert !std.json.encode(r.result).contains("secret marker")
+    }
+}
+
+test "exact data must be transcribed and compared even if the observer claims a pass" {
+    provide { bloodtest.Host } {
+    let draft = visual_replace(VISUAL_PLAN, "\"check\":\"The selected seat is identified as 12A.\"",
+        "\"check\":\"The selected seat is identified as 12A.\",\"literal\":\"12A\"")
+    let right = visual_run(draft, visual_review([visual_replace(VISUAL_SEAT, "\"region\":\"map\"", "\"observed\":\"12A\",\"region\":\"map\""), VISUAL_TOTAL]))
+    assert right.result.verdict == "pass"
+    let wrong = visual_run(draft, visual_review([visual_replace(VISUAL_SEAT, "\"region\":\"map\"", "\"observed\":\"12B\",\"region\":\"map\""), VISUAL_TOTAL]))
+    assert wrong.result.verdict == "fail"
+    assert wrong.result.criteria[0].evidence == "Expected “12A”, read “12B”."
+    let missing = visual_run(draft, visual_review([VISUAL_SEAT, VISUAL_TOTAL]))
+    assert missing.result.verdict == "inconclusive"
+    assert missing.result.criteria[0].evidence == "No value was transcribed for the required literal."
+    let bad_literal = visual_replace(draft, "\"literal\":\"12A\"", "\"literal\":\"12B\"")
+    assert visual_run(bad_literal, visual_review([VISUAL_SEAT, VISUAL_TOTAL])).log.steps == ["plan"]
+    }
+}
+
+test "a deadline stops before planning" {
+    provide { bloodtest.Host } {
+    let r = visual_run(VISUAL_PLAN, visual_review([VISUAL_SEAT, VISUAL_TOTAL]), VISUAL_REQUIREMENT, "codex", "", visual_png(), 1)
+    assert r.result.verdict == "inconclusive"
+    assert r.log.steps.is_empty()
+    assert r.result.reason.contains("Time limit reached")
+    }
+}

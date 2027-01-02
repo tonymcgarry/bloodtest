@@ -7,8 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { evaluateVisual } from '../tools/visual-outcome.mjs';
-import { acceptPlan, visualPlanFingerprint } from '../tools/visual-plans.mjs';
+import { evaluateVisual } from './reference/visual-outcome.mjs';
+import { acceptPlan, visualPlanFingerprint } from './reference/visual-plans.mjs';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
 const requirementId = '../untrusted/payees';
@@ -43,7 +43,7 @@ async function run(proposal = base, options = {}) {
 }
 
 function cli(action, ...args) {
-  const tool = fileURLToPath(new URL('../tools/visual-plans.mjs', import.meta.url));
+  const tool = fileURLToPath(new URL('./reference/visual-plans.mjs', import.meta.url));
   return JSON.parse(execFileSync(process.execPath, [tool, action, requirementId, ...args], { encoding: 'utf8' }));
 }
 

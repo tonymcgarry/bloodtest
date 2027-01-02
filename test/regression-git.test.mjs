@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, wri
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { changedSince, gitDirectory, snapshot } from '../tools/regression-git.mjs';
+import { changedSince, gitDirectory, snapshot } from './native-regression.mjs';
 
 function git(root, ...args) {
   return execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',

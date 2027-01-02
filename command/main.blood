@@ -4,7 +4,7 @@ namespace command
 
 const VERSION: str = "0.2.0"
 
-const USAGE: str = "bloodtest ${VERSION}: tests of web pages and APIs, written in Blood
+const USAGE: str = "bloodtest ${VERSION}: a test runner for Blood apps — tests of web pages and APIs, written in Blood
 
   bloodtest init [FOLDER]              make a folder of tests with one example in it (FOLDER is tests when not given)
   bloodtest run [FOLDER] [options]     compile the tests and run them
@@ -14,6 +14,8 @@ const USAGE: str = "bloodtest ${VERSION}: tests of web pages and APIs, written i
   bloodtest pick [URL]                 click an element in a browser and read the locator that finds it
   bloodtest editor [FOLDER]            make FOLDER a Blood workspace, so an editor completes and checks as you type
   bloodtest doctor                     say what on this machine is ready and what is missing
+  bloodtest mutation CONFIG --suite PROGRAM [options]   measure which seeded defects the suite catches
+  bloodtest visual-plans history|show|accept ID [REVISION]   inspect or accept a visual plan
   bloodtest version
 
 FOLDER is the current folder when it holds specs/, and else tests/. A file bloodtest.json in it holds options
@@ -66,6 +68,12 @@ pub fn main() -> u8 {
                 "pick" => pick(rest)?
                 "editor" => editor(rest)?
                 "doctor" => doctor()
+                "mutation" => bloodtest.mutation_main(rest)
+                "visual-plans" => visual_plans(rest)?
+                "--mutation-serve" => {
+                    if rest.len() != 1 { fail stop("--mutation-serve needs a fixture folder") }
+                    bloodtest.mutation_serve(rest[0])
+                }
                 "version" | "--version" | "-V" => { say("bloodtest ${VERSION}"); 0 }
                 "help" | "--help" | "-h" => { say(USAGE); 0 }
                 _ => fail stop("there is no bloodtest ${verb}; bloodtest help shows what there is")
@@ -80,6 +88,13 @@ pub fn main() -> u8 {
 
 fn say(line: str) needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out("${line}\n")? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Inspect or explicitly accept the visual plan used by a named checkpoint.
+fn visual_plans(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    let text = try { bloodtest.visual_plans_cli(args)? } catch { bloodtest.PlanError { message, .. } => fail stop(message) }
+    try { std.sys.Stdio.write_out("${text}\n")? } catch { std.sys.IoError { .. } => fail stop("could not write the visual plan output") }
+    0
 }
 
 fn exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { _ => false } }
@@ -396,12 +411,9 @@ fn program_for(folder: str, only: Vec<str>) -> (str, str) needs { std.sys.Fs, st
     match built { .Ok(program) => (program.clone(), home), .Err(s) => fail stop(s.why) }
 }
 
-/// The program with what it is started through: the helpers of the library are named to it by the environment.
-fn started(home: str, program: str, args: Vec<str>) -> Vec<str> needs { std.sys.Env } {
-    let out: Vec<str> = []
-    if std.sys.Env.var_non_empty("BLOODTEST_REGRESSION_HELPER") is .None { out.push("BLOODTEST_REGRESSION_HELPER=${home}/tools/regression.mjs") }
-    if std.sys.Env.var_non_empty("BLOODTEST_VISION_HELPER") is .None { out.push("BLOODTEST_VISION_HELPER=${home}/tools/visual-outcome.mjs") }
-    out.push(program.clone())
+/// The program with its arguments, started through env so PATH is honoured.
+fn started(program: str, args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [program.clone()]
     for a in args { out.push(a.clone()) }
     out
 }
@@ -412,7 +424,7 @@ fn run(rest: Vec<str>, first: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, s
     let (program, home) = program_for(folder, only)?
     let args = first.clone()
     for a in with_defaults(folder, others) { args.push(a.clone()) }
-    hand_over("/usr/bin/env", started(home, program, args), folder)?
+    hand_over("/usr/bin/env", started(program, args), folder)?
 }
 
 /// When the newest of a folder's test files and its settings was written.
@@ -451,7 +463,7 @@ fn tool(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, 
     let here = if is_dir("specs") { whole(".") } else if is_dir("tests/specs") { whole("tests") } else { "" }
     let all = with_defaults(here, args)
     if !all.any({ a => a == "--browser" }) { fail stop("no browser was found; name one with --browser, or set CHROME") }
-    hand_over("/usr/bin/env", started(home, program, all), ".")?
+    hand_over("/usr/bin/env", started(program, all), ".")?
 }
 
 fn record(rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop } {
@@ -554,7 +566,6 @@ fn doctor() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdi
         .Some(at) => ok("browser", at)
         .None => { bad("browser", "no Chrome or Chromium found; name one with --browser or CHROME (tests of an API alone need none)"); missing += 1 }
     }
-    let node = version_of("node", "--version")
-    if node.is_empty() { say("  - Node: not found; only --regression and the visual checks use it") } else { ok("Node", "${node} (only --regression and the visual checks use it)") }
+    ok("Node", "not needed; regression, requirements and visual checks are built in")
     if missing == 0 { say("Everything a run needs is here."); 0 } else { say("${missing} missing."); 1 }
 }

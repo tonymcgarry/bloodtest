@@ -27,11 +27,14 @@ fn prepare_regression(o: Options, folder: str, catalog: Vec<Declaration>) -> str
 }
 
 fn regression_helper(folder: str, operation: str) -> str needs { RunnerAccess } fails { Fault } {
-    let helper = std.sys.Env.var_non_empty("BLOODTEST_REGRESSION_HELPER") ?? "tools/regression.mjs"
-    let ran = launch(folder, "", ["node", "--", helper, operation.clone(), folder.clone()], std.sys.Clock.now() + 120_000_000_000)?
-    if ran.code != 0 { fail Fault.new("regression ${operation} failed: ${last_lines(ran.err, 4)}") }
-    if !ran.err.trim().is_empty() { std.sys.Stdio.eprintln(ran.err.trim()) }
-    ran.out
+    let ran: Result<RgOut, Fault> = try { .Ok(regression_native(folder, operation.clone())?) } catch { f => .Err(f) }
+    match ran {
+        .Err(f) => fail Fault.new("regression ${operation} failed: ${last_lines(f.message, 4)}"),
+        .Ok(r) => {
+            if !r.err.trim().is_empty() { std.sys.Stdio.eprintln(r.err.trim()) }
+            r.out
+        }
+    }
 }
 
 /// Compare in declaration order after merging retries. An interrupted worker must never move the baseline.

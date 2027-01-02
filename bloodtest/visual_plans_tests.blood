@@ -1,0 +1,285 @@
+/// Offline plan-store checks with a scripted planner, private temporary stores and fresh observations.
+namespace bloodtest
+
+const PLAN_TEST_ID: str = "../untrusted/payees"
+const PLAN_TEST_REQ: str = "Display the total at the checkout stage."
+const PLAN_TEST_CHECK: str = "{\"source\":\"the total\",\"check\":\"The total is legible.\"}"
+const PLAN_BASE: str = "{\"criteria\":[${PLAN_TEST_CHECK}],\"outside\":[],\"questions\":[]}"
+const PLAN_ALT: str = "{\"criteria\":[{\"source\":\"the total\",\"check\":\"The amount is readable.\"}],\"outside\":[\"Whether charged\"],\"questions\":[]}"
+const PLAN_FINDING: str = "{\"findings\":[{\"id\":\"C1\",\"verdict\":\"pass\",\"evidence\":\"Only-on-screen value 42\",\"region\":\"top\"}]}"
+
+fn plan_dir(name: str) -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    "${base}/bloodtest-visual-plans-test-${name}"
+}
+
+fn plan_setup(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = plan_dir(name)
+    let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.make_dir_all(dir.clone())?
+    dir
+}
+
+fn plan_run(dir: str, id: str, requirement: str, proposal: str, provider: str = "codex",
+    model: str = "", review: str = PLAN_FINDING, clean: Vec<str> = []) -> VisualOutcome
+    needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
+    std.sys.Env.Test.set("BLOODTEST_VISUAL_PLANS", dir.clone())
+    let call: VisualCall = .Script(VisualScript { plan: proposal.clone(), review: review.clone() })
+    let input = VisualInput { requirement_id: id.clone(), requirement: requirement.clone(), provider: provider.clone(),
+        model: model.clone(), image: visual_png(), secrets: clean.clone(), call }
+    evaluate_visual(mut input, mut VisualLog {})
+}
+
+fn plan_props(result: VisualResult) -> str {
+    match result.plan { .Some(p) => std.json.encode(p), .None => "{}" }
+}
+
+fn plan_field(provenance: str, key: str) -> str { json_plain(json_part(provenance, key) ?? "\"\"") }
+
+/// Only published plan files; the persistent `.lock` flock sentinel stays in the directory.
+fn plan_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if !entry.name.starts_with(".") && entry.name.ends_with(".json") { files.push(entry.name.clone()) }
+    }
+    files
+}
+
+test "one derivation per ID and intent, fresh visual observations and a private local history" {
+    provide { bloodtest.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = plan_setup("one")?
+            std.sys.Env.Test.set("BLOODTEST_VISUAL_PLANS", dir.clone())
+            assert visual_plan_fingerprint(PLAN_TEST_ID)? == .None
+            let first = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE)
+            assert first.log.steps == ["plan", "image", "observe"]
+            assert plan_field(plan_props(first.result), "status") == "generated"
+            assert first.result.intentSha256 == .Some(digest_text(PLAN_TEST_REQ))
+            let again = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_ALT)
+            assert again.log.steps == ["image", "observe"]
+            assert plan_field(plan_props(again.result), "status") == "reused"
+            assert again.result.planId == first.result.planId
+            assert again.result.verdict == "pass"
+            assert plan_field(plan_props(again.result), "activeRevisionId") == (visual_plan_fingerprint(PLAN_TEST_ID)? ?? "")
+            let names = plan_files(dir)?
+            assert names.len() == 1
+            assert is_revision_id(names[0][0..64])
+            let raw = std.sys.Fs.read_text("${dir}/${names[0]}")?
+            assert !raw.contains("Only-on-screen")
+            assert !raw.contains("checkout stage")
+            assert !raw.contains("untrusted")
+            assert (std.sys.Fs.lstat("${dir}/${names[0]}")?.mode & 0o777) == 0o600
+            let other = plan_run(dir, "another-id", PLAN_TEST_REQ, PLAN_BASE)
+            assert other.log.steps == ["plan", "image", "observe"]
+            std.sys.Fs.remove_tree(dir)?
+        }
+    }
+}
+
+test "refresh reports changes and cannot promote checks without explicit acceptance" {
+    provide { bloodtest.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = plan_setup("refresh")?
+            std.sys.Env.Test.set("BLOODTEST_VISUAL_PLAN_MODE", "refresh")
+            let first = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE)
+            assert plan_field(plan_props(first.result), "status") == "generated"
+            assert plan_field(plan_props(plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE).result), "status") == "refreshed"
+            let proposal = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_ALT)
+            assert proposal.result.verdict == "inconclusive"
+            assert plan_field(plan_props(proposal.result), "status") == "pending"
+            assert proposal.log.steps == ["plan"]
+            let changes = json_at(plan_props(proposal.result), "changes.changed") ?? ""
+            assert changes == "[\"C1\"]"
+            assert json_at(plan_props(proposal.result), "changes.outside") == .Some("true")
+            assert (visual_plan_fingerprint(PLAN_TEST_ID)? ?? "") == plan_field(plan_props(first.result), "activeRevisionId")
+            let history = plan_history_json(PLAN_TEST_ID)?
+            let revisions = json_part(history, "revisions") ?? "[]"
+            assert json_item(revisions, "0") is .Some(_)
+            assert json_item(revisions, "1") is .Some(_)
+            assert json_item(revisions, "2") is .None
+            let revision = plan_field(plan_props(proposal.result), "revisionId")
+            assert plan_show_json(PLAN_TEST_ID, revision)?.contains("The amount is readable.")
+            std.sys.Env.Test.set("BLOODTEST_VISUAL_PLAN_MODE", "reuse")
+            assert plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_ALT).result.planId == first.result.planId
+            assert accept_plan(PLAN_TEST_ID, revision)? == revision
+            let accepted = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_ALT)
+            assert accepted.result.planId == proposal.result.planId
+            assert accepted.result.verdict == "pass"
+            let stale = try { let _ = accept_plan(PLAN_TEST_ID, revision)?; false } catch { PlanError { message, .. } => message.contains("superseded") }
+            assert stale
+            let bad = try { let _ = accept_plan(PLAN_TEST_ID, "bad")?; false } catch { PlanError { message, .. } => message.contains("complete") }
+            assert bad
+            std.sys.Fs.remove_tree(dir)?
+        }
+    }
+}
+
+test "updated intent, provider or model proposes a distinct version even if the checks match" {
+    provide { bloodtest.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = plan_setup("context")?
+            let before = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE)
+            let changed = [
+                ("intent", plan_run(dir, PLAN_TEST_ID, "${PLAN_TEST_REQ} Today.", PLAN_BASE)),
+                ("provider", plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE, "claude")),
+                ("model", plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE, "codex", "other-model")),
+            ]
+            for item in changed {
+                let r = item.1
+                assert plan_field(plan_props(r.result), "status") == "pending"
+                assert r.result.planId == before.result.planId
+                assert plan_field(plan_props(r.result), "revisionId") != plan_field(plan_props(before.result), "revisionId")
+                assert json_at(plan_props(r.result), "changes.inputs") == .Some("[\"${item.0}\"]")
+                assert (visual_plan_fingerprint(PLAN_TEST_ID)? ?? "") == plan_field(plan_props(before.result), "activeRevisionId")
+            }
+            std.sys.Fs.remove_tree(dir)?
+        }
+    }
+}
+
+test "locking requires the precise active revision and fails closed on stale intent" {
+    provide { bloodtest.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = plan_setup("locked")?
+            std.sys.Env.Test.set("BLOODTEST_VISUAL_PLAN_MODE", "locked")
+            let missing = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE)
+            assert missing.log.steps.is_empty()
+            assert missing.result.verdict == "inconclusive"
+            std.sys.Env.Test.set("BLOODTEST_VISUAL_PLAN_MODE", "reuse")
+            let initial = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE)
+            std.sys.Env.Test.set("BLOODTEST_VISUAL_PLAN_MODE", "locked")
+            std.sys.Env.Test.set("BLOODTEST_VISUAL_PLAN_ID", plan_field(plan_props(initial.result), "revisionId"))
+            let locked = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE)
+            assert plan_field(plan_props(locked.result), "status") == "locked"
+            assert locked.log.steps == ["image", "observe"]
+            let stale = plan_run(dir, PLAN_TEST_ID, "${PLAN_TEST_REQ} Updated.", PLAN_BASE)
+            assert stale.log.steps.is_empty()
+            std.sys.Env.Test.set("BLOODTEST_VISUAL_PLAN_ID", std.text.repeat("0", 64))
+            assert plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE).log.steps.is_empty()
+            std.sys.Env.Test.unset("BLOODTEST_VISUAL_PLAN_ID")
+            std.sys.Env.Test.set("BLOODTEST_VISUAL_PLAN_MODE", "off")
+            let off = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE)
+            assert off.log.steps == ["plan", "image", "observe"]
+            assert plan_field(plan_props(off.result), "status") == "ephemeral"
+            std.sys.Fs.remove_tree(dir)?
+        }
+    }
+}
+
+test "no invalid, sensitive or unresolved checks enter the store, and altered histories cannot be reused" {
+    provide { bloodtest.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = plan_setup("invalid")?
+            let clean = ["hide\"this"].to_vec()
+            let hidden = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ,
+                "{\"criteria\":[{\"source\":\"the total\",\"check\":\"hide\\\"this\"}],\"outside\":[],\"questions\":[]}",
+                "codex", "", PLAN_FINDING, clean)
+            assert hidden.result.verdict == "inconclusive"
+            assert hidden.log.steps == ["plan"]
+            assert !std.json.encode(hidden.result).contains("hide")
+            assert plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ,
+                "{\"criteria\":[],\"outside\":[],\"questions\":[\"Which total?\"]}").result.verdict == "inconclusive"
+            assert plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ,
+                "{\"criteria\":[],\"outside\":[],\"questions\":[]}").result.verdict == "inconclusive"
+            assert plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ,
+                "{\"criteria\":[{\"source\":\"nonexistent\",\"check\":\"The total is legible.\"}],\"outside\":[],\"questions\":[]}").result.verdict == "inconclusive"
+            assert (plan_files(dir)?).is_empty()
+            let _ = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE)
+            let file = "${dir}/${plan_files(dir)?[0]}"
+            std.sys.Fs.write(file, std.bytes.of_str(visual_replace(std.sys.Fs.read_text(file)?, "legible", "changed")))?
+            let broken = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE)
+            assert broken.result.verdict == "inconclusive"
+            assert broken.log.steps.is_empty()
+            let denied = try { let _ = visual_plan_fingerprint(PLAN_TEST_ID)?; false } catch { PlanError { message, .. } => message.contains("history") }
+            assert denied
+            std.sys.Fs.remove_tree(dir)?
+        }
+    }
+}
+
+test "dropping all checks on refresh surfaces drift and preserves the active revision" {
+    provide { bloodtest.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = plan_setup("drift")?
+            let original = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE)
+            std.sys.Env.Test.set("BLOODTEST_VISUAL_PLAN_MODE", "refresh")
+            let removed = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ,
+                "{\"criteria\":[],\"outside\":[],\"questions\":[\"Which screen?\"]}")
+            assert removed.result.verdict == "inconclusive"
+            assert plan_field(plan_props(removed.result), "status") == "unresolved"
+            assert json_at(plan_props(removed.result), "changes.removed") == .Some("[\"C1\"]")
+            assert (visual_plan_fingerprint(PLAN_TEST_ID)? ?? "") == plan_field(plan_props(original.result), "activeRevisionId")
+            assert json_item(json_part(plan_history_json(PLAN_TEST_ID)?, "revisions") ?? "[]", "0") is .Some(_)
+            std.sys.Fs.remove_tree(dir)?
+        }
+    }
+}
+
+test "new redaction rules also cover prior plans on inspection and block reuse" {
+    provide { bloodtest.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = plan_setup("redaction")?
+            let _ = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE)
+            std.sys.Env.Test.set("BLOODTEST_SECRETS", "[\"legible\"]")
+            assert !visual_plans_cli(["show", PLAN_TEST_ID])?.contains("legible")
+            let masked = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE, "codex", "", PLAN_FINDING, ["legible"].to_vec())
+            assert masked.log.steps.is_empty()
+            assert masked.result.verdict == "inconclusive"
+            std.sys.Fs.remove_tree(dir)?
+        }
+    }
+}
+
+test "opting out retains two separate calls and writes no files" {
+    provide { bloodtest.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = plan_setup("off")?
+            std.sys.Env.Test.set("BLOODTEST_VISUAL_PLAN_MODE", "off")
+            for proposal in [PLAN_BASE, PLAN_ALT] {
+                let r = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, proposal)
+                assert plan_field(plan_props(r.result), "status") == "ephemeral"
+                assert r.log.steps == ["plan", "image", "observe"]
+            }
+            assert (plan_files(dir)?).is_empty()
+            std.sys.Fs.remove_tree(dir)?
+        }
+    }
+}
+test "the plan CLI validates secrets for every action and redacts decoded values safely" {
+    provide { bloodtest.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = plan_setup("cli")?
+            std.sys.Env.Test.set("BLOODTEST_VISUAL_PLANS", dir.clone())
+            let _ = plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE)
+            let revision = plan_field(plan_props(plan_run(dir, PLAN_TEST_ID, PLAN_TEST_REQ, PLAN_BASE).result), "revisionId")
+            std.sys.Env.Test.set("BLOODTEST_SECRETS", "broken")
+            let bad = try { let _ = visual_plans_cli(["history", PLAN_TEST_ID])?; false } catch {
+                PlanError { message, .. } => message.contains("BLOODTEST_SECRETS")
+            }
+            assert bad
+            std.sys.Env.Test.set("BLOODTEST_SECRETS", "[\"abc\"]")
+            let short = try { let _ = visual_plans_cli(["accept", PLAN_TEST_ID, revision.clone()])?; false } catch {
+                PlanError { message, .. } => message.contains("BLOODTEST_SECRETS")
+            }
+            assert short
+            assert (visual_plan_fingerprint(PLAN_TEST_ID)? ?? "") == revision
+            std.sys.Env.Test.unset("BLOODTEST_SECRETS")
+            let tricky = "hide\"\nand\"quotes"
+            let proposal = "{\"criteria\":[{\"source\":\"the total\",\"check\":${quoted("The total is ${tricky}.")}}],\"outside\":[],\"questions\":[]}"
+            let _ = plan_run(dir, "TRICKY-ID", PLAN_TEST_REQ, proposal)
+            std.sys.Env.Test.set("BLOODTEST_SECRETS", "[${quoted(tricky)}]")
+            let shown = visual_plans_cli(["show", "TRICKY-ID"])?
+            assert !shown.contains("hide")
+            let parsed = std.json.decode<PlanRevision>(shown)?
+            assert parsed.criteriaPlan.criteria[0].check == "The total is ••••."
+            std.sys.Env.Test.unset("BLOODTEST_SECRETS")
+            let history = visual_plans_cli(["history", PLAN_TEST_ID])?
+            assert (try { std.json.Cursor.new(std.bytes.of_str(history)).kind()? } catch { std.json.Bad { .. } => .Null }) == .Object
+            let usage = try { let _ = visual_plans_cli(["nope", PLAN_TEST_ID])?; false } catch {
+                PlanError { message, .. } => message.contains("Usage:")
+            }
+            assert usage
+            std.sys.Fs.remove_tree(dir)?
+        }
+    }
+}

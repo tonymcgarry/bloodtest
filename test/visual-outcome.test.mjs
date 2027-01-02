@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { evaluateVisual } from '../tools/visual-outcome.mjs';
+import { evaluateVisual } from './reference/visual-outcome.mjs';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
 const requirement = 'After booking, show seat 12A and the total of $55. Save the reservation.';

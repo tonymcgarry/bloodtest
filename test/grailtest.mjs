@@ -30,8 +30,7 @@ try {
   const sourceSha256 = createHash('sha256').update(readFileSync(join(root, spec))).digest('hex');
   writeFileSync(registry, JSON.stringify([{ system: 'SHOP', spec, sourceSha256, executable, browser: resolve(browser),
     confirm: resolve(browser), requirements: join(root, 'test/requirements.json') }]));
-  Object.assign(process.env, { GRAILTEST_BLOODTEST_RUNNERS: registry, GRAIL_BUNDLE: 'none', GRAIL_STATE_DIR: dir,
-    BLOODTEST_REGRESSION_HELPER: join(root, 'tools/regression.mjs') });
+  Object.assign(process.env, { GRAILTEST_BLOODTEST_RUNNERS: registry, GRAIL_BUNDLE: 'none', GRAIL_STATE_DIR: dir });
   const { configuredSegmentRunner } = await import(pathToFileURL(resolve(grail, 'shell/pipeline/src/core/bloodtestSegment.ts')));
   await new Promise((ready, fail) => site.once('error', fail).listen(0, '127.0.0.1', ready));
   const baseUrl = 'http://127.0.0.1:' + site.address().port;

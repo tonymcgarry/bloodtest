@@ -1,0 +1,880 @@
+/// Native regression selection, learning and operation dispatch.
+namespace bloodtest
+
+struct RgConfig {
+    tests: Vec<(str, Vec<str>)>,
+    routes: Vec<(str, Vec<str>)>,
+    static_root: str,
+    always: Vec<str>,
+    shared: Vec<str>,
+    ignore: Vec<str>,
+}
+
+struct RgSelectedRow { index: u64, title: str, reason: str }
+struct RgSelectResult {
+    mode: str,
+    changed: Vec<str>,
+    ignored: Vec<str>,
+    selected: Vec<RgSelectedRow>,
+    omitted: Vec<RgSelectedRow>,
+}
+
+struct RgContext {
+    input: RgJ,
+    config: RgJ,
+    root: str,
+    program: str,
+    dir: str,
+    cache: str,
+    exclude: Vec<str>,
+    regression_false: bool,
+}
+
+struct RgOut { out: str, err: str }
+
+fn rg_path_ok(p: str) -> bool {
+    if p.is_empty() { return false }
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b == 42 || b == 63 || b == 92 || b == 0 { return false }
+    }
+    let trimmed = if p.ends_with("/") { p[0..p.len() - 1].clone() } else { p.clone() }
+    if trimmed.is_empty() { return false }
+    for seg in trimmed.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." { return false }
+    }
+    true
+}
+
+fn rg_paths(list: RgJ, where: str) -> Vec<str> fails { Fault } {
+    let items = match list { .Arr { items } => items.clone(), _ => fail Fault.new("${where} must be a list of paths") }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let p = match items[i].clone() {
+            .Str { value } => value.clone(),
+            _ => fail Fault.new("${where} needs repository-relative files or directories ending in /"),
+        }
+        if !rg_path_ok(p.clone()) {
+            fail Fault.new("${where} needs repository-relative files or directories ending in /")
+        }
+        out.push(p)
+    }
+    out
+}
+
+fn rg_test_title(t: RgJ) -> str {
+    match rg_get(t, "title") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+}
+
+fn rg_test_titles(tests_j: RgJ) -> Vec<str> {
+    let out: Vec<str> = []
+    let items = match tests_j { .Arr { items } => items.clone(), _ => [] }
+    for i in 0..items.len() {
+        match rg_get(items[i].clone(), "title") {
+            .Some(.Str { value }) => out.push(value.clone()),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn rg_cfg_tests_for(cfg: RgConfig, title: str) -> Option<Vec<str>> {
+    for i in 0..cfg.tests.len() {
+        if cfg.tests[i].0 == title { return .Some(cfg.tests[i].1.clone()) }
+    }
+    .None
+}
+
+fn rg_settings(config: RgJ, tests_j: RgJ) -> RgConfig fails { Fault } {
+    if !rg_is_obj(config.clone()) { fail Fault.new("bloodtest.regression.json must be a JSON object") }
+    let entries = rg_entries(config.clone())
+    for i in 0..entries.len() {
+        let key = entries[i].0.clone()
+        let known = key == "tests" || key == "routes" || key == "staticRoot" || key == "always" || key == "shared" || key == "ignore"
+        if !known {
+            fail Fault.new("Unknown setting in bloodtest.regression.json — ${key}")
+        }
+    }
+    let tests_val = match rg_get(config.clone(), "tests") { .Some(v) => v, .None => RgJ.Obj { entries: [] } }
+    let routes_val = match rg_get(config.clone(), "routes") { .Some(v) => v, .None => RgJ.Obj { entries: [] } }
+    if !rg_is_obj(tests_val.clone()) || !rg_is_obj(routes_val.clone()) {
+        fail Fault.new("tests and routes must be objects")
+    }
+    let always_val = match rg_get(config.clone(), "always") { .Some(v) => v, .None => RgJ.Arr { items: [] } }
+    let always_items = match always_val { .Arr { items } => items.clone(), _ => fail Fault.new("always must contain test titles") }
+    let always: Vec<str> = []
+    for i in 0..always_items.len() {
+        match always_items[i].clone() {
+            .Str { value } => always.push(value.clone()),
+            _ => fail Fault.new("always must contain test titles"),
+        }
+    }
+    let titles = rg_test_titles(tests_j)
+    for i in 0..always.len() {
+        if !titles.contains(always[i].clone()) {
+            fail Fault.new("Unknown test in bloodtest.regression.json — ${rg_json_quote(always[i].clone())}")
+        }
+    }
+    let test_entries = rg_entries(tests_val)
+    for i in 0..test_entries.len() {
+        let title = test_entries[i].0.clone()
+        if !titles.contains(title.clone()) {
+            fail Fault.new("Unknown test in bloodtest.regression.json — ${rg_json_quote(title)}")
+        }
+    }
+    let cfg_tests: Vec<(str, Vec<str>)> = []
+    for i in 0..test_entries.len() {
+        let title = test_entries[i].0.clone()
+        let paths = rg_paths(test_entries[i].1.clone(), title.clone())?
+        cfg_tests.push((title, paths))
+    }
+    let route_entries = rg_entries(routes_val)
+    let cfg_routes: Vec<(str, Vec<str>)> = []
+    for i in 0..route_entries.len() {
+        let route = route_entries[i].0.clone()
+        let bad = false
+        if !route.starts_with("/") { bad = true }
+        for bi in 0..route.len() {
+            let b = route.byte(bi)
+            if b == 63 || b == 35 { bad = true }
+        }
+        if bad { fail Fault.new("Expected a URL path for ${route}") }
+        let paths = rg_paths(route_entries[i].1.clone(), route.clone())?
+        cfg_routes.push((route, paths))
+    }
+    let shared_val = match rg_get(config.clone(), "shared") { .Some(v) => v, .None => RgJ.Arr { items: [] } }
+    let shared = rg_paths(shared_val, "shared")?
+    let ignore_val = match rg_get(config.clone(), "ignore") { .Some(v) => v, .None => RgJ.Arr { items: [] } }
+    let ignore = rg_paths(ignore_val, "ignore")?
+    let static_root = match rg_get(config, "staticRoot") {
+        .Some(.Str { value }) => {
+            if value.is_empty() { "".clone() } else {
+                let list: Vec<RgJ> = [RgJ.Str { value: value.clone() }]
+                let checked = rg_paths(RgJ.Arr { items: list }, "staticRoot")?
+                let first = checked[0].clone()
+                if first.ends_with("/") { first } else { "${first}/" }
+            }
+        }
+        .Some(_) => fail Fault.new("staticRoot needs repository-relative files or directories ending in /"),
+        .None => "".clone(),
+    }
+    RgConfig { tests: cfg_tests, routes: cfg_routes, static_root, always, shared, ignore }
+}
+
+fn rg_matches(pattern: str, file: str) -> bool {
+    pattern == file || (pattern.ends_with("/") && file.starts_with(pattern))
+}
+
+fn rg_owner_add(mut owners: Vec<(str, Vec<u64>)>, path: str, index: u64) {
+    for i in 0..owners.len() {
+        if owners[i].0 == path {
+            owners[i].1.push(index)
+            return
+        }
+    }
+    owners.push((path.clone(), [index]))
+}
+
+fn rg_map_lookup_str(pairs: Vec<(str, str)>, key: str) -> Option<str> {
+    for i in 0..pairs.len() { if pairs[i].0 == key { return .Some(pairs[i].1.clone()) } }
+    .None
+}
+
+fn rg_hit_lookup(hits: Vec<(u64, str)>, idx: u64) -> Option<str> {
+    for i in 0..hits.len() { if hits[i].0 == idx { return .Some(hits[i].1.clone()) } }
+    .None
+}
+
+fn rg_cases_contains(cases: Vec<str>, case_id: str) -> bool {
+    for i in 0..cases.len() { if cases[i] == case_id { return true } }
+    false
+}
+
+fn rg_test_case_id(t: RgJ) -> str {
+    match rg_get(t, "case_id") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+}
+
+fn rg_select(tests_j: RgJ, config: RgJ, learned_j: RgJ, changed: Vec<str>, full_in: str, by_title: Vec<(str, str)>, grep: str, shard: str, cases_j: RgJ) -> RgSelectResult fails { Fault } {
+    let cfg = rg_settings(config, tests_j.clone())?
+    let test_items = match tests_j { .Arr { items } => items.clone(), _ => [] }
+    let learned_items = match learned_j { .Arr { items } => items.clone(), _ => [] }
+    let cases: Vec<str> = []
+    match cases_j {
+        .Arr { items } => {
+            for i in 0..items.len() {
+                match items[i].clone() { .Str { value } => cases.push(value.clone()), _ => {} }
+            }
+        }
+        _ => {}
+    }
+    let owners: Vec<(str, Vec<u64>)> = []
+    let unmapped: Vec<u64> = []
+    for i in 0..test_items.len() {
+        let case_item = test_items[i].clone()
+        let title = rg_test_title(case_item.clone())
+        let declared = match rg_get(case_item.clone(), "paths") { .Some(v) => v, .None => RgJ.Null }
+        let declared_paths = rg_paths(declared, title.clone())?
+        let files: Vec<str> = []
+        for k in 0..declared_paths.len() {
+            let p = declared_paths[k].clone()
+            if !files.contains(p.clone()) { files.push(p) }
+        }
+        match rg_cfg_tests_for(cfg.clone(), title.clone()) {
+            .Some(extra) => {
+                for k in 0..extra.len() {
+                    let p = extra[k].clone()
+                    if !files.contains(p.clone()) { files.push(p) }
+                }
+            }
+            .None => {}
+        }
+        let learned_opt: Option<RgJ> = if i < learned_items.len() {
+            let lv = learned_items[i].clone()
+            match lv { .Null => .None, _ => .Some(lv) }
+        } else { .None }
+        let learned_paths = match learned_opt {
+            .Some(v) => rg_paths(v, "recorded dependencies")?,
+            .None => [],
+        }
+        for k in 0..learned_paths.len() {
+            let p = learned_paths[k].clone()
+            if !files.contains(p.clone()) { files.push(p) }
+        }
+        if files.is_empty() { unmapped.push(i) }
+        for k in 0..files.len() {
+            rg_owner_add(mut owners, files[k].clone(), i)
+        }
+    }
+    let full = full_in.clone()
+    let ignored: Vec<str> = []
+    let hits: Vec<(u64, str)> = []
+    for ci in 0..changed.len() {
+        let file = changed[ci].clone()
+        let shared = file == "bloodtest.regression.json"
+        if !shared {
+            for gi in 0..cfg.shared.len() {
+                if rg_matches(cfg.shared[gi].clone(), file.clone()) { shared = true }
+            }
+        }
+        if shared {
+            if full.is_empty() { full = "shared dependency — ${file}" }
+            continue
+        }
+        let known = false
+        let keys: Vec<str> = [file.clone(), "${file}/"]
+        for bi in 0..file.len() {
+            if file.byte(bi) == 47 { keys.push(file[0..bi + 1].clone()) }
+        }
+        for ki in 0..keys.len() {
+            let key = keys[ki].clone()
+            for oi in 0..owners.len() {
+                if owners[oi].0 == key {
+                    let list = owners[oi].1.clone()
+                    for wi in 0..list.len() {
+                        let idx = list[wi]
+                        known = true
+                        let seen = false
+                        for hi in 0..hits.len() { if hits[hi].0 == idx { seen = true } }
+                        if !seen { hits.push((idx, file.clone())) }
+                    }
+                }
+            }
+        }
+        if !known {
+            let is_ignored = false
+            for gi in 0..cfg.ignore.len() {
+                if rg_matches(cfg.ignore[gi].clone(), file.clone()) { is_ignored = true }
+            }
+            if is_ignored { ignored.push(file.clone()) }
+            else if full.is_empty() { full = "unmapped change — ${file}" }
+        }
+    }
+    let part = 1u64
+    let count = 1u64
+    let shard_ok = true
+    if !shard.is_empty() {
+        let pieces: Vec<str> = []
+        for piece in shard.split("/") { pieces.push(piece.clone()) }
+        if pieces.len() < 2 { shard_ok = false } else {
+            let pv_opt: Option<u64> = try { Option<u64>.Some(std.text.parse_u64(pieces[0].clone())?) } catch { _ => Option<u64>.None }
+            let cv_opt: Option<u64> = try { Option<u64>.Some(std.text.parse_u64(pieces[1].clone())?) } catch { _ => Option<u64>.None }
+            match (pv_opt, cv_opt) {
+                (.Some(pv), .Some(cv)) => {
+                    part = pv
+                    count = cv
+                    if count == 0 { shard_ok = false }
+                }
+                _ => { shard_ok = false }
+            }
+        }
+    }
+    let position = 0u64
+    let selected: Vec<RgSelectedRow> = []
+    let omitted: Vec<RgSelectedRow> = []
+    for i in 0..test_items.len() {
+        let case_item = test_items[i].clone()
+        let title = rg_test_title(case_item.clone())
+        let reason = full.clone()
+        if reason.is_empty() {
+            match rg_map_lookup_str(by_title.clone(), title.clone()) {
+                .Some(r) => { reason = r }
+                .None => {}
+            }
+        }
+        if reason.is_empty() && cfg.always.contains(title.clone()) { reason = "always run".clone() }
+        if reason.is_empty() {
+            match rg_hit_lookup(hits.clone(), i) {
+                .Some(f) => { reason = "depends on ${f}" }
+                .None => {}
+            }
+        }
+        if reason.is_empty() && unmapped.contains(i) && changed.len() > ignored.len() {
+            reason = "test dependencies unknown".clone()
+        }
+        if reason.is_empty() {
+            let why = if !changed.is_empty() || !by_title.is_empty() { "no affected dependency".clone() } else { "no changes".clone() }
+            omitted.push(RgSelectedRow { index: i, title: title.clone(), reason: why })
+        } else if !title.contains(grep.clone()) {
+            omitted.push(RgSelectedRow { index: i, title: title.clone(), reason: "excluded by --grep".clone() })
+        } else if !cases.is_empty() && !rg_cases_contains(cases.clone(), rg_test_case_id(case_item.clone())) {
+            omitted.push(RgSelectedRow { index: i, title: title.clone(), reason: "excluded by --cases".clone() })
+        } else {
+            let at = position
+            position += 1
+            let assigned = shard_ok && part > 0 && (at % count == part - 1)
+            if !assigned {
+                omitted.push(RgSelectedRow { index: i, title: title.clone(), reason: "assigned to another shard".clone() })
+            } else {
+                selected.push(RgSelectedRow { index: i, title: title.clone(), reason: reason.clone() })
+            }
+        }
+    }
+    let mode = if !full.is_empty() { "full".clone() } else if !selected.is_empty() { "affected".clone() } else { "none".clone() }
+    RgSelectResult { mode, changed: changed.clone(), ignored, selected, omitted }
+}
+
+fn rg_learn_from(resources: RgJ, cfg: RgConfig, files_j: RgJ) -> Vec<str> {
+    let deps: Vec<str> = []
+    let urls = match resources { .Arr { items } => items.clone(), _ => [] }
+    for i in 0..urls.len() {
+        let url = match urls[i].clone() { .Str { value } => value.clone(), _ => continue }
+        for r in 0..cfg.routes.len() {
+            if rg_matches(cfg.routes[r].0.clone(), url.clone()) {
+                let ps = cfg.routes[r].1.clone()
+                for k in 0..ps.len() {
+                    let p = ps[k].clone()
+                    if !deps.contains(p.clone()) { deps.push(p) }
+                }
+            }
+        }
+        let tail = if url.len() > 0 { url[1..].clone() } else { "".clone() }
+        let path = match rg_uri_decode(tail) { .Some(p) => p, .None => continue }
+        let suffix = if path.is_empty() || path.ends_with("/") { "index.html".clone() } else { "".clone() }
+        let file = "${cfg.static_root}${path}${suffix}"
+        let bad = false
+        for bi in 0..file.len() {
+            let b = file.byte(bi)
+            if b == 42 || b == 63 || b == 92 { bad = true }
+        }
+        if !bad && rg_has(files_j.clone(), file.clone()) {
+            if !deps.contains(file.clone()) { deps.push(file) }
+        }
+    }
+    rg_sort_strings(deps)
+}
+
+fn rg_hex_digit(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { .Some(b - 48) }
+    else if b >= 65 && b <= 70 { .Some(b - 55) }
+    else if b >= 97 && b <= 102 { .Some(b - 87) }
+    else { .None }
+}
+
+fn rg_uri_decode(s: str) -> Option<str> {
+    let src = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < src.len() {
+        let b = src[i]
+        if b == 37 {
+            if i + 2 >= src.len() { return .None }
+            let hi = rg_hex_digit(src[i + 1])
+            let lo = rg_hex_digit(src[i + 2])
+            match (hi, lo) {
+                (.Some(h), .Some(l)) => { out.push(h * 16 + l); i += 3 }
+                _ => { return .None }
+            }
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    try { Option<str>.Some(std.text.from_utf8(out.clone())?) } catch { _ => Option<str>.None }
+}
+
+fn rg_program_path(program: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let cwd = rg_cwd()
+    if program.contains("/") { return rg_resolve_path(program, cwd) }
+    let path_env = rg_env("PATH") ?? ""
+    for dir in path_env.split(":") {
+        let joined = rg_join(dir.clone(), program.clone())
+        let file = rg_resolve_path(joined, cwd.clone())
+        let exists = try { let _ = std.sys.Fs.lstat(file.clone())?; true } catch { _ => false }
+        if exists { return file }
+    }
+    fail Fault.new("Cannot identify the suite executable")
+}
+
+fn rg_since_is_null(input: RgJ) -> bool {
+    match rg_get(input, "since") { .Some(.Null) => true, _ => false }
+}
+
+fn rg_regression_false(input: RgJ) -> bool {
+    match rg_get(input, "regression") { .Some(.Bool { value }) => !value, _ => false }
+}
+
+fn rg_regression_truthy(input: RgJ) -> bool {
+    match rg_get(input, "regression") { .Some(v) => rg_truthy(v), _ => false }
+}
+
+fn rg_req_path(input: RgJ, key: str) -> Option<str> {
+    match rg_get(input, key) {
+        .Some(.Str { value }) => if value.is_empty() { .None } else { .Some(value.clone()) },
+        _ => .None,
+    }
+}
+
+fn rg_str_field(input: RgJ, key: str) -> str {
+    match rg_get(input, key) { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+}
+
+fn rg_exclude_one(mut out: Vec<str>, input: RgJ, root: str, cwd: str, key: str, is_dir: bool) {
+    let p = match rg_get(input, key) {
+        .Some(.Str { value }) => value.clone(),
+        _ => return,
+    }
+    if p.is_empty() { return }
+    let rel = rg_relative(root, p, cwd)
+    if rel.is_empty() || rel.starts_with("/") || rel == ".." || rel.starts_with("../") { return }
+    if is_dir { out.push("${rel}/") } else { out.push(rel) }
+}
+
+fn rg_input_exclusions(input: RgJ, root: str) -> Vec<str> needs { std.sys.Fs } {
+    let cwd = rg_cwd()
+    let out: Vec<str> = []
+    rg_exclude_one(mut out, input.clone(), root.clone(), cwd.clone(), "program", false)
+    rg_exclude_one(mut out, input.clone(), root.clone(), cwd.clone(), "report", false)
+    rg_exclude_one(mut out, input.clone(), root.clone(), cwd.clone(), "requirements", false)
+    rg_exclude_one(mut out, input.clone(), root.clone(), cwd.clone(), "requirementsBase", false)
+    rg_exclude_one(mut out, input.clone(), root.clone(), cwd.clone(), "shots", true)
+    rg_exclude_one(mut out, input, root, cwd, "evidence", true)
+    out
+}
+
+fn rg_context(folder: str) -> RgContext needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fault } {
+    let input = rg_load_json(rg_join(folder, "regression.json"))?
+    let tests_j = match rg_get(input.clone(), "tests") { .Some(v) => v, .None => RgJ.Null }
+    let tests_len = match tests_j { .Arr { items } => items.len(), _ => 0 }
+    if tests_len == 0 { fail Fault.new("Cannot select tests from an empty suite") }
+    let cwd = rg_cwd()
+    let root_raw = match rg_get(input.clone(), "root") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+    let root = rg_resolve_path(root_raw, cwd)
+    let program_raw = match rg_get(input.clone(), "program") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+    let program = rg_program_path(program_raw)?
+    let cfg_path = rg_join(root.clone(), "bloodtest.regression.json")
+    let config_read: Result<RgJ, RgFileError> = try { .Ok(rg_read_json(cfg_path)?) } catch { e => .Err(e) }
+    let config = match config_read {
+        .Ok(v) => v,
+        .Err(e) => match e {
+            RgFileError.Missing => RgJ.Obj { entries: [] },
+            RgFileError.Invalid => fail Fault.new("Invalid JSON in bloodtest.regression.json"),
+            RgFileError.Io { message } => fail Fault.new(message),
+        },
+    }
+    let git_dir = rg_git_directory(root.clone())?
+    let dir = rg_join(git_dir, "bloodtest")
+    let cache_key = rg_sha256_text(rg_json_quote(program.clone()))
+    let cache = rg_join(dir.clone(), "${cache_key}.json")
+    let exclude = rg_input_exclusions(input.clone(), root.clone())
+    RgContext { input, config, root, program, dir, cache, exclude, regression_false: rg_regression_false(input.clone()) }
+}
+
+fn rg_signature(input: RgJ, config: RgJ, program: str, bound: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let data = try { std.sys.Fs.read(program.clone())? } catch {
+        std.sys.IoError { kind, .. } => fail Fault.new("ENOENT: no such file or directory, open '${program}'"),
+    }
+    let program_hash = rg_sha256_bytes(data)
+    let keys = ["REGRESSION_KEY", "HEADERS", "SEED", "SCREEN", "READY",
+        "VISION", "VISION_MODEL", "VISUAL_PLANS", "VISUAL_PLAN_MODE", "VISUAL_PLAN_ID"]
+    let env_items: Vec<RgJ> = []
+    for i in 0..keys.len() {
+        match rg_env("BLOODTEST_${keys[i]}") {
+            .Some(v) => env_items.push(RgJ.Str { value: v }),
+            .None => env_items.push(RgJ.Null),
+        }
+    }
+    if !bound {
+        let more = ["REQUIREMENT_ID", "REQUIREMENT"]
+        for i in 0..more.len() {
+            match rg_env("BLOODTEST_${more[i]}") {
+                .Some(v) => env_items.push(RgJ.Str { value: v }),
+                .None => env_items.push(RgJ.Null),
+            }
+        }
+    }
+    let tests_j = match rg_get(input.clone(), "tests") { .Some(v) => v, .None => RgJ.Null }
+    let target_j = match rg_get(input, "target") { .Some(v) => v, .None => RgJ.Null }
+    rg_digest_j(RgJ.Arr { items: [RgJ.Num { text: "2".clone() }, tests_j, target_j, config.clone(), RgJ.Str { value: program_hash }, RgJ.Arr { items: env_items }] })
+}
+
+fn rg_cases_len(cases_j: RgJ) -> u64 {
+    match cases_j { .Arr { items } => items.len(), _ => 0 }
+}
+
+fn rg_object_str(v: RgJ, key: str) -> Option<str> {
+    match rg_get(v, key) { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+}
+
+fn rg_pairs_obj(pairs: Vec<(str, str)>) -> RgJ {
+    let entries: Vec<(str, RgJ)> = []
+    for i in 0..pairs.len() {
+        entries.push((pairs[i].0.clone(), RgJ.Str { value: pairs[i].1.clone() }))
+    }
+    RgJ.Obj { entries }
+}
+
+fn rg_selected_json(row: RgSelectedRow) -> RgJ {
+    RgJ.Obj { entries: [
+        ("index", RgJ.Num { text: "${row.index}" }),
+        ("title", RgJ.Str { value: row.title.clone() }),
+        ("reason", RgJ.Str { value: row.reason.clone() }),
+    ] }
+}
+
+fn rg_selection_text(base: str, selection: RgSelectResult, changes: Vec<RgChange>) -> str {
+    let selected_j: Vec<RgJ> = []
+    for i in 0..selection.selected.len() { selected_j.push(rg_selected_json(selection.selected[i].clone())) }
+    let omitted_j: Vec<RgJ> = []
+    for i in 0..selection.omitted.len() { omitted_j.push(rg_selected_json(selection.omitted[i].clone())) }
+    let changes_j: Vec<RgJ> = []
+    for i in 0..changes.len() {
+        let c = changes[i].clone()
+        changes_j.push(RgJ.Obj { entries: [
+            ("id", RgJ.Str { value: c.id.clone() }),
+            ("reason", RgJ.Str { value: c.reason.clone() }),
+            ("tests", rg_str_array(c.tests.clone())),
+        ] })
+    }
+    let obj = RgJ.Obj { entries: [
+        ("base", RgJ.Str { value: base.clone() }),
+        ("mode", RgJ.Str { value: selection.mode.clone() }),
+        ("changed", rg_str_array(selection.changed.clone())),
+        ("ignored", rg_str_array(selection.ignored.clone())),
+        ("selected", RgJ.Arr { items: selected_j }),
+        ("omitted", RgJ.Arr { items: omitted_j }),
+        ("changedRequirements", RgJ.Arr { items: changes_j }),
+    ] }
+    rg_j_json(obj)
+}
+
+fn rg_op_plan(folder: str) -> RgOut needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fault } {
+    let ctx = rg_context(folder.clone())?
+    let input = ctx.input.clone()
+    let tests_j = match rg_get(input.clone(), "tests") { .Some(v) => v, .None => RgJ.Arr { items: [] } }
+    let tests_len = match tests_j.clone() { .Arr { items } => items.len(), _ => 0 }
+    let test_titles = rg_test_titles(tests_j.clone())
+    let grep = rg_str_field(input.clone(), "grep")
+    let shard = rg_str_field(input.clone(), "shard")
+    let since_null = rg_since_is_null(input.clone())
+    let since_str: Option<str> = match rg_get(input.clone(), "since") { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+    let cases_j = match rg_get(input.clone(), "cases") { .Some(v) => v, .None => RgJ.Arr { items: [] } }
+    let regression = rg_regression_truthy(input.clone())
+    let inv_rows = rg_inventory(rg_req_path(input.clone(), "requirements"), Option<Vec<str>>.Some(test_titles.clone()))?
+    let bind = rg_bind_runtime(inv_rows, since_null, regression)
+    let rows = bind.rows.clone()
+    if rg_req_path(input.clone(), "requirements") is .Some(_) {
+        rg_write_text(rg_join(folder.clone(), "criteria.json"), rg_rows_text(rows.clone()))?
+    }
+    let active = if regression { rg_revisions(rows.clone())? } else { RgJ.Obj { entries: [] } }
+    let changed: Vec<str> = []
+    let full = "".clone()
+    let learned_j = RgJ.Arr { items: [] }
+    let prior: Vec<RgRow> = []
+    let prior_active = RgJ.Obj { entries: [] }
+    let regression_false = ctx.regression_false
+    let baseline_key = "".clone()
+    if regression_false {
+        full = "coverage run".clone()
+    } else if !since_null {
+        let reference = match since_str { .Some(v) => v, .None => "".clone() }
+        changed = rg_changed_since(ctx.root.clone(), reference, ctx.exclude.clone())?
+        let base_path = rg_req_path(input.clone(), "requirementsBase")
+        prior = rg_inventory(base_path, Option<Vec<str>>.None)?
+    } else {
+        let previous_opt = rg_read_state(ctx.cache.clone())?
+        let files_pairs = rg_snapshot(ctx.root.clone(), ctx.exclude.clone())?
+        let files_obj = rg_pairs_obj(files_pairs.clone())
+        baseline_key = rg_signature(input.clone(), ctx.config.clone(), ctx.program.clone(), bind.bound)?
+        let has_previous = match previous_opt.clone() { .Some(_) => true, .None => false }
+        let previous_j = match previous_opt { .Some(v) => v, .None => RgJ.Null }
+        if !has_previous {
+            full = "no valid baseline".clone()
+        } else {
+            prior = rg_rows_from_json(match rg_get(previous_j.clone(), "requirements") { .Some(v) => v, .None => RgJ.Null })
+            prior_active = match rg_get(previous_j.clone(), "active") { .Some(v) => v, .None => RgJ.Obj { entries: [] } }
+            let prev_files_j = match rg_get(previous_j.clone(), "files") { .Some(v) => v, .None => RgJ.Obj { entries: [] } }
+            let names: Vec<str> = []
+            for i in 0..files_pairs.len() {
+                let name = files_pairs[i].0.clone()
+                if !names.contains(name.clone()) { names.push(name) }
+            }
+            let prev_entries = rg_entries(prev_files_j.clone())
+            for i in 0..prev_entries.len() {
+                let name = prev_entries[i].0.clone()
+                if !names.contains(name.clone()) { names.push(name) }
+            }
+            let changed_raw: Vec<str> = []
+            for i in 0..names.len() {
+                let name = names[i].clone()
+                let cur_opt = rg_object_str(files_obj.clone(), name.clone())
+                let prev_opt = rg_object_str(prev_files_j.clone(), name.clone())
+                let same = match (cur_opt, prev_opt) {
+                    (.Some(a), .Some(b)) => a == b,
+                    _ => false,
+                }
+                if !same { changed_raw.push(name) }
+            }
+            changed = rg_sort_strings(changed_raw)
+            let key_same = match rg_get(previous_j.clone(), "key") { .Some(.Str { value }) => value == baseline_key, _ => false }
+            let prev_learned_items = match rg_get(previous_j.clone(), "learned") { .Some(.Arr { items }) => items.clone(), _ => [] }
+            if !key_same || prev_learned_items.len() != tests_len {
+                full = "suite, target or configuration changed".clone()
+            } else {
+                learned_j = RgJ.Arr { items: prev_learned_items }
+            }
+        }
+        if grep.is_empty() && shard.is_empty() && rg_cases_len(cases_j.clone()) == 0 {
+            let prior_value = match rg_get(previous_j.clone(), "id") {
+                .Some(.Str { value }) => RgJ.Str { value: value.clone() },
+                _ => RgJ.Null,
+            }
+            let pending = RgJ.Obj { entries: [
+                ("key", RgJ.Str { value: baseline_key.clone() }),
+                ("files", files_obj.clone()),
+                ("learned", learned_j.clone()),
+                ("requirements", rg_rows_json(rows.clone())),
+                ("active", active.clone()),
+                ("prior", prior_value),
+            ] }
+            rg_write_text(rg_join(folder.clone(), "pending.json"), rg_j_json(pending))?
+        }
+    }
+    let impact = rg_impacts(rows.clone(), prior, active.clone(), prior_active, since_null, test_titles.clone())
+    let full_now = if !full.is_empty() { full.clone() } else { impact.full.clone() }
+    let selection = rg_select(tests_j.clone(), ctx.config.clone(), learned_j.clone(), changed.clone(), full_now, impact.by_title.clone(), grep.clone(), shard.clone(), cases_j.clone())?
+    let picked_indices: Vec<u64> = []
+    for i in 0..selection.selected.len() { picked_indices.push(selection.selected[i].index) }
+    let test_items = match tests_j { .Arr { items } => items.clone(), _ => [] }
+    let workers_j: Vec<RgJ> = []
+    for i in 0..test_items.len() {
+        let t = test_items[i].clone()
+        let title_v = match rg_get(t.clone(), "title") { .Some(v) => v, .None => RgJ.Null }
+        let skipped_v = match rg_get(t, "skipped") { .Some(v) => v, .None => RgJ.Null }
+        workers_j.push(RgJ.Obj { entries: [
+            ("title", title_v),
+            ("skipped", skipped_v),
+            ("picked", RgJ.Bool { value: picked_indices.contains(i) }),
+        ] })
+    }
+    rg_write_text(rg_join(folder.clone(), "workers.json"), rg_j_json(RgJ.Arr { items: workers_j }))?
+    if regression_false {
+        return RgOut { out: "{}".clone(), err: "".clone() }
+    }
+    let err = "Regression — ${picked_indices.len()} of ${tests_len} selected, ${changed.len()} changed paths, ${impact.changes.len()} changed requirements".clone()
+    let upto = std.num.min(10, selection.selected.len())
+    for i in 0..upto {
+        let row = selection.selected[i].clone()
+        err.push("\n  ${rg_json_quote(row.title)} — ${rg_json_quote(row.reason)}")
+    }
+    let base = if since_null { "local".clone() } else {
+        match since_str { .Some(v) => v, .None => "local".clone() }
+    }
+    let out = rg_selection_text(base, selection, impact.changes.clone())
+    RgOut { out, err }
+}
+
+fn rg_truthy_field(v: RgJ, key: str) -> bool {
+    match rg_get(v, key) { .Some(x) => rg_truthy(x), .None => false }
+}
+
+fn rg_op_save(folder: str) -> RgOut needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } fails { Fault } {
+    let ctx = rg_context(folder.clone())?
+    let input = ctx.input.clone()
+    let pending = rg_load_json(rg_join(folder.clone(), "pending.json"))?
+    let tests_j = match rg_get(input.clone(), "tests") { .Some(v) => v, .None => RgJ.Arr { items: [] } }
+    let cfg = rg_settings(ctx.config.clone(), tests_j.clone())?
+    let test_titles = rg_test_titles(tests_j.clone())
+    let inv_rows = rg_inventory(rg_req_path(input.clone(), "requirements"), Option<Vec<str>>.Some(test_titles.clone()))?
+    let bind = rg_bind_runtime(inv_rows, rg_since_is_null(input.clone()), rg_regression_truthy(input.clone()))
+    let rows = bind.rows.clone()
+    let files_pairs = rg_snapshot(ctx.root.clone(), ctx.exclude.clone())?
+    let files_obj = rg_pairs_obj(files_pairs.clone())
+    let key = rg_signature(input.clone(), ctx.config.clone(), ctx.program.clone(), bind.bound)?
+    let active = rg_revisions(rows.clone())?
+    let pending_active = match rg_get(pending.clone(), "active") { .Some(v) => v, .None => RgJ.Obj { entries: [] } }
+    let plan_moved = false
+    let pa_entries = rg_entries(pending_active)
+    for i in 0..pa_entries.len() {
+        let id = pa_entries[i].0.clone()
+        let before = pa_entries[i].1.clone()
+        if rg_truthy(before.clone()) {
+            let same = match rg_get(active.clone(), id.clone()) {
+                .Some(now) => rg_scalar_equal(now, before.clone()),
+                .None => false,
+            }
+            if !same { plan_moved = true }
+        }
+    }
+    let key_same = match rg_get(pending.clone(), "key") { .Some(.Str { value }) => value == key, _ => false }
+    let files_same = rg_digest_j(files_obj.clone()) == rg_digest_j(match rg_get(pending.clone(), "files") { .Some(v) => v, .None => RgJ.Null })
+    let req_same = rg_digest_j(rg_rows_json(rows.clone())) == rg_digest_j(match rg_get(pending.clone(), "requirements") { .Some(v) => v, .None => RgJ.Null })
+    if !key_same || !files_same || plan_moved || !req_same {
+        return RgOut { out: "".clone(), err: "Regression baseline unchanged because inputs changed during execution." }
+    }
+    let workers = rg_load_json(rg_join(folder.clone(), "workers.json"))?
+    let worker_items = match workers { .Arr { items } => items.clone(), _ => [] }
+    let target = match rg_get(input.clone(), "target") { .Some(.Arr { items }) => items.clone(), _ => [] }
+    let passes: Vec<str> = []
+    let compare_truthy = if target.len() > 3 { rg_truthy(target[3].clone()) } else { false }
+    let confirm_truthy = if target.len() > 2 { rg_truthy(target[2].clone()) } else { false }
+    if compare_truthy { passes.push("first".clone()); passes.push("compared".clone()) }
+    else if confirm_truthy { passes.push("first".clone()); passes.push("second".clone()) }
+    else { passes.push("first".clone()) }
+    let pending_learned = match rg_get(pending.clone(), "learned") { .Some(.Arr { items }) => items.clone(), _ => [] }
+    let learned_items: Vec<RgJ> = []
+    for i in 0..worker_items.len() {
+        let worker = worker_items[i].clone()
+        let deps: Vec<str> = []
+        if i < pending_learned.len() {
+            match pending_learned[i].clone() {
+                .Arr { items } => {
+                    for k in 0..items.len() {
+                        match items[k].clone() {
+                            .Str { value } => if !deps.contains(value.clone()) { deps.push(value.clone()) },
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let picked = rg_truthy_field(worker.clone(), "picked")
+        let skipped = rg_truthy_field(worker.clone(), "skipped")
+        if picked && !skipped {
+            for pi in 0..passes.len() {
+                let pass = passes[pi].clone()
+                let res_path = "${folder}/${pass}/${i}/resources.json"
+                let loaded: Result<RgJ, RgFileError> = try { .Ok(rg_read_json(res_path.clone())?) } catch { e => .Err(e) }
+                match loaded {
+                    .Err(RgFileError.Missing) => continue,
+                    .Err(e) => fail Fault.new(rg_file_error_text(e, res_path)),
+                    .Ok(resources) => {
+                        let gained = rg_learn_from(resources, cfg.clone(), files_obj.clone())
+                        for k in 0..gained.len() {
+                            let path = gained[k].clone()
+                            if !deps.contains(path.clone()) { deps.push(path) }
+                        }
+                    }
+                }
+            }
+        }
+        let sorted = rg_sort_strings(deps.clone())
+        let arr_j: Vec<RgJ> = []
+        for k in 0..sorted.len() { arr_j.push(RgJ.Str { value: sorted[k].clone() }) }
+        learned_items.push(RgJ.Arr { items: arr_j })
+    }
+    let current_opt = rg_read_state(ctx.cache.clone())?
+    let current_id_opt: Option<str> = match current_opt.clone() {
+        .Some(cur) => match rg_get(cur, "id") { .Some(.Str { value }) => .Some(value.clone()), _ => .None },
+        .None => .None,
+    }
+    let prior_opt: Option<str> = match rg_get(pending.clone(), "prior") { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+    let id_matches = match (current_id_opt, prior_opt) {
+        (.None, .None) => true,
+        (.Some(a), .Some(b)) => a == b,
+        _ => false,
+    }
+    if !id_matches {
+        return RgOut { out: "".clone(), err: "Regression baseline unchanged because another run completed." }
+    }
+    let learned_j = RgJ.Arr { items: learned_items.clone() }
+    let has_current = match current_opt.clone() { .Some(_) => true, .None => false }
+    if has_current {
+        let cur = match current_opt { .Some(v) => v, .None => RgJ.Null }
+        let same_key = match rg_get(cur.clone(), "key") { .Some(.Str { value }) => value == key, _ => false }
+        let same_req = rg_digest_j(rg_rows_json(rows.clone())) == rg_digest_j(match rg_get(cur.clone(), "requirements") { .Some(v) => v, .None => RgJ.Null })
+        let same_active = rg_digest_j(active.clone()) == rg_digest_j(match rg_get(cur.clone(), "active") { .Some(v) => v, .None => RgJ.Null })
+        let same_files = rg_digest_j(files_obj.clone()) == rg_digest_j(match rg_get(cur.clone(), "files") { .Some(v) => v, .None => RgJ.Null })
+        let same_learned = rg_digest_j(learned_j.clone()) == rg_digest_j(match rg_get(cur, "learned") { .Some(v) => v, .None => RgJ.Null })
+        if same_key && same_req && same_active && same_files && same_learned {
+            return RgOut { out: "".clone(), err: "".clone() }
+        }
+    }
+    let state = RgJ.Obj { entries: [
+        ("version", RgJ.Num { text: "2".clone() }),
+        ("id", RgJ.Str { value: rg_uuid_v4() }),
+        ("key", RgJ.Str { value: key.clone() }),
+        ("files", files_obj.clone()),
+        ("learned", learned_j.clone()),
+        ("requirements", rg_rows_json(rows.clone())),
+        ("active", active.clone()),
+    ] }
+    let checksum = rg_digest_j(state.clone())
+    let saved = RgJ.Obj { entries: [("state", state.clone()), ("checksum", RgJ.Str { value: checksum })] }
+    let state_id = match rg_get(state, "id") { .Some(.Str { value }) => value.clone(), _ => "".clone() }
+    let temp = "${ctx.cache}.${state_id}"
+    try { std.sys.Fs.make_dir_all(ctx.dir.clone())? } catch { _ => fail Fault.new("Cannot create regression baseline directory") }
+    let wrote: Result<(), Fault> = try { rg_write_text(temp.clone(), rg_j_json(saved))?; .Ok(()) } catch { f => .Err(f) }
+    match wrote {
+        .Err(f) => { rg_remove_quiet(temp.clone()); fail f }
+        .Ok(_) => {}
+    }
+    let renamed: Result<(), std.sys.IoError> = try { std.sys.Fs.rename(temp.clone(), ctx.cache.clone())?; .Ok(()) } catch { e => .Err(e) }
+    rg_remove_quiet(temp.clone())
+    match renamed {
+        .Ok(_) => {}
+        .Err(_) => fail Fault.new("Cannot replace regression baseline"),
+    }
+    RgOut { out: "".clone(), err: "".clone() }
+}
+
+fn rg_summary_num(summary: RgJ, key: str) -> u64 {
+    match rg_get(summary, key) {
+        .Some(v) => match rg_num_text(v) { .Some(t) => std.text.parse_u64(t) ?? 0, .None => 0 },
+        .None => 0,
+    }
+}
+
+fn rg_op_coverage(folder: str) -> RgOut needs { std.sys.Fs } fails { Fault } {
+    let rows = rg_load_json(rg_join(folder.clone(), "criteria.json"))?
+    let report = rg_load_json(rg_join(folder, "results.json"))?
+    let result = rg_coverage(rows, report)
+    let summary = match rg_get(result.clone(), "summary") { .Some(v) => v, .None => RgJ.Obj { entries: [] } }
+    let verified_n = rg_summary_num(summary.clone(), "verified")
+    let total_n = rg_summary_num(summary.clone(), "total")
+    let partial_n = rg_summary_num(summary.clone(), "partial")
+    let failed_n = rg_summary_num(summary.clone(), "failed")
+    let inconclusive_n = rg_summary_num(summary.clone(), "inconclusive")
+    let untested_n = rg_summary_num(summary, "untested")
+    let err = "Requirements — ${verified_n} of ${total_n} verified, ${partial_n} partial, ${failed_n} failed, ${inconclusive_n} inconclusive, ${untested_n} untested".clone()
+    RgOut { out: rg_j_json(result), err }
+}
+
+fn regression_native(folder: str, operation: str) -> RgOut needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } fails { Fault } {
+    match operation {
+        "plan" => rg_op_plan(folder)?,
+        "save" => rg_op_save(folder)?,
+        "coverage" => rg_op_coverage(folder)?,
+        _ => fail Fault.new("Unknown regression operation"),
+    }
+}

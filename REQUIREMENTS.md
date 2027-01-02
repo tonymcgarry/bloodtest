@@ -18,7 +18,7 @@ blood build suites.requirements.main --dev -o check-shop
   --requirements test/requirements.json --require-coverage --report report.json
 ```
 
-Coverage alone works outside Git. Keep the `tools/` directory together. When running elsewhere, set `BLOODTEST_REGRESSION_HELPER` to the absolute path of [regression.mjs](tools/regression.mjs).
+Coverage alone works outside Git and is built into the compiled suite. No Node.js runtime or helper-directory configuration is needed.
 
 ## Connect an assertion to a rule
 
