@@ -1,0 +1,61 @@
+name: Bug report
+description: Report a bug in bloodtest
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please redact credentials, tokens, personal data, and sensitive screenshots before attaching reports or logs.
+  - type: input
+    id: bloodtest_version
+    attributes:
+      label: bloodtest version
+      description: Output of `bloodtest version`
+      placeholder: "0.2.0"
+    validations:
+      required: true
+  - type: input
+    id: blood_version
+    attributes:
+      label: Blood version
+      description: Blood toolchain version reported by `bloodtest doctor`
+      placeholder: "0.0.28"
+    validations:
+      required: true
+  - type: input
+    id: os_arch
+    attributes:
+      label: OS and architecture
+      placeholder: "macOS 15 arm64 / Ubuntu 24.04 x86-64"
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and version
+      placeholder: "Chromium 131 / Chrome 131 / Blood Browser 0.1.6"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Command run and a minimal `.blood` suite that reproduces the problem.
+      render: blood
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Actual and expected behavior
+      description: Paste relevant output or error messages (with secrets redacted).
+    validations:
+      required: true
+  - type: checkboxes
+    id: redacted
+    attributes:
+      label: Privacy check
+      options:
+        - label: I have redacted credentials, tokens, and personal data from logs and screenshots.
+          required: true

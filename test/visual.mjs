@@ -123,7 +123,6 @@ try {
   const env = { ...process.env, BLOODTEST_VISUAL_PLANS: join(scratch, 'plans'), BLOODTEST_VISUAL_PLAN_MODE: 'reuse', BLOODTEST_HEADERS: '{}', BLOODTEST_SECRETS: '[]',
     BLOODTEST_REQUIREMENT_ID: 'DEMO-PAYEE-01', BLOODTEST_SCREEN: '/', BLOODTEST_READY: 'main',
     BLOODTEST_REQUIREMENT: 'After adding a payee, the customer can see that the save succeeded, identify the new payee as Northwind Bakery, and find a way back to Payees.' };
-  delete env.BLOODTEST_VISION_HELPER;
   delete env.BLOODTEST_VISUAL_PLAN_ID;
   writeFileSync(manifest, JSON.stringify({ version: 1, requirements: [{
     id: env.BLOODTEST_REQUIREMENT_ID, intent: env.BLOODTEST_REQUIREMENT,

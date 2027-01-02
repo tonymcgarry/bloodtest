@@ -1,0 +1,242 @@
+/// Native unit tests for regression selection, learning, requirements inventory, impact analysis and coverage.
+namespace bloodtest
+
+fn rt_parse(s: str) -> RgJ {
+    match rg_j_parse(s) {
+        .Some(v) => v,
+        .None => RgJ.Null,
+    }
+}
+
+fn rt_tests() -> RgJ {
+    rt_parse("[{\"title\":\"save card\",\"paths\":[\"cards/\",\"app/session.js\"]},{\"title\":\"renew card\",\"paths\":[\"cards/renew.js\",\"app/session.js\"]},{\"title\":\"settings\",\"paths\":[\"preferences/\"]},{\"title\":\"unknown\",\"paths\":[]}]")
+}
+
+fn rt_indexes(rows: Vec<RgSelectedRow>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for row in rows { out.push(row.index) }
+    out
+}
+
+fn rt_keys(pairs: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in pairs { out.push(pair.0.clone()) }
+    out
+}
+
+fn rt_num_at(v: RgJ, key: str) -> u64 {
+    match rg_get(v, key) {
+        .Some(.Num { text }) => std.text.parse_u64(text) ?? 999999,
+        _ => 999999,
+    }
+}
+
+fn rt_req_rows_json() -> RgJ {
+    rt_parse("[{\"id\":\"BR1\",\"tests\":[\"payees\"],\"revision\":\"a\",\"intentSha256\":\"pinned\",\"criteria\":[{\"id\":\"read\",\"kind\":\"visual\"},{\"id\":\"stored\",\"kind\":\"assertion\"}]},{\"id\":\"BR2\",\"tests\":[\"stock\"],\"revision\":\"b\",\"criteria\":[{\"id\":\"total\",\"kind\":\"assertion\"}]}]")
+}
+
+fn rt_visual_step(sha: str = "pinned", verdict: str = "pass") -> str {
+    "{\"status\":\"passed\",\"visual\":{\"requirementId\":\"BR1\",\"planId\":\"v1\",\"intentSha256\":\"${sha}\",\"criteria\":[{\"verdict\":\"pass\"}],\"verdict\":\"${verdict}\"}}"
+}
+
+fn rt_stored_step(id: str = "BR1", criterion_id: str = "stored", status: str = "passed") -> str {
+    "{\"status\":\"${status}\",\"requirement\":{\"id\":\"${id}\",\"criterionId\":\"${criterion_id}\"}}"
+}
+
+fn rt_result(steps: Vec<str>, status: str = "passed") -> str {
+    "{\"status\":\"${status}\",\"steps\":[${std.text.join(steps, ",")}],\"retry\":0}"
+}
+
+fn rt_report(results: Vec<str>, extra_suite: str = "") -> RgJ {
+    let extra = if extra_suite.is_empty() { "" } else { ",${extra_suite}" }
+    rt_parse("{\"suites\":[{\"specs\":[{\"title\":\"payees\",\"index\":0,\"tests\":[{\"results\":[${std.text.join(results, ",")}]}]}]}${extra}]}")
+}
+
+fn rt_cov_outcome(attempts: Vec<str>) -> str {
+    let cov = rg_coverage(rt_req_rows_json(), rt_report(attempts))
+    let reqs = rg_arr(rg_get(cov, "requirements") ?? RgJ.Null)
+    if reqs.is_empty() { return "" }
+    rg_get_str(reqs[0], "status") ?? ""
+}
+
+fn rt_tmp_dir(prefix: str) -> str needs { std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    let rnd: Vec<u8> = std.sys.Random.bytes(8) ?? []
+    let hex = std.enc.hex_str(rnd)
+    let dir = "/tmp/${prefix}-${hex}"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+fn rt_clear(dir: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+test "nested dependencies, overlapping changes and an unclassified test" {
+    let empty_obj = rt_parse("{}")
+    let empty_arr = rt_parse("[]")
+    let r = rg_select(rt_tests(), empty_obj, empty_arr, ["cards/renew.js", "cards/add.js"], "", [], "", "", empty_arr)?
+    assert rt_indexes(r.selected) == [0u64, 1u64, 3u64]
+    assert r.omitted[0].title == "settings"
+    assert r.selected[2].reason.contains("unknown")
+    let r2 = rg_select(rt_tests(), empty_obj, empty_arr, ["cards/add.js"], "", [], "", "", empty_arr)?
+    assert rt_indexes(r2.selected) == [0u64, 3u64]
+    let r3 = rg_select(rt_tests(), empty_obj, empty_arr, [], "", [], "", "", empty_arr)?
+    assert rt_indexes(r3.selected).is_empty()
+}
+
+test "exact title mapping includes every declaration with that title" {
+    let duplicates = rt_parse("[{\"title\":\"save card\",\"paths\":[\"cards/\",\"app/session.js\"]},{\"title\":\"renew card\",\"paths\":[\"cards/renew.js\",\"app/session.js\"]},{\"title\":\"settings\",\"paths\":[\"preferences/\"]},{\"title\":\"unknown\",\"paths\":[]},{\"title\":\"settings\",\"paths\":[]}]")
+    let cfg = rt_parse("{\"tests\":{\"settings\":[\"password.js\"],\"unknown\":[\"misc/\"]}}")
+    let empty_arr = rt_parse("[]")
+    let result = rg_select(duplicates, cfg, empty_arr, ["password.js"], "", [], "", "", empty_arr)?
+    assert rt_indexes(result.selected) == [2u64, 4u64]
+}
+
+test "an unknown or shared dependency widens the entire selection" {
+    let cfg = rt_parse("{\"shared\":[\"app/session.js\"]}")
+    let empty_arr = rt_parse("[]")
+    for file in ["cards-other/renew.js", "new-module.js", "app/session.js"] {
+        let result = rg_select(rt_tests(), cfg, empty_arr, ["cards/add.js", file.clone()], "", [], "", "", empty_arr)?
+        assert result.mode == "full"
+        assert rt_indexes(result.selected) == [0u64, 1u64, 2u64, 3u64]
+        for row in result.selected {
+            assert row.reason.contains(file)
+        }
+    }
+}
+
+test "explicitly ignored files are still selected if a test depends on them" {
+    let cfg = rt_parse("{\"ignore\":[\"docs/\",\"preferences/\"],\"always\":[\"renew card\"]}")
+    let empty_arr = rt_parse("[]")
+    let result = rg_select(rt_tests(), cfg, empty_arr, ["docs/index.md"], "", [], "", "", empty_arr)?
+    assert result.ignored == ["docs/index.md"]
+    assert rt_indexes(result.selected) == [1u64]
+    let r2 = rg_select(rt_tests(), cfg, empty_arr, ["preferences/options.js"], "", [], "", "", empty_arr)?
+    assert rt_indexes(r2.selected) == [1u64, 2u64, 3u64]
+    let r3 = rg_select(rt_tests(), cfg, empty_arr, [], "", [], "", "", empty_arr)?
+    assert rt_indexes(r3.selected) == [1u64]
+}
+
+test "grep and sharding keep the original indexes and omit each test exactly once" {
+    let empty_obj = rt_parse("{}")
+    let empty_arr = rt_parse("[]")
+    let s1 = rg_select(rt_tests(), empty_obj, empty_arr, ["app/session.js"], "", [], "card", "1/2", empty_arr)?
+    let s2 = rg_select(rt_tests(), empty_obj, empty_arr, ["app/session.js"], "", [], "card", "2/2", empty_arr)?
+    assert rt_indexes(s1.selected) == [0u64]
+    assert rt_indexes(s2.selected) == [1u64]
+    assert rt_indexes(s2.omitted) == [0u64, 2u64, 3u64]
+}
+
+test "configuration typos fail instead of silently reducing coverage" {
+    let bad_configs = [
+        "{\"shares\":[]}",
+        "{\"tests\":{\"missing\":[\"a\"]}}",
+        "{\"always\":[\"stale\"]}",
+        "{\"shared\":[\"../a\"]}",
+        "{\"ignore\":[\"src/*\"]}",
+        "{\"routes\":{\"/?token\":[]}}",
+    ]
+    let empty_arr = rt_parse("[]")
+    for raw in bad_configs {
+        let failed = try {
+            let _ = rg_select(rt_tests(), rt_parse(raw), empty_arr, [], "", [], "", "", empty_arr)?
+            false
+        } catch {
+            Fault { .. } => true
+        }
+        assert failed
+    }
+}
+
+test "static resources and route dependencies augment each other without retaining request paths" {
+    let empty_arr = rt_parse("[]")
+    let cfg = rg_settings(rt_parse("{\"routes\":{\"/stock/\":[\"lib/inventory/\"]},\"staticRoot\":\"web/\"}"), empty_arr)?
+    let resources = rt_parse("[\"/\",\"/a%20b.css\",\"/stock/343\",\"/stock/627\",\"/not-in-repo\"]")
+    let files = rt_parse("{\"web/index.html\":\"1\",\"web/a b.css\":\"2\"}")
+    let deps = rg_learn_from(resources, cfg, files)
+    assert deps == ["lib/inventory/", "web/a b.css", "web/index.html"]
+    let learned_j = RgJ.Arr { items: [rt_parse("[]"), rt_parse("[]"), rt_parse("[]"), rg_str_array(deps)] }
+    let r = rg_select(rt_tests(), rt_parse("{}"), learned_j, ["lib/inventory/a"], "", [], "", "", empty_arr)?
+    assert rt_indexes(r.selected) == [3u64]
+}
+
+test "a passing body alone earns no coverage, only executed checks count" {
+    let rows = rt_req_rows_json()
+    let empty_cov = rg_coverage(rows, rt_report([rt_result([])]))
+    assert rt_num_at(rg_get(empty_cov, "summary") ?? RgJ.Null, "untested") == 2
+    let some = rg_coverage(rows, rt_report([rt_result([rt_visual_step()])]))
+    assert rt_num_at(rg_get(some, "summary") ?? RgJ.Null, "partial") == 1
+    let some_reqs = rg_arr(rg_get(some, "requirements") ?? RgJ.Null)
+    let some_crits = rg_arr(rg_get(some_reqs[0], "criteria") ?? RgJ.Null)
+    let some_ev = rg_arr(rg_get(some_crits[0], "evidence") ?? RgJ.Null)
+    assert rg_get_str(some_ev[0], "planId") == .Some("v1")
+    let verified = rg_coverage(rows, rt_report([rt_result([rt_visual_step(), rt_stored_step()])]))
+    assert rt_num_at(rg_get(verified, "summary") ?? RgJ.Null, "verified") == 1
+    assert rt_num_at(rg_get(verified, "summary") ?? RgJ.Null, "untested") == 1
+    assert rg_get_bool(verified, "complete") == .Some(false)
+}
+
+test "coverage reads every file in a folder suite" {
+    let total_step = rt_stored_step("BR2", "total")
+    let extra = "{\"specs\":[{\"title\":\"stock\",\"index\":1,\"tests\":[{\"results\":[${rt_result([total_step])}]}]}]}"
+    let cov = rg_coverage(rt_req_rows_json(), rt_report([rt_result([rt_visual_step(), rt_stored_step()])], extra))
+    assert rt_num_at(rg_get(cov, "summary") ?? RgJ.Null, "verified") == 2
+}
+
+test "conflicting, missing or unrelated evidence cannot verify a criterion" {
+    assert rt_cov_outcome([rt_result([rt_stored_step()], "skipped")]) == "untested"
+    assert rt_cov_outcome([rt_result([rt_stored_step("BR1", "stored", "failed")], "failed")]) == "failed"
+    assert rt_cov_outcome([rt_result([rt_stored_step(), rt_visual_step()], "failed"), rt_result([rt_stored_step(), rt_visual_step()])]) == "inconclusive"
+    assert rt_cov_outcome([rt_result([rt_visual_step("old"), rt_stored_step()])]) == "inconclusive"
+    assert rt_cov_outcome([rt_result([rt_visual_step("pinned", "inconclusive")], "failed")]) == "inconclusive"
+    assert rt_cov_outcome([rt_result([rt_stored_step("BR1", "read")])]) == "untested"
+    let unrelated = rg_coverage(rt_req_rows_json(), rt_report([rt_result([rt_stored_step("BR2", "total")])]))
+    assert rt_num_at(rg_get(unrelated, "summary") ?? RgJ.Null, "untested") == 2
+}
+
+test "revision changes, removed requirements and new visual plans select the right owners" {
+    let rows = rg_rows_from_json(rt_req_rows_json())
+    let titles: Vec<str> = ["payees", "stock"]
+    let empty_obj = rt_parse("{}")
+    assert rg_impacts_with(rows, rows, empty_obj, empty_obj, true, titles, []).by_title.is_empty()
+    assert rt_keys(rg_impacts_with([rows[0].clone()], rows, empty_obj, empty_obj, true, titles, []).by_title) == ["stock"]
+    assert rt_keys(rg_impacts_with(rows, rows, rt_parse("{\"BR1\":\"updated\"}"), empty_obj, true, titles, []).by_title) == ["payees"]
+    assert rg_impacts_with([], [], rt_parse("{\"DEMO\":\"approved\"}"), rt_parse("{\"DEMO\":\"approved\"}"), true, titles, []).full == ""
+    assert rg_impacts_with([], [], rt_parse("{\"DEMO\":\"approved\"}"), rt_parse("{\"DEMO\":\"old\"}"), true, titles, []).full.contains("visual plan changed")
+    let moved = RgRow { id: rows[1].id.clone(), tests: ["payees"], revision: "c", intent_sha: rows[1].intent_sha.clone(), criteria: rows[1].criteria.clone() }
+    let moved_keys = rg_sort_strings(rt_keys(rg_impacts_with([rows[0].clone(), moved], rows, empty_obj, empty_obj, true, titles, []).by_title))
+    assert moved_keys == ["payees", "stock"]
+    let unlinked = RgRow { id: "BR3", tests: [], revision: "c", intent_sha: "", criteria: [] }
+    assert rg_impacts_with([rows[0].clone(), rows[1].clone(), unlinked], rows, empty_obj, empty_obj, true, titles, []).full.contains("without linked tests")
+}
+
+test "reject duplicate IDs, stale test titles and missing criteria before starting workers" {
+    provide { bloodtest.Host } {
+        let dir = rt_tmp_dir("bloodtest-req")?
+        defer rt_clear(dir)
+        let file = "${dir}/inventory.json"
+        let titles: Option<Vec<str>> = .Some(["payees", "stock"])
+        let valid = "{\"id\":\"BR1\",\"intent\":\"business intent\",\"tests\":[\"payees\"],\"criteria\":[{\"id\":\"id\",\"text\":\"is visible\"}]}"
+        let bad_cases = [
+            "[]",
+            "[${valid},${valid}]",
+            "[{\"id\":\"BR1\",\"intent\":\"business intent\",\"tests\":[\"missing\"],\"criteria\":[{\"id\":\"id\",\"text\":\"is visible\"}]}]",
+            "[{\"id\":\"BR1\",\"intent\":\"business intent\",\"tests\":[\"payees\"],\"criteria\":[]}]",
+            "[{\"id\":\"BR1\",\"intent\":\"business intent\",\"tests\":[\"payees\"],\"criteria\":[{\"id\":\"id\",\"text\":\"is visible\"},{\"id\":\"id\",\"text\":\"is visible\"}]}]",
+        ]
+        for reqs in bad_cases {
+            std.sys.write_text(file, "{\"version\":1,\"requirements\":${reqs}}")?
+            let failed = try {
+                let _ = rg_inventory(.Some(file.clone()), titles)?
+                false
+            } catch {
+                Fault { message } => message.contains("Requirements")
+            }
+            assert failed
+        }
+        std.sys.write_text(file, "{\"version\":1,\"requirements\":[${valid}]}")?
+        let out = rg_rows_text(rg_inventory(.Some(file), titles)?)
+        assert !out.contains("business intent")
+        assert !out.contains("is visible")
+    }
+}

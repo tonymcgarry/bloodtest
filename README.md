@@ -89,7 +89,9 @@ The first run compiles for about ten seconds, the next for a second or two. The 
 | `bloodtest record FILE --at /login` | Do it in a browser, and have it written down as a test. Alt+click an element to expect its text |
 | `bloodtest pick [URL]` | Click an element and read the locator that finds it |
 | `bloodtest editor [FOLDER]` | Make the folder a workspace that Blood's language server understands |
-| `bloodtest init [FOLDER]`, `doctor`, `version` | |
+| `bloodtest init [FOLDER]`, `doctor`, `version` | Set up a folder, check the machine, or print the version |
+| `bloodtest mutation CONFIG --suite PROGRAM` | *Experimental:* measure which seeded defects a suite catches ([MUTATION.md](MUTATION.md)) |
+| `bloodtest visual-plans history\|show\|accept ID` | *Experimental:* inspect or accept visual checkpoint criteria ([VISUAL.md](VISUAL.md)) |
 
 A compile error names the file and the line, and says what to do about it in a test writer's words; for a Playwright or Cypress call written from habit, it says what bloodtest has instead. The working example is [`test/suite`](test/suite), and [`GUIDE.md`](bloodtest/GUIDE.md) is all a person or a coding agent needs to write tests: the calls, the language, and what to do when something does not compile.
 
@@ -166,6 +168,8 @@ Set `BLOODTEST_HEADERS` to a JSON object to send those headers with every reques
 
 ## Run affected tests
 
+*Experimental extension — see [COMPATIBILITY.md](COMPATIBILITY.md).*
+
 ```bash
 ./payees --browser /path/to/chromium --base-url http://localhost:3000 \
   --regression --regression-root ../my-app --report report.json
@@ -174,6 +178,8 @@ Set `BLOODTEST_HEADERS` to a JSON object to send those headers with every reques
 Run this once to learn which files each test uses. Repeat after editing the app. An unchanged workspace starts no test workers. Add `--since origin/main` to compare with a Git revision. The report lists both selected and omitted tests with reasons. See [regression mode](REGRESSION.md) for automatic resource tracking, explicit dependencies and fallback rules.
 
 ## Verify business requirements
+
+*Experimental extension — see [COMPATIBILITY.md](COMPATIBILITY.md).*
 
 - [Trace each requirement to executed checks](REQUIREMENTS.md) with `page.check_requirement` and select tests when a rule changes.
 - [Review and pin AI criteria](VISUAL.md) for a screenshot checkpoint. A changed plan needs approval before it can pass.
@@ -200,6 +206,8 @@ Run this once to learn which files each test uses. Repeat after editing the app.
 
 ## Go further
 
+*Experimental extension — see [COMPATIBILITY.md](COMPATIBILITY.md).*
+
 [`tour.blood`](suites/tour.blood) has a working test for most of these.
 
 - **Call at the same moment:** `page.at_once(40, "POST", "/seat", json)` releases up to 64 requests together, to find what goes wrong when everybody asks at once.
@@ -224,7 +232,7 @@ Run this once to learn which files each test uses. Repeat after editing the app.
 - **Compare how it looks:** `page.expect_looks_like("pictures/order.png", 0.1)` lets at most that percentage of points differ. Run once with `BLOODTEST_PICTURES=new` to make the pictures, and look at them before you keep them. Each browser and machine needs its own.
 - **Check accessibility:** `page.expect_accessible()` checks names, labels, language, contrast, headings and what the keyboard reaches, each with its WCAG criterion. Rules find only part of what keeps people out, so also try the page with a keyboard and a screen reader. `page.expect_layout_fits()` finds text that is cut off.
 
-Each test has its own cookies and storage. [`page.blood`](bloodtest/page.blood) documents every action, and [`selftest.blood`](suites/selftest.blood) shows most of them in use.
+Each test has its own cookies and storage. Page control, actions and expectations live in [page.blood](bloodtest/page.blood), [actions.blood](bloodtest/actions.blood) and [expectations.blood](bloodtest/expectations.blood); [selftest.blood](suites/selftest.blood) shows most of them in use.
 
 ## Keep suites fast
 
@@ -291,7 +299,7 @@ Chromium keeps its sandbox. Where it cannot have one, as in a container run as r
 
 ```bash
 ./install.sh --here      # builds bin/bloodtest in the checkout
-blood check && blood test
+blood check && blood test  # runs all unit, regression, Git, provider, visual-plan, and mutation unit tests natively in Blood!
 ```
 
 ```bash
@@ -304,10 +312,12 @@ These harnesses check this repository itself, so they need Node 20 or newer; run
 
 [CONTRIBUTING.md](CONTRIBUTING.md) covers setup, verification and pull requests. [RELEASING.md](RELEASING.md) says how a version is made.
 
-The [visual outcome tests](VISUAL.md) and [regression tests](REGRESSION.md) run offline by default.
+The [visual outcome](VISUAL.md), [regression](REGRESSION.md), and [mutation](MUTATION.md) harnesses run offline by default.
 
 ```bash
+node --test test/mutation-cli.mjs
 node test/visual.mjs /path/to/chromium
+node test/visual-plans-native.mjs /path/to/chromium
 node test/regression.mjs
 node test/regression-web.mjs /path/to/chromium
 node test/requirements.mjs /path/to/chromium

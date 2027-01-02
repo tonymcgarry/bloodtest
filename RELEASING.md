@@ -12,7 +12,7 @@ A release is a Git tag `vX.Y.Z`. [COMPATIBILITY.md](COMPATIBILITY.md) says which
    ```bash
    ./install.sh --here
    blood check && blood test
-   node --test test/*.test.mjs
+   node --test test/mutation-cli.mjs
    node test/selftest.mjs "$CHROME" && node test/structure.mjs "$CHROME" && node test/authoring.mjs "$CHROME"
    node test/regression.mjs && node test/regression-web.mjs "$CHROME" && node test/requirements.mjs "$CHROME" && node test/visual.mjs "$CHROME"
    node test/visual-plans-native.mjs "$CHROME"

@@ -1,0 +1,191 @@
+/// Page expectations and screenshots.
+namespace bloodtest
+
+/// Runs a check that waits, adding what was wanted to the fault when it does not come.
+fn Page.expect(mut p: Page, step: str, fields: str, want: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    p.observed = ""
+    let result: Result<(), Fault> = try { let _ = p.engine(fields, p.setup.expect_ms)?; .Ok(()) } catch {
+        f => {
+            let there = match f.actual { .Some(got) => ", got \"${got}\"", .None => "" }
+            p.observed = (f.actual ?? "").clone()
+            .Err(Fault { message: "${step}: ${f.message}${there}", expected: .Some(want.clone()), actual: f.actual, locator: f.locator })
+        }
+    }
+    let seen = p.observed.clone()
+    if seen != "(hidden)" { let _ = p.proved<()>(step, started, result, want, seen); return }
+    // What a password field should hold is as secret as what it does.
+    let covered: Result<(), Fault> = match result {
+        .Ok(_) => .Ok(())
+        .Err(f) => .Err(Fault { message: f.message.replace(want, seen), expected: .Some(seen.clone()), actual: .Some(seen.clone()) })
+    }
+    let _ = p.proved<()>(step.replace(want, seen), started, covered, seen, seen)
+}
+
+/// Waits until there is an element, visible or not.
+pub fn Page.expect_present(mut p: Page, at: Locator) needs { Access } {
+    p.expect("expect ${at} to be there", "\"op\":\"present\",\"at\":${at.steps_json()}", "there")
+}
+
+/// Waits until the text of the elements is `words`, one for each and in their order.
+pub fn Page.expect_texts(mut p: Page, at: Locator, words: Vec<str>) needs { Access } {
+    p.expect("expect the texts of ${at}", "\"op\":\"texts\",\"at\":${at.steps_json()},\"value\":${std.json.encode(words)}", std.text.join(words, " | "))
+}
+
+/// Waits until an element is visible.
+pub fn Page.expect_visible(mut p: Page, at: Locator) needs { Access } {
+    p.expect("expect ${at} to be visible", "\"op\":\"visible\",\"at\":${at.steps_json()}", "visible")
+}
+
+/// Waits until no element is visible, or there is none.
+pub fn Page.expect_hidden(mut p: Page, at: Locator) needs { Access } {
+    p.expect("expect ${at} to be hidden", "\"op\":\"hidden\",\"at\":${at.steps_json()}", "hidden")
+}
+
+/// Waits until there are exactly `n` elements.
+pub fn Page.expect_count(mut p: Page, at: Locator, n: u64) needs { Access } {
+    p.expect("expect ${n} of ${at}", "\"op\":\"expect_count\",\"at\":${at.steps_json()},\"n\":${n}", "${n}")
+}
+
+/// Waits until an element's text holds `words`, whatever their case and spacing.
+pub fn Page.expect_text(mut p: Page, at: Locator, words: str) needs { Access } { p.expect_read(at, "text", "", words, "part") }
+
+/// Waits until an element's whole text is `words`.
+pub fn Page.expect_exact_text(mut p: Page, at: Locator, words: str) needs { Access } { p.expect_read(at, "text", "", words, "exact") }
+
+/// Waits until the text a reader sees in an element is `words`, counting any space and line break as one space.
+pub fn Page.expect_shown_text(mut p: Page, at: Locator, words: str) needs { Access } { p.expect_read(at, "inner_text", "", words, "exact") }
+
+/// Waits until the text a reader sees in an element, line breaks included, matches a JavaScript regular expression.
+pub fn Page.expect_shown_match(mut p: Page, at: Locator, pattern: str) needs { Access } { p.expect_read(at, "inner_text", "", pattern, "regex") }
+
+/// Waits until an element's text matches a JavaScript regular expression.
+pub fn Page.expect_match(mut p: Page, at: Locator, pattern: str) needs { Access } { p.expect_read(at, "text", "", pattern, "regex") }
+
+/// Waits until a field holds exactly `value`.
+pub fn Page.expect_value(mut p: Page, at: Locator, value: str) needs { Access } { p.expect_read(at, "value", "", value, "exact") }
+
+/// Waits until an attribute is exactly `value`.
+pub fn Page.expect_attr(mut p: Page, at: Locator, name: str, value: str) needs { Access } { p.expect_read(at, "attr", name, value, "exact") }
+
+/// Checks that an element does not have an attribute at this moment.
+pub fn Page.expect_no_attr(mut p: Page, at: Locator, name: str) needs { Access } {
+    let has = p.js_on(at, "(el) => el.hasAttribute(${quoted(name)})") == "true"
+    p.held("expect ${at} to have no ${name}", if has { .Some(Fault.new("${at} has ${name}")) } else { .None }, "no ${name}", if has { "there" } else { "absent" })
+}
+
+/// Waits until an attribute matches a JavaScript regular expression.
+pub fn Page.expect_attr_match(mut p: Page, at: Locator, name: str, pattern: str) needs { Access } { p.expect_read(at, "attr", name, pattern, "regex") }
+
+/// Checks that an element's text as it is seen matches no part of a JavaScript regular expression at this moment.
+pub fn Page.expect_no_match(mut p: Page, at: Locator, pattern: str) needs { Access } {
+    let seen = p.shown_text(at)
+    let shows = p.work_out("String(new RegExp(pattern.replace('(?i)', ''), pattern.startsWith('(?i)') ? 'i' : '').test(seen))", [("pattern", quoted(pattern)), ("seen", quoted(seen))]) == "true"
+    p.held("expect ${at} not to show ${pattern}", if shows { .Some(Fault.new("${at} shows ${pattern}: \"${seen}\"")) } else { .None }, "not ${pattern}", seen)
+}
+
+/// Waits until an element is enabled, or disabled.
+pub fn Page.expect_enabled(mut p: Page, at: Locator, on: bool) needs { Access } { p.expect_read(at, "enabled", "", "${on}", "exact") }
+
+/// Waits until an element is checked, or not.
+pub fn Page.expect_checked(mut p: Page, at: Locator, on: bool) needs { Access } { p.expect_read(at, "checked", "", "${on}", "exact") }
+
+/// Waits until the page's address holds `part`.
+pub fn Page.expect_url(mut p: Page, part: str) needs { Access } {
+    p.expect("expect the address to hold ${part}", "\"op\":\"url\",\"value\":${quoted(part)},\"mode\":\"part\"", part)
+}
+
+/// Waits until the page's whole address matches a JavaScript regular expression, such as `/orders$` for that page and none below it.
+pub fn Page.expect_url_match(mut p: Page, pattern: str) needs { Access } {
+    p.expect("expect the address to match ${pattern}", "\"op\":\"url\",\"value\":${quoted(pattern)},\"mode\":\"regex\"", pattern)
+}
+
+fn Page.expect_read(mut p: Page, at: Locator, what: str, key: str, want: str, how: str) needs { Access } {
+    let name = if key.is_empty() { what.clone() } else { key.clone() }
+    p.expect("expect the ${name} of ${at} to be ${want}", "\"op\":\"expect\",\"at\":${at.steps_json()},\"what\":\"${what}\",\"key\":${quoted(key)},\"value\":${quoted(want)},\"mode\":\"${how}\"", want)
+}
+
+/// The errors the page's own scripts have thrown and not caught.
+pub fn Page.errors(mut p: Page) -> Vec<str> needs { Access } {
+    // A round trip first, so errors already on their way are in.
+    if p.ok() && !p.session.is_empty() { let _ = p.js("0") }
+    p.page_errors.clone()
+}
+
+/// Fails the test if the page's own scripts threw an error.
+pub fn Page.expect_no_errors(mut p: Page) needs { Access } {
+    let errors = p.errors()
+    let all = std.text.join(errors, "; ")
+    p.held("expect no errors", if errors.len() > 0 { .Some(Fault.new("the page threw: ${all}")) } else { .None }, "no errors", all)
+}
+
+/// Writes a PNG of the window to `path`.
+pub fn Page.screenshot(mut p: Page, path: str) needs { Access } {
+    if !p.ok() { return }
+    let started = std.perf.now_ns()
+    let result: Result<(), Fault> = try { p.capture(path, "\"format\":\"png\"")?; .Ok(()) } catch { f => .Err(f) }
+    let _ = p.settle<()>("screenshot ${path}", started, result)
+}
+
+/// Takes a picture with whatever holds a secret covered. The cover is on before the browser is asked for the
+/// picture and comes off once it has it, as the browser paints in its own time. One that is on its way to the next page is taken once it is there.
+fn Page.capture(mut p: Page, path: str, format: str) needs { Access } fails { Fault } {
+    let data = p.picture_of(format)?
+    save_picture(path, data)?
+}
+
+/// A picture of the page in base64.
+fn Page.picture_of(mut p: Page, format: str) -> str needs { Access } fails { Fault } {
+    // A picture is of the window, whichever frame the test is in.
+    let frames = std.mem.take(mut p.frames)
+    let taken: Result<str, Fault> = try { .Ok(p.window_picture(format)?) } catch { f => .Err(f) }
+    p.frames = frames
+    match taken { .Ok(data) => data, .Err(f) => fail f.clone() }
+}
+
+fn Page.window_picture(mut p: Page, format: str) -> str needs { Access } fails { Fault } {
+    let last = Fault.new(MOVED_ON)
+    for _i in 0..5 {
+        let shown = p.documents
+        let taken: Result<str, Fault> = try {
+            let covered = p.evaluate("(${ENGINE},__bloodtest.cover(${std.json.encode(p.setup.secrets)}))", 15_000)?
+            if (std.text.parse_u64(covered) ?? 0) == 0 && covered != "0" { fail Fault.new("the page did not confirm screenshot masking") }
+            let picture: Result<str, Fault> = try {
+                if shown != p.documents { fail Fault.new(MOVED_ON) }
+                let shot = p.link.post(p.session, "Page.captureScreenshot", "{${format}}")?
+                .Ok(p.answer_from(shot, "Page.captureScreenshot", 15_000, .Some(shown))?)
+            } catch { f => .Err(f) }
+            if covered != "0" && shown == p.documents { let _ = p.evaluate("__bloodtest.uncover()", 15_000)? }
+            if shown != p.documents { fail Fault.new(MOVED_ON) }
+            picture
+        } catch { f => .Err(f) }
+        match taken {
+            .Ok(answer) => return json_text(answer, "data") ?? ""
+            .Err(fault) => {
+                if fault.message != MOVED_ON && !gone(fault.message) { fail fault }
+                last = fault
+                let _ = p.engine("\"op\":\"ready\"", 5_000)?
+            }
+        }
+    }
+    fail last
+}
+
+fn save_picture(path: str, data: str) needs { Access } fails { Fault } {
+    folders_for(path)
+    try {
+        std.sys.Fs.write(path, std.enc.base64_decode_vec(std.bytes.of_str(data), std.enc.Base64.Standard)?)?
+    } catch {
+        std.Malformed { .. } => fail Fault.new("the browser sent a screenshot that is not base64")
+        std.sys.IoError { path: at, .. } => fail Fault.new("the screenshot could not be written to ${at}")
+    }
+}
+
+/// The value of an answer as plain text: a JSON string's own text, `null` as nothing.
+fn plain(raw: Option<str>) -> str {
+    match raw {
+        .None => ""
+        .Some(v) => { if v == "null" { "" } else { json_plain(v) } }
+    }
+}

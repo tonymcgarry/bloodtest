@@ -13,7 +13,7 @@ Keep changes focused, and include a test that demonstrates a behavioral fix. Use
 Run the relevant integration harness for changes that cross the process or browser boundary:
 
 ```sh
-node --test test/*.test.mjs
+node --test test/mutation-cli.mjs
 node test/selftest.mjs /path/to/chromium
 node test/structure.mjs /path/to/chromium
 node test/authoring.mjs /path/to/chromium

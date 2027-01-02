@@ -1,0 +1,49 @@
+name: Feature request
+description: Suggest a change or new capability for bloodtest
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: input
+    id: bloodtest_version
+    attributes:
+      label: bloodtest version
+      description: Output of `bloodtest version` (if applicable)
+      placeholder: "0.2.0"
+    validations:
+      required: false
+  - type: input
+    id: blood_version
+    attributes:
+      label: Blood version
+      description: Blood toolchain version (if applicable)
+      placeholder: "0.0.28"
+    validations:
+      required: false
+  - type: input
+    id: os_arch
+    attributes:
+      label: OS and architecture
+      placeholder: "macOS 15 arm64 / Ubuntu 24.04 x86-64"
+    validations:
+      required: false
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Problem and use case
+      description: Describe what you are testing and what is hard or missing today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposed_solution
+    attributes:
+      label: Proposed solution
+      description: Describe the API, CLI flag, or behavior you want (and an example test snippet if helpful).
+    validations:
+      required: false
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional context
+      description: Links, alternatives considered, or related Blood compiler constraints.
+    validations:
+      required: false

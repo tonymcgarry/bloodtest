@@ -1,5 +1,5 @@
 /// The mutation campaign's own parts: changing one literal, reading a run's evidence, and scoring it.
-/// The campaign as a whole, against a suite program, is covered by test/mutation-native.test.mjs.
+/// The campaign as a whole, against a suite program, is covered by test/mutation-cli.mjs.
 namespace bloodtest
 
 fn mutt_binary() -> Vec<u8> {

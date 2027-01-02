@@ -48,8 +48,8 @@ jobs:
       - run: bloodtest doctor
       - name: Check and unit tests
         run: blood check && blood test
-      - name: Helper parity and integration unit tests
-        run: node --test test/*.test.mjs
+      - name: Mutation CLI integration tests
+        run: node --test test/mutation-cli.mjs
       - name: Suites against a browser
         run: |
           node test/selftest.mjs "$CHROME"

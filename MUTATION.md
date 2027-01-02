@@ -4,7 +4,7 @@ The `bloodtest mutation` command runs one compiled bloodtest suite against a cle
 
 ## Run the included example
 
-Use [the standard build setup](README.md#set-up) and Node.js 20 or newer. Run these commands in the repository root.
+Use [the standard build setup](README.md#set-up). Run these commands in the repository root.
 
 ```bash
 blood build suites.regression_web.main --dev -o out-web
@@ -79,4 +79,4 @@ The JSON report contains `baseline`, `mutants`, `summary` and `requirements`. Bo
 - Exit **1** means at least one survived and all comparisons were valid.
 - Exit **2** means a configuration, baseline, execution or evidence problem needs attention.
 
-Run `blood test bloodtest/mutation_tests.blood` for substitution and verdict checks, and `node --test test/mutation-native.test.mjs` for offline checks of the compiled command's isolation, fixture server and failure handling. Node is used only by the test harness and its fake suite program.
+Run `blood test bloodtest/mutation_tests.blood` for substitution and verdict checks, and `node --test test/mutation-cli.mjs` for offline checks of the compiled command's isolation, fixture server and failure handling. Node is used only by the test harness and its fake suite program.

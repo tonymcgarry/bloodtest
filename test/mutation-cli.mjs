@@ -8,11 +8,11 @@ import { fileURLToPath } from 'node:url';
 
 /**
  * The native mutation campaign (bloodtest mutation), against a fake suite program.
- * Builds the command once (or takes BLOODTEST_BIN), then drives it exactly as
- * test/mutation.test.mjs drives test/reference/mutation.mjs. Needs Node only to write
- * the fake suite; the campaign itself is the compiled program.
+ * Builds the command once (or takes BLOODTEST_BIN), then exercises fixture isolation,
+ * verdicts, path validation, timeouts, signal cleanup, and binary serving. Needs Node
+ * only to write the fake suite; the campaign itself is the compiled program.
  *
- *   node --test test/mutation-native.test.mjs
+ *   node --test test/mutation-cli.mjs
  */
 
 const root = fileURLToPath(new URL('../', import.meta.url));

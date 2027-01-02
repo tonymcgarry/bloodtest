@@ -97,11 +97,11 @@ fn visual_plans(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
     0
 }
 
-fn exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { _ => false } }
+fn exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
 
-fn is_dir(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind is .Dir } catch { _ => false } }
+fn is_dir(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false } }
 
-fn read(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text(path)? } catch { _ => "" } }
+fn read(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" } }
 
 fn parent(path: str) -> str {
     let parts = path.split("/")
@@ -115,7 +115,7 @@ fn parent(path: str) -> str {
 }
 
 /// The path from the top of the file system.
-fn whole(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.resolve(path)? } catch { _ => path.clone() } }
+fn whole(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() } }
 
 /// Where bloodtest's library lies: beside the command, or where BLOODTEST_HOME says.
 fn home() -> str needs { std.sys.Fs, std.sys.Env } fails { Stop } {
@@ -190,7 +190,7 @@ fn copy(from: str, to: str) needs { std.sys.Fs } fails { Stop } {
 fn sources(folder: str, under: str, mut out: Vec<str>) needs { std.sys.Fs } {
     let here = if under.is_empty() { folder.clone() } else { "${folder}/${under}" }
     let names: Vec<str> = []
-    let entries = try { std.sys.Fs.list(here)? } catch { _ => return }
+    let entries = try { std.sys.Fs.list(here)? } catch { std.sys.IoError { .. } => return }
     for e in entries { names.push(e.name.clone()) }
     names.sort()
     for name in names {
@@ -204,17 +204,17 @@ fn sources(folder: str, under: str, mut out: Vec<str>) needs { std.sys.Fs } {
 fn take_turn(work: str) needs { std.sys.Fs, std.sys.Clock } fails { Stop } {
     let busy = "${work}/busy"
     for _i in 0..1_200 {
-        let mine = try { std.sys.Fs.create_dir_mode(busy, 448)?; true } catch { _ => false }
+        let mine = try { std.sys.Fs.create_dir_mode(busy, 448)?; true } catch { std.sys.IoError { .. } => false }
         if mine { return }
         // A run that was killed leaves its mark behind: one older than ten minutes is nobody's.
-        let age = try { std.sys.Clock.wall().ns - std.sys.Fs.stat(busy)?.modified.ns } catch { _ => 0 }
-        if age > 600_000_000_000 { try { std.sys.Fs.remove_tree(busy)? } catch { _ => {} } }
+        let age = try { std.sys.Clock.wall().ns - std.sys.Fs.stat(busy)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+        if age > 600_000_000_000 { try { std.sys.Fs.remove_tree(busy)? } catch { std.sys.IoError { .. } => {} } }
         std.sys.Clock.sleep(std.time.millis(100))
     }
     fail stop("another run of this folder does not end; if there is none, remove ${busy}")
 }
 
-fn give_turn(work: str) needs { std.sys.Fs } { try { std.sys.Fs.remove_tree("${work}/busy")? } catch { _ => {} } }
+fn give_turn(work: str) needs { std.sys.Fs } { try { std.sys.Fs.remove_tree("${work}/busy")? } catch { std.sys.IoError { .. } => {} } }
 
 /// Writes the tree the compiler is given: the library, and the folder's files as the package `suite` with a `main`
 /// that runs the tests of each file. Gives the files of the folder that were taken.
@@ -230,7 +230,7 @@ fn lay_out(home: str, folder: str, work: str, only: Vec<str>) -> Vec<str> needs 
         workspace.push(if line.trim().starts_with("members:") { "    members: [\"bloodtest\", \"suite\"]" } else { line.clone() })
         workspace.push("\n")
     }
-    let made = try { std.sys.write_text("${tree}/workspace.blood", workspace)?; std.sys.write_text("${tree}/suite/package.blood", "Package {\n    name: \"suite\"\n    version: \"0.1.0\"\n    deps: [\n        Dep { name: \"bloodtest\", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }\n        Dep { name: \"tls.awslc\", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }\n    ]\n}\n")?; true } catch { _ => false }
+    let made = try { std.sys.write_text("${tree}/workspace.blood", workspace)?; std.sys.write_text("${tree}/suite/package.blood", "Package {\n    name: \"suite\"\n    version: \"0.1.0\"\n    deps: [\n        Dep { name: \"bloodtest\", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }\n        Dep { name: \"tls.awslc\", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }\n    ]\n}\n")?; true } catch { std.sys.IoError { .. } => false }
     if !made { fail stop("${tree} cannot be written") }
     copy("${home}/package.lock", "${tree}/package.lock")?
     let library: Vec<str> = []
@@ -368,7 +368,7 @@ fn browser() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     // What Playwright downloaded, if it is on the machine: the newest.
     for cache in ["${user}/Library/Caches/ms-playwright", "${user}/.cache/ms-playwright"] {
         let names: Vec<str> = []
-        let entries = try { std.sys.Fs.list(cache)? } catch { _ => continue }
+        let entries = try { std.sys.Fs.list(cache)? } catch { std.sys.IoError { .. } => continue }
         for e in entries { if e.name.starts_with("chromium") { names.push(e.name.clone()) } }
         names.sort()
         for i in 0..names.len() {
@@ -435,7 +435,7 @@ fn newest(folder: str) -> i64 needs { std.sys.Fs } {
     let at: i64 = 0
     let count: i64 = 0
     for file in files {
-        let when = try { std.sys.Fs.stat("${folder}/${file}")?.modified.ns } catch { _ => continue }
+        let when = try { std.sys.Fs.stat("${folder}/${file}")?.modified.ns } catch { std.sys.IoError { .. } => continue }
         count += 1
         if when > at { at = when }
     }
@@ -492,7 +492,7 @@ fn init(rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Stop }
         std.sys.write_text("${folder}/specs/example.spec.blood", EXAMPLE)?
         if !std.sys.Fs.exists("${folder}/bloodtest.json")? { std.sys.write_text("${folder}/bloodtest.json", "{\n  \"base-url\": \"http://127.0.0.1:3000\",\n  \"retries\": 0\n}\n")? }
         true
-    } catch { _ => false }
+    } catch { std.sys.IoError { .. } => false }
     if !made { fail stop("${folder} cannot be written") }
     say("Made ${folder}/specs/example.spec.blood and ${folder}/bloodtest.json.\n\n  1. Put the address of what you test into ${folder}/bloodtest.json.\n  2. bloodtest run ${folder}\n  3. bloodtest record ${folder}/specs/first.spec.blood    to write a test by doing it in a browser\n\nThe guide to writing tests is bloodtest/GUIDE.md; the cookbook is docs/COOKBOOK.md.")
     0
@@ -524,7 +524,7 @@ fn editor(rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
         workspace.push("\n")
     }
     let package = "${EDITOR_MARK}\nPackage {\n    name: \"suite\"\n    version: \"0.1.0\"\n    deps: [\n        Dep { name: \"bloodtest\", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }\n        Dep { name: \"tls.awslc\", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }\n    ]\n}\n"
-    let made = try { std.sys.write_text("${folder}/workspace.blood", workspace)?; std.sys.write_text("${folder}/package.blood", package)?; true } catch { _ => false }
+    let made = try { std.sys.write_text("${folder}/workspace.blood", workspace)?; std.sys.write_text("${folder}/package.blood", package)?; true } catch { std.sys.IoError { .. } => false }
     if !made { fail stop("${folder} cannot be written") }
     copy("${home}/package.lock", "${folder}/package.lock")?
     say("${folder} is a Blood workspace now: open it in your editor, with Blood's extension or `blood lsp` as the language server.\n\n  Written: workspace.blood, package.blood, package.lock and .bloodtest/ (a copy of the library; keep it out of Git).\n  Run this again after you upgrade bloodtest. bloodtest run takes no notice of these files.\n  Editor setup, and snippets for the usual calls: docs/EDITOR.md")
