@@ -79,4 +79,4 @@ The JSON report contains `baseline`, `mutants`, `summary` and `requirements`. Bo
 - Exit **1** means at least one survived and all comparisons were valid.
 - Exit **2** means a configuration, baseline, execution or evidence problem needs attention.
 
-Run `blood test bloodtest/mutation_tests.blood` for substitution and verdict checks, and `node --test test/mutation-cli.mjs` for offline checks of the compiled command's isolation, fixture server and failure handling. Node is used only by the test harness and its fake suite program.
+Run `blood test bloodtest/mutation_tests.blood` for substitution and verdict checks, then `blood build suites.checks.main --dev -o bin/checks` and `./bin/checks mutation` for offline checks of the compiled command's isolation, fixture server and failure handling.

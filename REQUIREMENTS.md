@@ -4,10 +4,11 @@ A passing HTTP request can still return the wrong stock count. Give the count it
 
 ## Try the working example
 
-Install [Blood](README.md#set-up), Node.js 20 or newer and Chromium. From the checkout, run the following command. It builds the [example suite](suites/requirements.blood), starts a temporary local site and exercises a wrong count, missing checks and changed requirements.
+Install [Blood](README.md#set-up) and Chromium. From the checkout, run the following command. It builds the [example suite](suites/requirements.blood), starts a temporary local site and exercises a wrong count, missing checks and changed requirements.
 
 ```bash
-node test/requirements.mjs /path/to/chromium
+blood build suites.checks.main --dev -o bin/checks
+./bin/checks requirements /path/to/chromium
 ```
 
 To run the suite against your own equivalent site, serve a Payees heading at `/payees.html` and JSON `{"count":8}` at `/api/inventory`.

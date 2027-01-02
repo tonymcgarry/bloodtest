@@ -4,11 +4,11 @@ Run a compiled suite against the application’s Git worktree. With `--regressio
 
 ## Local use
 
-From the bloodtest checkout, use the [usual build setup](README.md#set-up), Git and Node.js 20 or newer. No npm install is needed. To see selection on a temporary application with no other setup, run either demo.
+From the bloodtest checkout, use the [usual build setup](README.md#set-up), Git and `blood build suites.checks.main --dev -o bin/checks`. To see selection on a temporary application with no other setup, run either demo.
 
 ```bash
-node test/regression.mjs
-node test/regression-web.mjs /path/to/chromium
+./bin/checks regression
+./bin/checks regression-web /path/to/chromium
 ```
 
 For your own application, use the [example payees suite](README.md#write-a-suite) or substitute your suite. Point `--regression-root` at the top level of the application repository. It defaults to the current directory.

@@ -1,0 +1,102 @@
+/// Native Blood runner for bloodtest's integration harnesses.
+namespace suites.checks
+
+const USAGE: str = """
+usage: checks <subcommand> [browser ...]
+
+  mutation                              offline mutation CLI campaign checks
+  regression                            offline Git regression selection checks
+  selftest <browser> [<browser> ...]    selftest, tour and folder suite
+  structure <browser>                   groups, hooks, frames, retries, reports and TLS
+  authoring <browser>                   record, pick and --debug stepping
+  regression-web <browser>              browser/API regression selection
+  requirements <browser>                requirement coverage and impact selection
+  visual <browser> [--live [--wrong]]   visual outcome checks (offline relay by default)
+  visual-plans <browser>                concurrent plan store and visual-plans CLI
+  all <browser>                         run every offline harness above
+"""
+
+fn run_subcommand(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } fails { CheckFail } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let verb = args[0].clone()
+    if verb == "help" || verb == "--help" || verb == "-h" {
+        say(USAGE)
+        return 0
+    }
+    if verb == "mutation" {
+        check_mutation_cli()?
+        return 0
+    }
+    if verb == "regression" {
+        check_regression()?
+        return 0
+    }
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("checks: ${verb} requires a browser path\n${USAGE}")
+        return 2
+    }
+    let browser = args[1].clone()
+    if verb == "selftest" {
+        let browsers: Vec<str> = []
+        for i in 1..args.len() { browsers.push(args[i].clone()) }
+        check_selftest(browsers)?
+        return 0
+    }
+    if verb == "structure" {
+        check_structure(browser)?
+        return 0
+    }
+    if verb == "authoring" {
+        check_authoring(browser)?
+        return 0
+    }
+    if verb == "regression-web" {
+        check_regression_web(browser)?
+        return 0
+    }
+    if verb == "requirements" {
+        check_requirements(browser)?
+        return 0
+    }
+    if verb == "visual" {
+        let flags: Vec<str> = []
+        for i in 2..args.len() { flags.push(args[i].clone()) }
+        check_visual(browser, flags)?
+        return 0
+    }
+    if verb == "visual-plans" {
+        check_visual_plans(browser)?
+        return 0
+    }
+    if verb == "all" {
+        check_mutation_cli()?
+        check_regression()?
+        check_selftest([browser.clone()])?
+        check_structure(browser.clone())?
+        check_authoring(browser.clone())?
+        check_regression_web(browser.clone())?
+        check_requirements(browser.clone())?
+        check_visual(browser.clone(), [])?
+        check_visual_plans(browser)?
+        return 0
+    }
+    std.sys.Stdio.eprintln("checks: unknown subcommand ${verb}\n${USAGE}")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { bloodtest.Host } {
+        let args = std.os.args()
+        let outcome: Result<u8, CheckFail> = try { .Ok(run_subcommand(args)?) } catch { f => .Err(f) }
+        match outcome {
+            .Ok(code) => code,
+            .Err(CheckFail { why }) => {
+                std.sys.Stdio.eprintln("checks: ${why}")
+                1
+            },
+        }
+    }
+}

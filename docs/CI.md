@@ -29,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: npm ci && npm start &          # whatever starts what you test
-      - uses: tonymcgarry/bloodtest@v0.2.0
+      - uses: tonymcgarry/bloodtest@v0.3.0
         with:
           folder: tests
           base-url: http://127.0.0.1:3000
@@ -43,7 +43,7 @@ The action installs Blood and bloodtest (cached after the first run), finds Chro
       matrix:
         shard: [1, 2, 3]
     steps:
-      - uses: tonymcgarry/bloodtest@v0.2.0
+      - uses: tonymcgarry/bloodtest@v0.3.0
         with:
           args: --shard ${{ matrix.shard }}/3
           artifact-name: bloodtest-report-${{ matrix.shard }}
@@ -55,7 +55,7 @@ To show results on the pull request, add a JUnit reporter after it, such as `mik
 
 ```yaml
 e2e:
-  image: ghcr.io/tonymcgarry/bloodtest:0.2.0
+  image: ghcr.io/tonymcgarry/bloodtest:0.3.0
   script:
     - bloodtest run tests --base-url "$APP_URL" --retries 2 --junit junit.xml --html report.html
   artifacts:
@@ -71,7 +71,7 @@ GitLab shows the JUnit results on the merge request and in the pipeline's Tests 
 
 ```groovy
 pipeline {
-  agent { docker { image 'ghcr.io/tonymcgarry/bloodtest:0.2.0'; args '--entrypoint=' } }
+  agent { docker { image 'ghcr.io/tonymcgarry/bloodtest:0.3.0'; args '--entrypoint=' } }
   stages {
     stage('e2e') {
       steps { sh 'bloodtest run tests --base-url "$APP_URL" --retries 2 --junit junit.xml --html report.html' }
@@ -92,7 +92,7 @@ The JUnit plugin shows flaky tests as passed with their earlier failure attached
 
 ```yaml
 pool: { vmImage: ubuntu-24.04 }
-container: ghcr.io/tonymcgarry/bloodtest:0.2.0
+container: ghcr.io/tonymcgarry/bloodtest:0.3.0
 steps:
   - script: bloodtest run tests --base-url "$(APP_URL)" --retries 2 --junit junit.xml --html report.html
     displayName: End-to-end tests
@@ -107,7 +107,7 @@ steps:
 ## Any other system, or your own runner
 
 ```bash
-git clone --depth 1 --branch v0.2.0 https://github.com/tonymcgarry/bloodtest ~/bloodtest-src
+git clone --depth 1 --branch v0.3.0 https://github.com/tonymcgarry/bloodtest ~/bloodtest-src
 ~/bloodtest-src/install.sh                 # Blood, then the command, into ~/.bloodtest
 export PATH="$HOME/.bloodtest/bin:$PATH"
 bloodtest doctor                           # says what is missing
@@ -119,7 +119,7 @@ It needs Clang 16 or newer and a Chrome or Chromium (`curl` is only needed by `i
 ## Docker
 
 ```bash
-docker run --rm -v "$PWD/tests:/tests" --network host ghcr.io/tonymcgarry/bloodtest:0.2.0 run /tests --base-url http://127.0.0.1:3000
+docker run --rm -v "$PWD/tests:/tests" --network host ghcr.io/tonymcgarry/bloodtest:0.3.0 run /tests --base-url http://127.0.0.1:3000
 ```
 
 The image holds Blood, bloodtest and Chromium, runs as an ordinary user, and is the way to run bloodtest on Windows and on Intel Macs. To build it yourself: `docker build -t bloodtest .` in a checkout.

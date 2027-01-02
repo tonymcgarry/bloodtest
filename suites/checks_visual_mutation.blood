@@ -1,0 +1,995 @@
+/// Native Blood ports of `test/visual.mjs`, `test/visual-plans-native.mjs`, and `test/mutation-cli.mjs`.
+namespace suites.checks
+
+// --- Shared fixture helpers for visual tests ---
+
+fn payee_html(wrong: bool) -> str {
+    let payee = if wrong { "Eastside Books" } else { "Northwind Bakery" }
+    """
+    <!doctype html><html lang="en"><title>My Payees</title><style>
+    body {font:24px system-ui;background:#f2f6fa;color:#132438}
+    main {background:white;padding:2em;margin:4em auto;max-width:580px;border-radius:10px}
+    h1 {font-size:32px} a {color:#154f79}
+    </style><main><h1>Payee saved</h1><p>${payee} is now in your payee list.</p>
+    <a href="/payees">Back to Payees</a></main></html>
+    """
+}
+
+fn j_at(v: std.json.Value, idx: u64) -> std.json.Value {
+    match v {
+        .List { items } => if idx < items.len() { items[idx].clone() } else { std.json.Value.Null },
+        _ => std.json.Value.Null,
+    }
+}
+
+fn bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000u64
+    while std.sys.Clock.now() < until {}
+}
+
+fn make_visual_manifest(path: str, id: str, intent: str) needs { std.sys.Fs } fails { CheckFail } {
+    let body = "{\"version\":1,\"requirements\":[{\"id\":${j_quote(id)},\"intent\":${j_quote(intent)},\"tests\":[\"the screen meets its business requirement\"],\"criteria\":[{\"id\":\"confirmation\",\"kind\":\"visual\",\"text\":\"Customer can verify the saved payee.\"}]}]}"
+    write_file(path, body)?
+}
+
+fn relay_wrap_answer(answer_json: str) -> HttpRes {
+    let envelope = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":${j_quote(answer_json)}}}]}"
+    res_json(200u16, envelope)
+}
+
+fn relay_err(msg: str) -> HttpRes {
+    res_json(500u16, "{\"error\":${j_quote(msg)}}")
+}
+
+fn handle_visual_relay_req(req: HttpReq, relay_mode: str, planned: bool, scratch: str) -> (HttpRes, bool) needs { std.sys.Fs } {
+    let url_hdr = req.header("x-bloodtest-url")
+    if url_hdr != "https://openrouter.ai/api/v1/chat/completions" {
+        return (relay_err("unexpected x-bloodtest-url: ${url_hdr}"), planned)
+    }
+    let auth = req.header("authorization")
+    if auth != "Bearer private-fixture-key" {
+        return (relay_err("unexpected authorization: ${auth}"), planned)
+    }
+    let parsed = try { std.json.Value.parse(req.body)? } catch {
+        std.json.Bad { .. } => return (relay_err("invalid JSON body"), planned),
+    }
+    let messages = j_field(parsed, "messages")
+    let content = j_field(j_at(messages, 0u64), "content")
+    if content.as_str() is .Some(text) {
+        if planned { return (relay_err("already planned"), planned) }
+        if !text.contains("Northwind Bakery") || text.contains("DEMO-PAYEE-01") {
+            return (relay_err("unexpected planner prompt"), planned)
+        }
+        let ans = "{\"criteria\":[{\"source\":\"save succeeded\",\"check\":\"The save was successful.\"},{\"source\":\"Northwind Bakery\",\"check\":\"The saved payee is Northwind Bakery.\",\"literal\":\"Northwind Bakery\"}],\"outside\":[],\"questions\":[]}"
+        return (relay_wrap_answer(ans), true)
+    }
+    let img_part = j_at(content, 1u64)
+    if j_str(img_part, "type") != "image_url" {
+        return (relay_err("expected image_url part"), planned)
+    }
+    let data_url = j_str(j_field(img_part, "image_url"), "url")
+    let comma = try { data_url.find(",")? } catch { NotFound => return (relay_err("missing comma in data url"), planned) }
+    let b64 = data_url[(comma + 1u64)..].clone()
+    let raw_b64 = std.bytes.of_str(b64)
+    let png = try { std.enc.base64_decode_vec(raw_b64.view_of(), .Standard)? } catch {
+        std.Malformed { .. } => return (relay_err("invalid base64 image"), planned),
+    }
+    let _ = try { write_bytes_file("${scratch}/received.png", png)?; true } catch { CheckFail { .. } => false }
+    let observed = if relay_mode == "fail" { "Eastside Books" } else { "Northwind Bakery" }
+    let findings = if relay_mode == "partial" {
+        "[{\"id\":\"C1\",\"verdict\":\"pass\",\"evidence\":\"Payee saved\",\"region\":\"heading\"}]"
+    } else {
+        "[{\"id\":\"C1\",\"verdict\":\"pass\",\"evidence\":\"Payee saved\",\"region\":\"heading\"},{\"id\":\"C2\",\"verdict\":${j_quote(relay_mode)},\"observed\":${j_quote(observed)},\"evidence\":\"private-fixture-key and private-fixture-value\",\"region\":\"card\"}]"
+    }
+    let ans = "{\"findings\":${findings}}"
+    (relay_wrap_answer(ans), planned)
+}
+
+fn find_visual_step(result: std.json.Value) -> Option<std.json.Value> {
+    let steps = j_arr(j_field(result, "steps"))
+    for step in steps {
+        if j_has(step, "visual") { return .Some(step.clone()) }
+    }
+    .None
+}
+
+fn find_evidence_path(result: std.json.Value) -> Option<str> {
+    let atts = j_arr(j_field(result, "attachments"))
+    for att in atts {
+        if j_str(att, "name") == "evidence" { return .Some(j_str(att, "path")) }
+    }
+    .None
+}
+
+fn run_visual_once(
+    program: str,
+    root: str,
+    scratch: str,
+    browser: str,
+    report: str,
+    manifest: str,
+    expected: str,
+    env: Vec<str>,
+    evidence: bool,
+    live: bool,
+    relay_mode: str,
+    mut site: HttpListener,
+    mut relay: HttpListener,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { CheckFail } {
+    let wrong = expected == "fail"
+    let planned = false
+    let args: Vec<str> = [
+        "--browser", browser.clone(),
+        "--base-url", "http://127.0.0.1:${site.port}",
+        "--workers", "1",
+        "--report", report.clone(),
+        "--timeout", if live { "180000" } else { "15000" },
+        "--live",
+        "--requirements", manifest.clone(),
+        "--require-coverage",
+    ]
+    if evidence {
+        args.push("--evidence")
+        args.push("${scratch}/evidence")
+    }
+    remove_quiet(report)
+    let child = spawn_captured(root, program, args, .Some(env.clone()), .Null, true)?
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let timeout_ms: u64 = if live { 200_000u64 } else { 60_000u64 }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let exit: Option<std.sys.Exit> = .None
+    while exit is .None {
+        loop {
+            match move next_http(mut site) {
+                .Some(pending) => reply_http(move pending, res_html(200u16, payee_html(wrong))),
+                .None => break,
+            }
+        }
+        loop {
+            match move next_http(mut relay) {
+                .Some(pending) => {
+                    let req = pending.req.clone()
+                    let pair = handle_visual_relay_req(req, relay_mode, planned, scratch)
+                    planned = pair.1
+                    reply_http(move pending, pair.0)
+                },
+                .None => break,
+            }
+        }
+        exit = drain_child(mut child, mut out, mut err, 5_000_000u64)
+        if exit is .None && std.sys.Clock.now() >= deadline {
+            child.abort()
+            fail fail_check("visual run timed out after ${timeout_ms} ms")
+        }
+    }
+    finish_child_streams(mut child, mut out, mut err)
+    child.abort()
+    let code = match exit { .Some(st) => exit_code_u8(st), .None => 255u8 }
+    let log = "${std.text.from_utf8_lossy(out)}${std.text.from_utf8_lossy(err)}"
+    let raw = read_text_ok(report)?
+    let parsed = j_parse(raw)?
+    let suites = j_arr(j_field(parsed, "suites"))
+    ensure(!suites.is_empty(), "missing suites in report: ${clip_text(log, 300)}")?
+    let specs = j_arr(j_field(suites[0], "specs"))
+    ensure(!specs.is_empty(), "missing specs in report")?
+    let tests = j_arr(j_field(specs[0], "tests"))
+    ensure(!tests.is_empty(), "missing tests in report")?
+    let results = j_arr(j_field(tests[0], "results"))
+    ensure(!results.is_empty(), "missing results in report")?
+    let result = results[0].clone()
+    let .Some(step) = find_visual_step(result) else { fail fail_check("missing visual step: ${clip_text(log, 300)}") }
+    let v = j_field(step, "visual")
+    if live { say(v.encode()) }
+    ensure_eq(j_str(v, "requirementId"), "DEMO-PAYEE-01", "requirementId")?
+    ensure_eq(j_str(v, "verdict"), expected, "verdict (${clip_text(log, 300)})")?
+    let coverage = j_field(parsed, "coverage")
+    let summary = j_field(coverage, "summary")
+    let status_key = if expected == "pass" { "verified" } else if expected == "fail" { "failed" } else { "inconclusive" }
+    ensure_eq_u64(j_u64(summary, status_key), 1u64, "coverage.summary.${status_key}")?
+    ensure(j_bool(coverage, "complete") == (expected == "pass"), "coverage.complete mismatch")?
+    let req0 = j_arr(j_field(coverage, "requirements"))[0].clone()
+    let crit0 = j_arr(j_field(req0, "criteria"))[0].clone()
+    ensure_eq_u64(j_arr(j_field(crit0, "evidence")).len(), 1u64, "coverage evidence count")?
+    let want_status = if expected == "pass" { "passed" } else { "failed" }
+    ensure_eq(j_str(step, "status"), want_status, "step.status")?
+    ensure_eq(j_str(result, "status"), want_status, "result.status")?
+    let want_code: u8 = if expected == "pass" { 0u8 } else { 1u8 }
+    ensure(code == want_code, "exit code mismatch: expected ${want_code}, got ${code}")?
+    ensure_contains(log, "\"visual\":", "log contains visual JSON")?
+    ensure_not_contains(raw, "private-fixture-key", "raw report redacts key")?
+    ensure_not_contains(raw, "private-fixture-value", "raw report redacts value")?
+    ensure_not_contains(log, "private-fixture-key", "log redacts key")?
+    ensure_not_contains(log, "private-fixture-value", "log redacts value")?
+    if evidence {
+        let .Some(epath) = find_evidence_path(result) else { fail fail_check("missing evidence attachment") }
+        let saved = j_parse(read_text_ok(epath)?)?
+        let .Some(saved_step) = find_visual_step(saved) else { fail fail_check("missing visual step in evidence") }
+        ensure_eq(j_field(saved_step, "visual").encode(), v.encode(), "evidence visual matches report")?
+        let img_sha = j_str(v, "imageSha256")
+        if !img_sha.is_empty() {
+            let snap = j_str(v, "snapshot")
+            let pics = j_arr(j_field(saved, "pictures"))
+            let found_pic = false
+            let pic_failed = false
+            let pic_file = ""
+            for p in pics {
+                if j_str(p, "file") == snap {
+                    found_pic = true
+                    pic_failed = j_bool(p, "failed")
+                    pic_file = j_str(p, "file")
+                }
+            }
+            ensure(found_pic, "missing picture ${snap} in evidence")?
+            ensure(pic_failed == (expected != "pass"), "picture.failed mismatch")?
+            let png = read_bytes_ok("${parent_dir(epath)}/${pic_file}")?
+            ensure_eq(sha256_hex(png.clone()), img_sha, "PNG sha256 mismatch")?
+            if !live {
+                let rec = read_bytes_ok("${scratch}/received.png")?
+                ensure(bytes_eq(rec, png), "received.png bytes differ from saved snapshot")?
+            }
+        }
+    } else {
+        ensure(!j_has(v, "snapshot"), "unexpected snapshot when evidence disabled")?
+        ensure_eq_u64(j_arr(j_field(result, "attachments")).len(), 0u64, "attachments when evidence disabled")?
+    }
+    let prov = if j_has(v, "provider") { j_str(v, "provider") } else { "unconfigured" }
+    say("ok ${prov} · ${j_str(v, "verdict")} · ${j_arr(j_field(v, "criteria")).len()} checks")
+    v
+}
+
+/// Port of `test/visual.mjs`.
+pub fn check_visual(browser: str, flags: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CheckFail } {
+    ensure(!browser.is_empty(), "Supply the path to Chromium or Blood Browser.")?
+    let live = flags.contains("--live")
+    let live_wrong = flags.contains("--wrong")
+    if live {
+        let bv = std.sys.Env.var_non_empty("BLOODTEST_VISION") ?? ""
+        ensure(bv == "claude" || bv == "codex" || bv == "openrouter", "Set BLOODTEST_VISION before opting into a live demo.")?
+    }
+    let root = repo_root()
+    let scratch = make_scratch("bloodtest-visual")?
+    defer clean_scratch(scratch)
+    let program = "${scratch}/visual"
+    let report = "${scratch}/report.json"
+    let manifest = "${scratch}/requirements.json"
+    build_target(root, "suites.visual.main", program)?
+    let site = listen_http(false)?
+    defer close_http(move site)
+    let relay = listen_http(false)?
+    defer close_http(move relay)
+    let intent = "After adding a payee, the customer can see that the save succeeded, identify the new payee as Northwind Bakery, and find a way back to Payees."
+    make_visual_manifest(manifest, "DEMO-PAYEE-01", intent)?
+    let base_ov: Vec<(str, Option<str>)> = [
+        ("BLOODTEST_VISUAL_PLANS", .Some("${scratch}/plans")),
+        ("BLOODTEST_VISUAL_PLAN_MODE", .Some("reuse")),
+        ("BLOODTEST_VISUAL_PLAN_ID", .None),
+        ("BLOODTEST_HEADERS", .Some("{}")),
+        ("BLOODTEST_SECRETS", .Some("[]")),
+        ("BLOODTEST_REQUIREMENT_ID", .Some("DEMO-PAYEE-01")),
+        ("BLOODTEST_SCREEN", .Some("/")),
+        ("BLOODTEST_READY", .Some("main")),
+        ("BLOODTEST_REQUIREMENT", .Some(intent.clone())),
+    ]
+    if live {
+        let env = env_with(base_ov)
+        let _ = run_visual_once(program, root, scratch, browser, report, manifest, if live_wrong { "fail" } else { "pass" }, env, true, true, "pass", mut site, mut relay)?
+        return
+    }
+    let offline_ov: Vec<(str, Option<str>)> = [
+        ("BLOODTEST_VISUAL_PLANS", .Some("${scratch}/plans")),
+        ("BLOODTEST_VISUAL_PLAN_MODE", .Some("reuse")),
+        ("BLOODTEST_VISUAL_PLAN_ID", .None),
+        ("BLOODTEST_HEADERS", .Some("{}")),
+        ("BLOODTEST_SECRETS", .Some("[\"private-fixture-value\"]")),
+        ("BLOODTEST_REQUIREMENT_ID", .Some("DEMO-PAYEE-01")),
+        ("BLOODTEST_SCREEN", .Some("/")),
+        ("BLOODTEST_READY", .Some("main")),
+        ("BLOODTEST_REQUIREMENT", .Some(intent.clone())),
+        ("BLOODTEST_RELAY", .Some("http://127.0.0.1:${relay.port}")),
+        ("BLOODTEST_VISION", .Some("openrouter")),
+        ("BLOODTEST_VISION_MODEL", .Some("fixture/vision")),
+        ("OPENROUTER_API_KEY", .Some("private-fixture-key")),
+    ]
+    let offline_env = env_with(offline_ov)
+    for mode in ["pass", "fail", "inconclusive", "partial"] {
+        let want = if mode == "partial" { "inconclusive" } else { mode.clone() }
+        let v = run_visual_once(program, root, scratch, browser, report, manifest, want, offline_env.clone(), true, false, mode, mut site, mut relay)?
+        let crits = j_arr(j_field(v, "criteria"))
+        ensure_eq_u64(crits.len(), 2u64, "criteria length for ${mode}")?
+        if mode == "partial" {
+            ensure_contains(j_str(v, "reason"), "validating the findings", "partial reason")?
+        } else {
+            ensure_eq(j_str(crits[1], "evidence"), "•••• and ••••", "redacted evidence for ${mode}")?
+        }
+    }
+    let _ = run_visual_once(program, root, scratch, browser, report, manifest, "pass", offline_env.clone(), false, false, "pass", mut site, mut relay)?
+
+    let no_key_ov = offline_ov.clone()
+    no_key_ov.push(("OPENROUTER_API_KEY", .Some("")))
+    let v_no_key = run_visual_once(program, root, scratch, browser, report, manifest, "inconclusive", env_with(no_key_ov), true, false, "pass", mut site, mut relay)?
+    ensure_contains(j_str(v_no_key, "reason"), "OPENROUTER_API_KEY", "missing API key reason")?
+
+    let masked_ov = offline_ov.clone()
+    masked_ov.push(("BLOODTEST_SECRETS", .Some("[\"Northwind Bakery\"]")))
+    let v_masked = run_visual_once(program, root, scratch, browser, report, manifest, "inconclusive", env_with(masked_ov), true, false, "pass", mut site, mut relay)?
+    ensure_contains(j_str(v_masked, "reason"), "masked", "masked requirement reason")?
+
+    let no_vis_ov = offline_ov.clone()
+    no_vis_ov.push(("BLOODTEST_VISION", .Some("")))
+    let v_no_vis = run_visual_once(program, root, scratch, browser, report, manifest, "inconclusive", env_with(no_vis_ov), true, false, "pass", mut site, mut relay)?
+    ensure_contains(j_str(v_no_vis, "reason"), "BLOODTEST_VISION", "missing vision reason")?
+
+    let bad_sec_ov = offline_ov.clone()
+    bad_sec_ov.push(("BLOODTEST_SECRETS", .Some("broken")))
+    let v_bad_sec = run_visual_once(program, root, scratch, browser, report, manifest, "inconclusive", env_with(bad_sec_ov), true, false, "pass", mut site, mut relay)?
+    ensure_contains(j_str(v_bad_sec, "reason"), "BLOODTEST_SECRETS", "broken secrets reason")?
+}
+
+// --- Port of `test/visual-plans-native.mjs` ---
+
+fn handle_plans_relay_req(req: HttpReq, plan_calls: u64, id: str) -> (HttpRes, u64) {
+    if req.header("x-bloodtest-url") != "https://openrouter.ai/api/v1/chat/completions" {
+        return (relay_err("unexpected x-bloodtest-url"), plan_calls)
+    }
+    if req.header("authorization") != "Bearer private-fixture-key" {
+        return (relay_err("unexpected authorization"), plan_calls)
+    }
+    let parsed = try { std.json.Value.parse(req.body)? } catch {
+        std.json.Bad { .. } => return (relay_err("invalid JSON body"), plan_calls),
+    }
+    let content = j_field(j_at(j_field(parsed, "messages"), 0u64), "content")
+    if content.as_str() is .Some(text) {
+        if !text.contains("Northwind Bakery") || text.contains(id) {
+            return (relay_err("unexpected planner prompt"), plan_calls)
+        }
+        let ans = if (plan_calls % 2u64) == 0u64 {
+            "{\"criteria\":[{\"source\":\"save succeeded\",\"check\":\"The save was successful.\"},{\"source\":\"Northwind Bakery\",\"check\":\"The saved payee is Northwind Bakery.\",\"literal\":\"Northwind Bakery\"}],\"outside\":[],\"questions\":[]}"
+        } else {
+            "{\"criteria\":[{\"source\":\"save succeeded\",\"check\":\"A confirmation of saving is shown.\"},{\"source\":\"Northwind Bakery\",\"check\":\"The saved payee is identified as Northwind Bakery.\",\"literal\":\"Northwind Bakery\"}],\"outside\":[],\"questions\":[]}"
+        }
+        return (relay_wrap_answer(ans), plan_calls + 1u64)
+    }
+    let prompt = j_str(j_at(content, 0u64), "text")
+    let lines = std.text.lines(prompt)
+    if lines.is_empty() { return (relay_err("empty vision prompt"), plan_calls) }
+    let crit_doc = try { std.json.Value.parse(lines[lines.len() - 1u64])? } catch {
+        std.json.Bad { .. } => return (relay_err("invalid criteria JSON in prompt"), plan_calls),
+    }
+    let criteria = j_arr(j_field(crit_doc, "criteria"))
+    if criteria.is_empty() || criteria.len() > 8u64 {
+        return (relay_err("bad criteria count"), plan_calls)
+    }
+    let findings = std.bytes.Bytes.new()
+    findings.push_str("{\"findings\":[")
+    for i in 0..criteria.len() {
+        if i > 0u64 { findings.push_str(",") }
+        let c = criteria[i].clone()
+        let cid = if j_has(c, "id") { j_str(c, "id") } else { "C${i + 1u64}" }
+        let lit = j_str(c, "literal")
+        findings.push_str("{\"id\":${j_quote(cid)},\"verdict\":\"pass\",\"evidence\":\"Payee saved on screen\",\"region\":\"card\"")
+        if !lit.is_empty() {
+            findings.push_str(",\"observed\":${j_quote(lit)}")
+        }
+        findings.push_str("}")
+    }
+    findings.push_str("]}")
+    (relay_wrap_answer(std.text.from_utf8_lossy(findings)), plan_calls)
+}
+
+fn assert_plan_store_integrity(plans: str, id: str) -> std.json.Value needs { std.sys.Fs } fails { CheckFail } {
+    let entries = list_names(plans)?
+    let json_files: Vec<str> = []
+    let has_lock = false
+    for name in entries {
+        if !name.starts_with(".") && name.ends_with(".json") { json_files.push(name.clone()) }
+        if name.starts_with(".") && name.ends_with(".lock") { has_lock = true }
+    }
+    ensure_eq_u64(json_files.len(), 1u64, "plan store json count")?
+    let id_hash = sha256_str(j_quote(id))
+    ensure_eq(json_files[0], "${id_hash}.json", "plan store filename")?
+    ensure(has_lock, "persistent flock sentinel must remain")?
+    let path = "${plans}/${json_files[0]}"
+    let mode = file_mode_low(path)?
+    ensure(mode == 384u32, "plan store mode expected 0600 (384), got ${mode}")?
+    let raw = read_text_ok(path)?
+    let stored = j_parse(raw)?
+    let history = j_field(stored, "history")
+    ensure_eq(sha256_str(history.encode()), j_str(stored, "checksum"), "plan store checksum")?
+    ensure_not_contains(raw, "Payee saved on screen", "plan store excludes runtime evidence")?
+    history
+}
+
+fn run_plans_cli(cli_bin: str, root: str, args: Vec<str>, env: Vec<str>) -> CmdResult needs { std.sys.Process, std.sys.Clock } fails { CheckFail } {
+    let full: Vec<str> = ["visual-plans"]
+    for a in args { full.push(a.clone()) }
+    run_plain(root, cli_bin, full, .Some(env.clone()), 60_000u64)?
+}
+
+fn run_two_visual_concurrent(
+    program: str,
+    root: str,
+    browser: str,
+    manifest: str,
+    r1: str,
+    r2: str,
+    env: Vec<str>,
+    id: str,
+    mut site: HttpListener,
+    mut relay: HttpListener,
+) -> (u8, std.json.Value, u8, std.json.Value) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { CheckFail } {
+    let base_args1: Vec<str> = ["--browser", browser.clone(), "--base-url", "http://127.0.0.1:${site.port}", "--workers", "1", "--report", r1.clone(), "--timeout", "15000", "--requirements", manifest.clone(), "--require-coverage"]
+    let base_args2: Vec<str> = ["--browser", browser.clone(), "--base-url", "http://127.0.0.1:${site.port}", "--workers", "1", "--report", r2.clone(), "--timeout", "15000", "--requirements", manifest.clone(), "--require-coverage"]
+    let c1 = spawn_captured(root, program, base_args1, .Some(env.clone()), .Null, true)?
+    let c2 = try {
+        spawn_captured(root, program, base_args2, .Some(env.clone()), .Null, true)?
+    } catch {
+        CheckFail { why } => { c1.abort(); fail fail_check(why) },
+    }
+    let out1 = std.bytes.Bytes.new()
+    let err1 = std.bytes.Bytes.new()
+    let out2 = std.bytes.Bytes.new()
+    let err2 = std.bytes.Bytes.new()
+    let e1: Option<std.sys.Exit> = .None
+    let e2: Option<std.sys.Exit> = .None
+    let plan_calls: u64 = 0
+    let deadline = std.sys.Clock.now() + 90_000u64 * 1_000_000u64
+    while (e1 is .None) || (e2 is .None) {
+        loop {
+            match move next_http(mut site) {
+                .Some(pending) => reply_http(move pending, res_html(200u16, payee_html(false))),
+                .None => break,
+            }
+        }
+        loop {
+            match move next_http(mut relay) {
+                .Some(pending) => {
+                    let req = pending.req.clone()
+                    let pair = handle_plans_relay_req(req, plan_calls, id)
+                    plan_calls = pair.1
+                    reply_http(move pending, pair.0)
+                },
+                .None => break,
+            }
+        }
+        if e1 is .None { e1 = drain_child(mut c1, mut out1, mut err1, 2_000_000u64) }
+        if e2 is .None { e2 = drain_child(mut c2, mut out2, mut err2, 2_000_000u64) }
+        if ((e1 is .None) || (e2 is .None)) && std.sys.Clock.now() >= deadline {
+            c1.abort()
+            c2.abort()
+            fail fail_check("concurrent visual runs timed out")
+        }
+    }
+    finish_child_streams(mut c1, mut out1, mut err1)
+    finish_child_streams(mut c2, mut out2, mut err2)
+    c1.abort()
+    c2.abort()
+    let code1 = match e1 { .Some(st) => exit_code_u8(st), .None => 255u8 }
+    let code2 = match e2 { .Some(st) => exit_code_u8(st), .None => 255u8 }
+    let p1 = j_parse(read_text_ok(r1)?)?
+    let p2 = j_parse(read_text_ok(r2)?)?
+    let res1 = j_arr(j_field(j_arr(j_field(j_arr(j_field(j_arr(j_field(p1, "suites"))[0], "specs"))[0], "tests"))[0], "results"))[0].clone()
+    let res2 = j_arr(j_field(j_arr(j_field(j_arr(j_field(j_arr(j_field(p2, "suites"))[0], "specs"))[0], "tests"))[0], "results"))[0].clone()
+    let .Some(s1) = find_visual_step(res1) else { fail fail_check("missing visual step in r1") }
+    let .Some(s2) = find_visual_step(res2) else { fail fail_check("missing visual step in r2") }
+    (code1, j_field(s1, "visual"), code2, j_field(s2, "visual"))
+}
+
+fn run_single_plan_visual(
+    program: str,
+    root: str,
+    browser: str,
+    manifest: str,
+    report: str,
+    env: Vec<str>,
+    id: str,
+    mut site: HttpListener,
+    mut relay: HttpListener,
+) -> (u8, std.json.Value) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { CheckFail } {
+    let args: Vec<str> = ["--browser", browser.clone(), "--base-url", "http://127.0.0.1:${site.port}", "--workers", "1", "--report", report.clone(), "--timeout", "15000", "--requirements", manifest.clone(), "--require-coverage"]
+    let c = spawn_captured(root, program, args, .Some(env.clone()), .Null, true)?
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let exit: Option<std.sys.Exit> = .None
+    let plan_calls: u64 = 0
+    let deadline = std.sys.Clock.now() + 60_000u64 * 1_000_000u64
+    while exit is .None {
+        loop {
+            match move next_http(mut site) {
+                .Some(pending) => reply_http(move pending, res_html(200u16, payee_html(false))),
+                .None => break,
+            }
+        }
+        loop {
+            match move next_http(mut relay) {
+                .Some(pending) => {
+                    let req = pending.req.clone()
+                    let pair = handle_plans_relay_req(req, plan_calls, id)
+                    plan_calls = pair.1
+                    reply_http(move pending, pair.0)
+                },
+                .None => break,
+            }
+        }
+        exit = drain_child(mut c, mut out, mut err, 5_000_000u64)
+        if exit is .None && std.sys.Clock.now() >= deadline {
+            c.abort()
+            fail fail_check("visual plan reuse run timed out")
+        }
+    }
+    finish_child_streams(mut c, mut out, mut err)
+    c.abort()
+    let code = match exit { .Some(st) => exit_code_u8(st), .None => 255u8 }
+    let p = j_parse(read_text_ok(report)?)?
+    let res = j_arr(j_field(j_arr(j_field(j_arr(j_field(j_arr(j_field(p, "suites"))[0], "specs"))[0], "tests"))[0], "results"))[0].clone()
+    let .Some(s) = find_visual_step(res) else { fail fail_check("missing visual step in reuse run") }
+    (code, j_field(s, "visual"))
+}
+
+/// Port of `test/visual-plans-native.mjs`.
+pub fn check_visual_plans(browser: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CheckFail } {
+    ensure(!browser.is_empty(), "Supply the path to Chromium or Blood Browser.")?
+    let root = repo_root()
+    let scratch = make_scratch("bloodtest-plans-native")?
+    defer clean_scratch(scratch)
+    let cli_bin = "${scratch}/bloodtest"
+    let program = "${scratch}/visual"
+    let manifest = "${scratch}/requirements.json"
+    let plans = "${scratch}/plans"
+    let id = "DEMO-PAYEE-01"
+    let intent = "After adding a payee, the customer can see that the save succeeded, identify the new payee as Northwind Bakery, and find a way back to Payees."
+    build_target(root, "command.main", cli_bin)?
+    build_target(root, "suites.visual.main", program)?
+    let site = listen_http(false)?
+    defer close_http(move site)
+    let relay = listen_http(false)?
+    defer close_http(move relay)
+    make_visual_manifest(manifest, id, intent)?
+    let base_ov: Vec<(str, Option<str>)> = [
+        ("BLOODTEST_VISUAL_PLANS", .Some(plans.clone())),
+        ("BLOODTEST_VISUAL_PLAN_MODE", .Some("refresh")),
+        ("BLOODTEST_HEADERS", .Some("{}")),
+        ("BLOODTEST_SECRETS", .Some("[]")),
+        ("BLOODTEST_REQUIREMENT_ID", .Some(id.clone())),
+        ("BLOODTEST_SCREEN", .Some("/")),
+        ("BLOODTEST_READY", .Some("main")),
+        ("BLOODTEST_REQUIREMENT", .Some(intent.clone())),
+        ("BLOODTEST_RELAY", .Some("http://127.0.0.1:${relay.port}")),
+        ("BLOODTEST_VISION", .Some("openrouter")),
+        ("BLOODTEST_VISION_MODEL", .Some("fixture/vision")),
+        ("OPENROUTER_API_KEY", .Some("private-fixture-key")),
+    ]
+    let base_env = env_with(base_ov)
+    let conc = run_two_visual_concurrent(program, root, browser, manifest, "${scratch}/r1.json", "${scratch}/r2.json", base_env.clone(), id, mut site, mut relay)?
+    let (c1, v1, c2, v2) = conc
+    let v1_pass = j_str(v1, "verdict") == "pass"
+    let v2_pass = j_str(v2, "verdict") == "pass"
+    ensure(v1_pass || v2_pass, "no passing concurrent run: ${j_str(v1, "reason")} / ${j_str(v2, "reason")}")?
+    let v1_inc = j_str(v1, "verdict") == "inconclusive"
+    let v2_inc = j_str(v2, "verdict") == "inconclusive"
+    ensure(v1_inc || v2_inc, "expected one inconclusive concurrent run")?
+    let passed_v = if v1_pass { v1.clone() } else { v2.clone() }
+    let passed_c = if v1_pass { c1 } else { c2 }
+    let pend_v = if v1_inc { v1.clone() } else { v2.clone() }
+    let pend_c = if v1_inc { c1 } else { c2 }
+    ensure_eq(j_str(j_field(pend_v, "plan"), "status"), "pending", "pending plan status")?
+    ensure_contains(j_str(pend_v, "reason"), "Visual criteria changed", "pending reason")?
+    ensure_eq(j_str(passed_v, "intentSha256"), j_str(pend_v, "intentSha256"), "intentSha256 match")?
+    ensure_eq(j_str(passed_v, "version"), "visual-v1", "visual version")?
+    ensure(passed_c == 0u8, "passed exit code expected 0, got ${passed_c}")?
+    ensure(pend_c == 1u8, "pending exit code expected 1, got ${pend_c}")?
+
+    let history = assert_plan_store_integrity(plans, id)?
+    let revs = j_arr(j_field(history, "revisions"))
+    ensure_eq_u64(revs.len(), 2u64, "history revisions length")?
+    ensure_eq(j_str(history, "activeRevisionId"), j_str(j_field(passed_v, "plan"), "activeRevisionId"), "activeRevisionId matches passed")?
+    let revision = j_str(j_field(pend_v, "plan"), "revisionId")
+    ensure(revision != j_str(history, "activeRevisionId"), "pending revision differs from active")?
+
+    let id_hash = sha256_str(j_quote(id))
+    for entry in revs {
+        let rev_id = j_str(entry, "revisionId")
+        let full_res = run_plans_cli(cli_bin, root, ["show", id.clone(), rev_id.clone()], base_env.clone())?
+        ensure(full_res.code == 0u8, "show revision failed: ${full_res.stderr}")?
+        let full = j_parse(full_res.stdout)?
+        let canon = "[${j_quote(id_hash)},${j_field(entry, "parent").encode()},${j_field(entry, "context").encode()},${j_field(full, "criteriaPlan").encode()}]"
+        ensure_eq(rev_id, sha256_str(canon), "canonical revisionId digest")?
+    }
+
+    let shown = run_plans_cli(cli_bin, root, ["show", id.clone(), revision.clone()], base_env.clone())?
+    ensure(shown.code == 0u8, "show pending failed: ${shown.stderr}")?
+    let shown_json = j_parse(shown.stdout)?
+    let shown_c0 = j_arr(j_field(j_field(shown_json, "criteriaPlan"), "criteria"))[0].clone()
+    let pend_c0 = j_arr(j_field(pend_v, "criteria"))[0].clone()
+    ensure_eq(j_str(shown_c0, "check"), j_str(pend_c0, "check"), "shown check matches pending")?
+
+    let accepted = run_plans_cli(cli_bin, root, ["accept", id.clone(), revision.clone()], base_env.clone())?
+    ensure(accepted.code == 0u8, "accept failed: ${accepted.stderr}")?
+    ensure_eq(j_str(j_parse(accepted.stdout)?, "activeRevisionId"), revision, "accepted activeRevisionId")?
+    let after_hist = assert_plan_store_integrity(plans, id)?
+    ensure_eq(j_str(after_hist, "activeRevisionId"), revision, "stored activeRevisionId after accept")?
+
+    let reuse_ov = base_ov.clone()
+    reuse_ov.push(("BLOODTEST_VISUAL_PLAN_MODE", .Some("reuse")))
+    let after = run_single_plan_visual(program, root, browser, manifest, "${scratch}/r3.json", env_with(reuse_ov), id, mut site, mut relay)?
+    ensure(after.0 == 0u8, "reuse exit code expected 0, got ${after.0}")?
+    ensure_eq(j_str(after.1, "verdict"), "pass", "reuse verdict")?
+    ensure_eq(j_str(after.1, "planId"), j_str(pend_v, "planId"), "reuse planId matches accepted")?
+
+    for bad in ["broken", "[123]", "[\"abc\"]"] {
+        let bad_ov = base_ov.clone()
+        bad_ov.push(("BLOODTEST_SECRETS", .Some(bad.clone())))
+        let bad_env = env_with(bad_ov)
+        let r_h = run_plans_cli(cli_bin, root, ["history", id.clone()], bad_env.clone())?
+        ensure(r_h.code != 0u8, "history should fail on ${bad}")?
+        ensure_contains("${r_h.stdout}${r_h.stderr}", "BLOODTEST_SECRETS", "history bad secrets msg")?
+        let r_s = run_plans_cli(cli_bin, root, ["show", id.clone()], bad_env.clone())?
+        ensure(r_s.code != 0u8, "show should fail on ${bad}")?
+        ensure_contains("${r_s.stdout}${r_s.stderr}", "BLOODTEST_SECRETS", "show bad secrets msg")?
+        let r_a = run_plans_cli(cli_bin, root, ["accept", id.clone(), revision.clone()], bad_env)?
+        ensure(r_a.code != 0u8, "accept should fail on ${bad}")?
+        ensure_contains("${r_a.stdout}${r_a.stderr}", "BLOODTEST_SECRETS", "accept bad secrets msg")?
+    }
+    let r_bogus = run_plans_cli(cli_bin, root, ["bogus", id.clone()], base_env.clone())?
+    ensure(r_bogus.code != 0u8, "bogus action should fail")?
+    ensure_contains("${r_bogus.stdout}${r_bogus.stderr}", "Usage:", "bogus usage msg")?
+    let r_no_id = run_plans_cli(cli_bin, root, ["history"], base_env.clone())?
+    ensure(r_no_id.code != 0u8, "history without id should fail")?
+
+    let secret = "private\"value\nwith\nquotes"
+    let sec_ov = base_ov.clone()
+    sec_ov.push(("BLOODTEST_SECRETS", .Some("[${j_quote(secret)}]")))
+    let sec_env = env_with(sec_ov)
+    let share = run_plans_cli(cli_bin, root, ["show", id.clone(), revision.clone()], sec_env.clone())?
+    ensure(share.code == 0u8, "show with quoted secret failed: ${share.stderr}")?
+    let _ = j_parse(share.stdout)?
+    let hist_share = run_plans_cli(cli_bin, root, ["history", id.clone()], sec_env)?
+    ensure(hist_share.code == 0u8, "history with quoted secret failed: ${hist_share.stderr}")?
+    let _ = j_parse(hist_share.stdout)?
+    say("ok concurrent native planners · ${revs.len()} revisions · private 0600 store")
+}
+
+// --- Port of `test/mutation-cli.mjs` ---
+
+struct MutFixture {
+    dir: str,
+    site: str,
+    source: str,
+    script: str,
+    log: str,
+    config: str,
+    env: Vec<str>,
+}
+
+fn make_mut_fixture() -> MutFixture needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { CheckFail } {
+    let dir = make_scratch("bloodtest mutator ")?
+    let site = "${dir}/site"
+    let source = "${site}/index.html"
+    let script = "${dir}/test suite.py"
+    let config = "${dir}/manifest.json"
+    let log = "${dir}/requests"
+    write_file(source, "Acme, 8 orders")?
+    let py = """
+    #!/usr/bin/env python3
+    import json, os, sys, urllib.request
+    args = sys.argv
+    def arg(name): return args[args.index(name) + 1]
+    with urllib.request.urlopen(arg('--base-url')) as resp:
+        text = resp.read().decode('utf-8')
+    with open(os.environ['TEST_LOG'], 'a', encoding='utf-8') as f:
+        f.write(text + '\\n')
+    failed = not text.startswith('Acme')
+    step = {'status': 'failed', 'expected': 'Acme', 'actual': 'Beta'} if failed else {'status': 'passed'}
+    test = {'status': 'unexpected' if failed else 'expected', 'results': [{'status': step['status'], 'steps': [step]}]}
+    report = {'errors': [], 'suites': [{'specs': [{'title': 'Payee name', 'ok': not failed, 'tests': [test]}]}]}
+    with open(arg('--report'), 'w', encoding='utf-8') as f:
+        json.dump(report, f)
+    sys.exit(1 if failed else 0)
+    """
+    write_exec(script, py)?
+    let path_val = std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"
+    let env = env_exact([
+        ("PATH", path_val),
+        ("TMPDIR", dir.clone()),
+        ("TEST_LOG", log.clone()),
+        ("MUT_PIDFILE", "${dir}/pids.json"),
+    ])
+    MutFixture { dir, site, source, script, log, config, env }
+}
+
+fn ensure_no_mutant_leak(dir: str, why: str) needs { std.sys.Fs } fails { CheckFail } {
+    for name in list_names(dir)? {
+        ensure(!name.starts_with("bloodtest-mutant-"), "${why}: mutant folder leaked: ${name}")?
+    }
+}
+
+fn run_mut(binary: str, f: MutFixture, mutations_json: str, extra: Vec<str> = []) -> CmdResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CheckFail } {
+    write_file(f.config, "{\"root\":\"site\",\"mutations\":${mutations_json}}")?
+    let args: Vec<str> = ["mutation", f.config.clone(), "--suite", f.script.clone()]
+    for a in extra { args.push(a.clone()) }
+    let res = run_plain(f.dir, binary, args, .Some(f.env.clone()), 60_000u64)?
+    ensure_no_mutant_leak(f.dir, "run_mut")?
+    res
+}
+
+fn mut_json(id: str, req_id: str, file: str, find: str, replace: str) -> str {
+    "{\"id\":${j_quote(id)},\"requirementId\":${j_quote(req_id)},\"file\":${j_quote(file)},\"find\":${j_quote(find)},\"replace\":${j_quote(replace)}}"
+}
+
+fn pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    let res = try { std.sys.Process.run(std.sys.command("kill"))?; true } catch { _ => false }
+    let _ = res
+    let cmd = std.sys.command("kill")
+    std.sys.arg(mut cmd, "-0")
+    std.sys.arg(mut cmd, "${pid}")
+    try { let _ = std.sys.Process.run(cmd)?; true } catch { _ => false }
+}
+
+fn serve_pids_for(dir: str) -> Vec<u64> needs { std.sys.Process, std.sys.Clock } fails { CheckFail } {
+    let res = run_plain(".", "ps", ["-axo", "pid=,command="], .None, 10_000u64)?
+    let out: Vec<u64> = []
+    for line in std.text.lines(res.stdout) {
+        if line.contains("--mutation-serve") && line.contains(dir) {
+            let trimmed = line.trim()
+            let parts = trimmed.split(" ")
+            if !parts.is_empty() {
+                let p = std.text.parse_u64(parts[0]) ?? 0u64
+                if p > 0u64 { out.push(p) }
+            }
+        }
+    }
+    out
+}
+
+fn send_signal(pid: u64, sig: i32) needs { std.sys.Process, std.sys.Clock } fails { CheckFail } {
+    let flag = if sig == 2 { "-INT" } else { "-TERM" }
+    let res = run_plain(".", "kill", [flag.clone(), "${pid}"], .None, 5_000u64)?
+    ensure(res.code == 0u8, "kill ${flag} ${pid} failed: ${res.stderr}")?
+}
+
+/// Port of all 8 tests from `test/mutation-cli.mjs`.
+pub fn check_mutation_cli() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CheckFail } {
+    let root = repo_root()
+    let bin_scratch = make_scratch("bloodtest-mutation-bin")?
+    defer clean_scratch(bin_scratch)
+    let binary = match std.sys.Env.var_non_empty("BLOODTEST_BIN") {
+        .Some(given) => {
+            ensure(path_exists(given), "BLOODTEST_BIN not found: ${given}")?
+            given
+        },
+        .None => {
+            let b = "${bin_scratch}/bloodtest"
+            build_target(root, "command.main", b)?
+            b
+        },
+    }
+    let m_name = mut_json("wrong-name", "BR-1", "index.html", "Acme", "Beta")
+    let m_count = mut_json("wrong-count", "BR-2", "index.html", "8", "0")
+    let m_invalid = mut_json("stale", "BR-1", "index.html", "never present", "Beta")
+
+    // Test 1: killed, survived, invalid verdicts + 50% score + 0600 report + exit codes
+    let f1 = make_mut_fixture()?
+    defer clean_scratch(f1.dir)
+    let out1 = "${f1.dir}/report.json"
+    let mixed = run_mut(binary, f1, "[${m_name},${m_count},${m_invalid}]", ["--report", out1.clone()])?
+    ensure(mixed.code == 2u8, "mixed exit code expected 2, got ${mixed.code}: ${mixed.stderr}")?
+    ensure_contains(mixed.stderr, "Mutations: 1 killed, 1 survived, 1 invalid, 0 inconclusive", "mixed summary")?
+    let rep1 = j_parse(read_text_ok(out1)?)?
+    ensure_eq_u64(j_u64(rep1, "version"), 1u64, "report.version")?
+    ensure(j_bool(j_field(rep1, "baseline"), "passed"), "baseline.passed")?
+    ensure_eq_u64(j_u64(j_field(rep1, "baseline"), "tests"), 1u64, "baseline.tests")?
+    let mutants = j_arr(j_field(rep1, "mutants"))
+    ensure_eq_u64(mutants.len(), 3u64, "mutants count")?
+    ensure_eq(j_str(mutants[0], "status"), "killed", "mutant 0 status")?
+    ensure_eq(j_str(mutants[1], "status"), "survived", "mutant 1 status")?
+    ensure_eq(j_str(mutants[2], "status"), "invalid", "mutant 2 status")?
+    ensure(j_bool(mutants[0], "reached"), "mutant 0 reached")?
+    ensure_eq_u64(j_u64(j_field(rep1, "summary"), "percent"), 50u64, "summary.percent")?
+    ensure(file_mode_low(out1)? == 384u32, "report must be 0600")?
+    ensure_eq(read_text_ok(f1.source)?, "Acme, 8 orders", "fixture untouched")?
+    ensure_eq(read_text_ok(f1.log)?, "Acme, 8 orders\nBeta, 8 orders\nAcme, 0 orders\n", "request log")?
+    ensure(run_mut(binary, f1, "[${m_name}]")?.code == 0u8, "all killed exit 0")?
+    ensure(run_mut(binary, f1, "[${m_count}]")?.code == 1u8, "survived exit 1")?
+    say("ok mutation 1: verdicts, score, permissions, exit codes")
+
+    // Test 2: red baseline abort
+    let f2 = make_mut_fixture()?
+    defer clean_scratch(f2.dir)
+    write_file(f2.source, "Beta Acme")?
+    let red = run_mut(binary, f2, "[${m_name}]")?
+    ensure(red.code == 2u8, "red baseline exit 2")?
+    let red_rep = j_parse(red.stdout)?
+    ensure(!j_bool(j_field(red_rep, "baseline"), "passed"), "red baseline.passed false")?
+    ensure_eq(j_str(j_field(red_rep, "baseline"), "reason"), "baseline has failing tests", "red baseline reason")?
+    ensure_eq(read_text_ok(f2.log)?, "Beta Acme\n", "red baseline only ran once")?
+    say("ok mutation 2: red baseline abort")
+
+    // Test 3: escapes, duplicate IDs, report into fixture/manifest, symlink & hardlink
+    let f3 = make_mut_fixture()?
+    defer clean_scratch(f3.dir)
+    let m_esc = mut_json("wrong-name", "BR-1", "../outside", "Acme", "Beta")
+    ensure(run_mut(binary, f3, "[${m_esc}]")?.code == 2u8, "escape rejected")?
+    ensure(run_mut(binary, f3, "[${m_name},${m_name}]")?.code == 2u8, "duplicate ID rejected")?
+    ensure(run_mut(binary, f3, "[${m_name}]", ["--report", f3.source.clone()])?.code == 2u8, "report into fixture rejected")?
+    ensure(run_mut(binary, f3, "[${m_name}]", ["--report", f3.config.clone()])?.code == 2u8, "report into manifest rejected")?
+    let alias = "${f3.site}/alias"
+    let _ = run_plain(".", "ln", ["-s", f3.source.clone(), alias.clone()])?
+    ensure(run_mut(binary, f3, "[${m_name}]")?.code == 2u8, "symlink rejected")?
+    remove_quiet(alias)
+    let _ = run_plain(".", "ln", [f3.source.clone(), alias.clone()])?
+    ensure(run_mut(binary, f3, "[${m_name}]")?.code == 2u8, "hardlink rejected")?
+    remove_quiet(alias)
+    ensure_eq(read_text_ok(f3.source)?, "Acme, 8 orders", "fixture untouched after rejections")?
+    say("ok mutation 3: escapes, links, duplicate IDs, report targets")
+
+    // Test 4: missing --suite, bad/zero --timeout-ms, unknown --bogus
+    let f4 = make_mut_fixture()?
+    defer clean_scratch(f4.dir)
+    write_file(f4.config, "{\"root\":\"site\",\"mutations\":[${m_name}]}")?
+    let no_suite = run_plain(f4.dir, binary, ["mutation", f4.config.clone()], .Some(f4.env.clone()))?
+    ensure(no_suite.code == 2u8, "missing suite exit 2")?
+    ensure_contains(no_suite.stderr, "usage: bloodtest mutation", "missing suite usage")?
+    let bad_to = run_plain(f4.dir, binary, ["mutation", f4.config.clone(), "--suite", "x", "--timeout-ms", "abc"], .Some(f4.env.clone()))?
+    ensure(bad_to.code == 2u8, "bad timeout exit 2")?
+    ensure_contains(bad_to.stderr, "invalid timeout", "bad timeout msg")?
+    let zero_to = run_plain(f4.dir, binary, ["mutation", f4.config.clone(), "--suite", "x", "--timeout-ms", "0"], .Some(f4.env.clone()))?
+    ensure(zero_to.code == 2u8, "zero timeout exit 2")?
+    let bogus = run_plain(f4.dir, binary, ["mutation", f4.config.clone(), "--suite", "x", "--bogus"], .Some(f4.env.clone()))?
+    ensure(bogus.code == 2u8, "unknown option exit 2")?
+    ensure_contains(bogus.stderr, "usage: bloodtest mutation", "unknown option usage")?
+    say("ok mutation 4: CLI option validation")
+
+    // Test 5: private 0600 overwrite of existing report
+    let f5 = make_mut_fixture()?
+    defer clean_scratch(f5.dir)
+    let out5 = "${f5.dir}/report.json"
+    write_file(out5, "stale")?
+    ensure(run_mut(binary, f5, "[${m_name}]", ["--report", out5.clone()])?.code == 0u8, "overwrite exit 0")?
+    ensure(file_mode_low(out5)? == 384u32, "overwritten report is 0600")?
+    ensure_eq_u64(j_u64(j_field(j_parse(read_text_ok(out5)?)?, "summary"), "percent"), 100u64, "overwritten percent")?
+    say("ok mutation 5: private report overwrite")
+
+    // Test 6: --timeout-ms 2000 deadline enforcement
+    let f6 = make_mut_fixture()?
+    defer clean_scratch(f6.dir)
+    write_exec(f6.script, "#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n")?
+    let to_res = run_mut(binary, f6, "[${m_name}]", ["--timeout-ms", "2000"])?
+    ensure(to_res.code == 2u8, "timeout exit 2")?
+    ensure_contains(j_str(j_field(j_parse(to_res.stdout)?, "baseline"), "reason"), "deadline", "timeout reason")?
+    say("ok mutation 6: deadline enforcement")
+
+    // Test 7: SIGINT (2) and SIGTERM (15) cleanup
+    for sig in [2i32, 15i32] {
+        let f7 = make_mut_fixture()?
+        defer clean_scratch(f7.dir)
+        let sig_py = """
+        #!/usr/bin/env python3
+        import json, os, subprocess, time
+        child = subprocess.Popen(['sleep', '60'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with open(os.environ['MUT_PIDFILE'], 'w', encoding='utf-8') as f:
+            json.dump({'pid': os.getpid(), 'child': child.pid}, f)
+        time.sleep(60)
+        """
+        write_exec(f7.script, sig_py)?
+        write_file(f7.config, "{\"root\":\"site\",\"mutations\":[${m_name}]}")?
+        let child = spawn_captured(f7.dir, binary, ["mutation", f7.config.clone(), "--suite", f7.script.clone(), "--timeout-ms", "60000"], .Some(f7.env.clone()), .Null, true)?
+        let out7 = std.bytes.Bytes.new()
+        let err7 = std.bytes.Bytes.new()
+        let pidfile = "${f7.dir}/pids.json"
+        let wait_until = std.sys.Clock.now() + 15_000u64 * 1_000_000u64
+        let pids_ready = false
+        while !pids_ready && std.sys.Clock.now() < wait_until {
+            let _ = drain_child(mut child, mut out7, mut err7, 5_000_000u64)
+            if path_exists(pidfile) && read_text_or_empty(pidfile).contains("\"child\"") {
+                let sp = try { serve_pids_for(f7.dir)? } catch { CheckFail { why } => { child.abort(); fail fail_check(why) } }
+                if sp.len() == 1u64 {
+                    pids_ready = true
+                }
+            }
+            sleep_ms(25u64)
+        }
+        if !pids_ready {
+            child.abort()
+            fail fail_check("signal ${sig}: timed out waiting for suite and fixture server")
+        }
+        let pids_raw = try { read_text_ok(pidfile)? } catch { CheckFail { why } => { child.abort(); fail fail_check(why) } }
+        let pids_json = try { j_parse(pids_raw)? } catch { CheckFail { why } => { child.abort(); fail fail_check(why) } }
+        let suite_pid = j_u64(pids_json, "pid")
+        let grand_pid = j_u64(pids_json, "child")
+        let campaign_pid = child.pid().to_u64()
+        let _ = try { send_signal(campaign_pid, sig)?; true } catch { CheckFail { why } => { child.abort(); fail fail_check(why) } }
+        let exit7: Option<std.sys.Exit> = .None
+        let exit_until = std.sys.Clock.now() + 15_000u64 * 1_000_000u64
+        while exit7 is .None {
+            exit7 = drain_child(mut child, mut out7, mut err7, 5_000_000u64)
+            if exit7 is .None && std.sys.Clock.now() >= exit_until {
+                child.abort()
+                fail fail_check("signal ${sig}: campaign did not exit")
+            }
+        }
+        finish_child_streams(mut child, mut out7, mut err7)
+        child.abort()
+        let code7 = match exit7 { .Some(st) => exit_code_u8(st), .None => 255u8 }
+        let stdout7 = std.text.from_utf8_lossy(out7)
+        let stderr7 = std.text.from_utf8_lossy(err7)
+        ensure(code7 == 2u8, "signal ${sig}: expected exit 2, got ${code7}: ${stderr7}")?
+        ensure_contains(stderr7, "interrupted", "signal ${sig}: stderr interrupted")?
+        ensure_eq(stdout7, "", "signal ${sig}: writes no report")?
+        let clean_until = std.sys.Clock.now() + 15_000u64 * 1_000_000u64
+        let clean_ok = false
+        while !clean_ok && std.sys.Clock.now() < clean_until {
+            if !pid_alive(suite_pid) && !pid_alive(grand_pid) && serve_pids_for(f7.dir)?.is_empty() {
+                clean_ok = true
+            } else {
+                sleep_ms(25u64)
+            }
+        }
+        ensure(clean_ok, "signal ${sig}: suite/grandchild/server still alive")?
+        ensure_no_mutant_leak(f7.dir, "signal ${sig}")?
+    }
+    say("ok mutation 7: SIGINT and SIGTERM cleanup")
+
+    // Test 8: fixture server bytes, root, decoded path, 404, HEAD, 400, traversal 404
+    let f8 = make_mut_fixture()?
+    defer clean_scratch(f8.dir)
+    write_bytes_file("${f8.site}/blob.bin", [0u8, 255u8, 10u8, 65u8])?
+    let srv_py = """
+    #!/usr/bin/env python3
+    import http.client, json, sys, urllib.parse, urllib.request, urllib.error
+    args = sys.argv
+    def arg(name): return args[args.index(name) + 1]
+    base = arg('--base-url')
+    port = urllib.parse.urlparse(base).port
+    problems = []
+    def check(name, ok, detail):
+        if not ok: problems.append(name + ': ' + str(detail))
+    with urllib.request.urlopen(base + '/blob.bin') as r:
+        data = list(r.read())
+        check('blob bytes', data == [0, 255, 10, 65], data)
+        check('blob type', r.headers.get('content-type') == 'application/json', r.headers.get('content-type'))
+    with urllib.request.urlopen(base + '/') as r:
+        home = r.read().decode('utf-8')
+        check('root page', home.startswith('Acme'), home[:20])
+    with urllib.request.urlopen(base + '/%69ndex.html') as r:
+        dec = r.read().decode('utf-8')
+        check('decoded path', dec.startswith('Acme'), dec[:20])
+    try:
+        urllib.request.urlopen(base + '/missing.txt')
+        check('missing is 404', False, 'did not raise')
+    except urllib.error.HTTPError as e:
+        check('missing is 404', e.code == 404, e.code)
+    conn = http.client.HTTPConnection('127.0.0.1', port)
+    conn.request('HEAD', '/index.html')
+    hr = conn.getresponse()
+    hbody = hr.read()
+    check('head length', hr.getheader('content-length') == str(len('Acme, 8 orders')), hr.getheader('content-length'))
+    check('head body', hbody == b'', 'body present')
+    conn.close()
+    for label, path, want in [('bad escape is 400', '/%zz', 400), ('traversal is 404', '/%2e%2e/secret.txt', 404)]:
+        c = http.client.HTTPConnection('127.0.0.1', port)
+        c.request('GET', path)
+        rr = c.getresponse()
+        rr.read()
+        check(label, rr.status == want, rr.status)
+        c.close()
+    failed = len(problems) > 0
+    step = {'status': 'failed', 'expected': 'Acme fixture served intact', 'actual': '; '.join(problems)} if failed else {'status': 'passed'}
+    test = {'status': 'unexpected' if failed else 'expected', 'results': [{'status': step['status'], 'steps': [step]}]}
+    report = {'errors': [], 'suites': [{'specs': [{'title': 'Fixture serving', 'ok': not failed, 'tests': [test]}]}]}
+    with open(arg('--report'), 'w', encoding='utf-8') as f:
+        json.dump(report, f)
+    sys.exit(1 if failed else 0)
+    """
+    write_exec(f8.script, srv_py)?
+    let r8 = run_mut(binary, f8, "[${m_name}]")?
+    ensure(r8.code == 0u8, "fixture server test failed: ${r8.stdout}\n${r8.stderr}")?
+    say("ok mutation 8: fixture server bytes, decoding, refusals")
+}

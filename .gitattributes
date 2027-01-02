@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.png binary
+test/grailtest.mjs linguist-vendored
+docs/report-preview.html linguist-generated
+tools/viewer.html linguist-vendored

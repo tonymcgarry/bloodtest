@@ -4,7 +4,7 @@
 
 A test runner for [Blood](https://github.com/anomalyco/blood) apps: browser and API tests of a Blood app, written in Blood beside the code they check. A suite compiles to one program, which starts the browser, runs the tests side by side and writes the report. If the app is not written in Blood, a TypeScript runner such as Playwright will fit it better; [coming from Playwright or Cypress](docs/MIGRATING.md) is for Blood apps whose tests were started there.
 
-It is early: [version 0.2.0](https://github.com/tonymcgarry/bloodtest/releases/tag/v0.2.0), on Blood 0.0.28, a language that is itself pre-alpha. See [what it can't do yet](#not-there-yet), the [changelog](CHANGELOG.md), and [what a version promises](COMPATIBILITY.md) when Blood changes. MIT licensed.
+It is early: [version 0.3.0](https://github.com/tonymcgarry/bloodtest/releases/tag/v0.3.0), on Blood 0.0.28, a language that is itself pre-alpha. See [what it can't do yet](#not-there-yet), the [changelog](CHANGELOG.md), and [what a version promises](COMPATIBILITY.md) when Blood changes. MIT licensed.
 
 | | |
 | --- | --- |
@@ -42,10 +42,10 @@ On Windows and on Intel Macs, use the Docker image, which has Blood, bloodtest a
 
 ```bash
 docker run --rm -v "$PWD/tests:/tests" --network host \
-  ghcr.io/tonymcgarry/bloodtest:0.2.0 run /tests --base-url http://127.0.0.1:3000
+  ghcr.io/tonymcgarry/bloodtest:0.3.0 run /tests --base-url http://127.0.0.1:3000
 ```
 
-In GitHub Actions, `uses: tonymcgarry/bloodtest@v0.2.0`. [CI](docs/CI.md) has the rest.
+In GitHub Actions, `uses: tonymcgarry/bloodtest@v0.3.0`. [CI](docs/CI.md) has the rest.
 
 ## Write tests in your own project
 
@@ -299,26 +299,27 @@ Chromium keeps its sandbox. Where it cannot have one, as in a container run as r
 
 ```bash
 ./install.sh --here      # builds bin/bloodtest in the checkout
-blood check && blood test  # runs all unit, regression, Git, provider, visual-plan, and mutation unit tests natively in Blood!
+blood check && blood test  # runs all unit, regression, Git, provider, visual-plan, and mutation unit tests natively in Blood
 ```
 
 ```bash
-node test/selftest.mjs /path/to/chromium
-node test/structure.mjs /path/to/chromium
-node test/authoring.mjs /path/to/chromium
+blood build suites.checks.main --dev -o bin/checks
+./bin/checks selftest /path/to/chromium
+./bin/checks structure /path/to/chromium
+./bin/checks authoring /path/to/chromium
 ```
 
-These harnesses check this repository itself, so they need Node 20 or newer; running bloodtest does not. The first runs `suites/selftest.blood`, `suites/tour.blood` and the folder `test/suite` in each browser you name and checks the report, including the tests that are meant to fail. The second does the same for groups, hooks, frames, retries, quarantine and the HTML, JUnit and Allure reports; the third for recording, picking and stepping. The page of the HTML report is [`tools/viewer.html`](tools/viewer.html); after changing it, `python3 tools/make-viewer.py`.
+`selftest` runs `suites/selftest.blood`, `suites/tour.blood` and the folder `test/suite` in each browser you name and checks the report, including the tests that are meant to fail. `structure` does the same for groups, hooks, frames, retries, quarantine and the HTML, JUnit and Allure reports; `authoring` for recording, picking and stepping. The page of the HTML report is [`tools/viewer.html`](tools/viewer.html); after changing it, `python3 tools/make-viewer.py`.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) covers setup, verification and pull requests. [RELEASING.md](RELEASING.md) says how a version is made.
 
-The [visual outcome](VISUAL.md), [regression](REGRESSION.md), and [mutation](MUTATION.md) harnesses run offline by default.
+The [visual outcome](VISUAL.md), [regression](REGRESSION.md), and [mutation](MUTATION.md) harnesses run offline by default (or run `./bin/checks all /path/to/chromium` for everything).
 
 ```bash
-node --test test/mutation-cli.mjs
-node test/visual.mjs /path/to/chromium
-node test/visual-plans-native.mjs /path/to/chromium
-node test/regression.mjs
-node test/regression-web.mjs /path/to/chromium
-node test/requirements.mjs /path/to/chromium
+./bin/checks mutation
+./bin/checks visual /path/to/chromium
+./bin/checks visual-plans /path/to/chromium
+./bin/checks regression
+./bin/checks regression-web /path/to/chromium
+./bin/checks requirements /path/to/chromium
 ```

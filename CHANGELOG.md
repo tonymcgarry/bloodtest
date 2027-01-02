@@ -2,17 +2,31 @@
 
 What changed in each release, newest first. [COMPATIBILITY.md](COMPATIBILITY.md) says what a version number promises.
 
-## Unreleased
+## 0.3.0 (2027-01-02)
 
-- bloodtest is a test runner for Blood apps — tests written in Blood beside the Blood code they check. The README, the command's help and the GitHub Action now say so plainly.
-- No Node.js at runtime any more. Regression selection, requirement coverage and the visual checks are built into the compiled program, and mutation testing is `bloodtest mutation`. Node remains only for this repository's development test harnesses and provider fixtures.
-- Visual plan inspection and acceptance use `bloodtest visual-plans history|show|accept`. Existing visual plan histories retain their format.
-- Split public API documentation in `COMPATIBILITY.md` into the stable core surface and experimental extensions.
-- Split `bloodtest/page.blood` into `page.blood`, `actions.blood`, and `expectations.blood`.
-- Moved all regression selection, requirements, and Git edge-case unit tests into native `blood test` (`bloodtest/regression_tests.blood` and `bloodtest/regression_git_tests.blood`), and removed the retired JavaScript reference helpers under `test/reference/`.
-- Added `SECURITY.md` and GitHub issue templates under `.github/ISSUE_TEMPLATE/`.
+Built on Blood 0.0.28.
 
-- Redesigned the offline HTML report with a test explorer, clearer failure and locator details, separate trace and network views, larger expandable snapshots, and a responsive layout. Refreshed the README screenshots and added a link to an interactive example report ([docs/report-preview.html](docs/report-preview.html)).
+### Breaking
+
+- **BLOODTEST_REGRESSION_HELPER** and **BLOODTEST_VISION_HELPER** are removed now that regression selection, requirement coverage, visual checks, and `bloodtest mutation` run natively inside the compiled program.
+- Installed `tools/*.mjs` scripts are removed now that regression selection, requirement coverage, visual checks, and `bloodtest mutation` run natively inside the compiled program.
+
+### Added
+
+- **bloodtest mutation**: measure which seeded defects the suite catches.
+- **bloodtest visual-plans history|show|accept**: inspect or accept a visual plan.
+- **CONTRIBUTING.md**: guidelines for contributing to bloodtest.
+- **SECURITY.md**: security policy and responsible disclosure.
+- GitHub issue templates under `.github/ISSUE_TEMPLATE/`.
+- `.gitattributes` Linguist config for repository hygiene.
+- Scheduled `blood-upstream.yml` Blood toolchain check.
+
+### Changed
+
+- Reframed as a test runner for Blood apps; `COMPATIBILITY.md` core vs experimental tiers.
+- Split `page.blood` into `page.blood`, `actions.blood`, and `expectations.blood`.
+- Redesigned offline HTML report viewer with interactive preview at docs/report-preview.html.
+- Replaced all internal Node `.mjs` harnesses and `test/reference/` with native Blood tests (`blood test` + `suites.checks.main`).
 
 ## 0.2.0 (2027-01-01)
 
@@ -31,7 +45,7 @@ Built on Blood 0.0.28.
 
 - **The `bloodtest` command**: `init`, `run`, `list`, `watch`, `record`, `pick`, `editor`, `doctor`, `version`. `./install.sh` installs it. It finds a browser by itself, reads `bloodtest.json` from the folder of tests, and keeps what it compiled in your cache folder.
 - **An HTML report**, `--html report.html`: one self-contained file with every test's timeline, a picture of each step, its network calls, and the failing locator with how many elements each part of it found.
-- **JUnit XML**, `--junit`, with flaky attempts, case ids as `test_key` and `test_id`, and attachments. **Allure results**, `--allure`.
+- **JUnit XML**, `--junit`, with flaky attempts, case ids as `test_key` and `test_id`, and **Allure results**, `--allure`.
 - **Retries and flaky tests**: `--retries N`. A test that passes on a retry is flaky, not passed, and the report says what differed between the run that failed and the one that passed: steps, call answers and timings, page errors.
 - **Quarantine**, `--quarantine FILE`: listed tests run and are reported but do not fail the run, each with a reason and a date it ends.
 - **Iframes**: `page.in_frame(locator) { frame => … }`, for frames of the same site, of other sites, and frames inside frames.

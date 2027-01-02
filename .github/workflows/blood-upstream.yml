@@ -1,0 +1,123 @@
+name: Blood Upstream Check
+
+on:
+  schedule:
+    - cron: "0 6 * * 1,4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare pinned and latest Blood releases
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pinned="$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' workspace.blood)"
+          tag="$(gh api repos/anomalyco/blood/releases/latest --jq .tag_name)"
+          latest="${tag#v}"
+          echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          if [[ "$tag" == "v$pinned" ]]; then
+            echo "Up to date on Blood v$pinned"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New Blood release available: $tag (pinned v$pinned)"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Clang
+        if: steps.check.outputs.changed == 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Test new Blood toolchain
+        if: steps.check.outputs.changed == 'true'
+        id: probe
+        env:
+          PINNED: ${{ steps.check.outputs.pinned }}
+          TAG: ${{ steps.check.outputs.tag }}
+          LATEST: ${{ steps.check.outputs.latest }}
+        run: |
+          set +e
+          installer="$(mktemp)"
+          trap 'rm -f "$installer"' EXIT
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/$TAG/tools/install/install.sh" -o "$installer"
+          dl_rc=$?
+          digest="unavailable"
+          install_rc=1
+          fetch_rc=1
+          check_rc=1
+          test_rc=1
+          if [[ $dl_rc -eq 0 ]]; then
+            digest="$(sha256sum "$installer" | awk '{print $1}')"
+            sh "$installer" --version "$LATEST" > /tmp/install.log 2>&1
+            install_rc=$?
+          fi
+          blood_bin="$HOME/.blood/toolchains/v$LATEST/blood"
+          if [[ $install_rc -eq 0 && -x "$blood_bin" ]]; then
+            sed -i "s/^ *toolchain: .*/    toolchain: \"$LATEST\"/" workspace.blood
+            "$blood_bin" pkg fetch > /tmp/fetch.log 2>&1
+            fetch_rc=$?
+            "$blood_bin" check > /tmp/check.log 2>&1
+            check_rc=$?
+            "$blood_bin" test > /tmp/test.log 2>&1
+            test_rc=$?
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          status_word() { if [[ "$1" -eq 0 ]]; then echo "pass"; else echo "fail (exit $1)"; fi; }
+          {
+            echo "A new Blood release is available: [$TAG](https://github.com/anomalyco/blood/releases/tag/$TAG) (currently pinned to \`v$PINNED\`)."
+            echo
+            echo "### Suggested upgrade steps"
+            echo
+            echo "1. Update \`toolchain\` in \`workspace.blood\` to \`\"$LATEST\"\`."
+            echo "2. Update \`digest\` in \`install-blood.sh\` to \`$digest\`."
+            echo "3. If syntax migrated, try: \`blood rewrite --to $LATEST --from $PINNED\`"
+            echo "4. Follow [RELEASING.md](RELEASING.md) to test, update \`CHANGELOG.md\`, and release."
+            echo
+            echo "### Automated probe results"
+            echo
+            echo "- installer download: $(status_word "$dl_rc")"
+            echo "- install: $(status_word "$install_rc")"
+            echo "- \`blood pkg fetch\`: $(status_word "$fetch_rc")"
+            echo "- \`blood check\`: $(status_word "$check_rc")"
+            echo "- \`blood test\`: $(status_word "$test_rc")"
+            for pair in "install:/tmp/install.log" "pkg fetch:/tmp/fetch.log" "blood check:/tmp/check.log" "blood test:/tmp/test.log"; do
+              name="${pair%%:*}"
+              file="${pair#*:}"
+              if [[ -s "$file" ]]; then
+                echo
+                echo "<details><summary>$name output (tail)</summary>"
+                echo
+                echo '```text'
+                tail -n 40 "$file"
+                echo '```'
+                echo "</details>"
+              fi
+            done
+          } > issue.md
+
+      - name: Open upgrade issue if none exists
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PINNED: ${{ steps.check.outputs.pinned }}
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          count="$(gh issue list --state open --search "Blood $TAG is available in:title" --json number --jq 'length')"
+          if [[ "$count" -eq 0 ]]; then
+            gh issue create \
+              --title "Blood $TAG is available (currently pinned to v$PINNED)" \
+              --body-file issue.md
+          else
+            echo "An open issue already exists for Blood $TAG ($count match)."
+          fi

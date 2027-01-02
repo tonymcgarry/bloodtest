@@ -19,10 +19,10 @@ The failed name check fails the assertion. The design can change as long as the 
 
 ## Try the example
 
-Use the [standard build setup](README.md#set-up) plus Node.js 20 or newer. Run from the repository root. No npm install is needed. The first command uses a real browser and a simulated OpenRouter endpoint. It makes no model requests.
+Use the [standard build setup](README.md#set-up). Run from the repository root after `blood build suites.checks.main --dev -o bin/checks`. The first command uses a real browser and a simulated OpenRouter endpoint. It makes no model requests.
 
 ```bash
-node test/visual.mjs /path/to/chromium
+./bin/checks visual /path/to/chromium
 ```
 
 Choose **one** provider for live tests. A new checkpoint normally makes two requests. Reusing its plan takes one. Usage counts against the selected account. There is no automatic switch between providers.
@@ -37,8 +37,8 @@ The CLI adapters use the local CLI login. They pass a restricted environment, om
 
 ```bash
 export BLOODTEST_VISION=codex
-node test/visual.mjs /path/to/chromium --live
-node test/visual.mjs /path/to/chromium --live --wrong
+./bin/checks visual /path/to/chromium --live
+./bin/checks visual /path/to/chromium --live --wrong
 ```
 
 The second demo deliberately shows the wrong payee. The demo harness succeeds when bloodtest detects it. Each demo prints its findings and removes both the temporary fixture and its isolated plan history. To use Claude Code, change the export to `claude`. For OpenRouter, supply both settings from the table before running with `BLOODTEST_VISION=openrouter`.

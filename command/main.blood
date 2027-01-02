@@ -2,7 +2,7 @@
 /// test in a browser and picks locators. It is the one thing to install; what it compiles a suite with lies beside it.
 namespace command
 
-const VERSION: str = "0.2.0"
+const VERSION: str = "0.3.0"
 
 const USAGE: str = "bloodtest ${VERSION}: a test runner for Blood apps — tests of web pages and APIs, written in Blood
 

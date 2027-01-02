@@ -1,0 +1,628 @@
+/// Shared helpers for native Blood integration harnesses (`blood build suites.checks.main -o bin/checks`).
+namespace suites.checks
+
+/// Failure reported by any integration harness check.
+pub struct CheckFail { pub why: str }
+
+pub fn fail_check(why: str) -> CheckFail { CheckFail { why: why.clone() } }
+
+pub fn ensure(ok: bool, why: str) fails { CheckFail } {
+    if !ok { fail fail_check(why) }
+}
+
+pub fn ensure_eq(got: str, want: str, why: str) fails { CheckFail } {
+    if got != want { fail fail_check("${why}: expected \"${want}\", got \"${got}\"") }
+}
+
+pub fn ensure_eq_u64(got: u64, want: u64, why: str) fails { CheckFail } {
+    if got != want { fail fail_check("${why}: expected ${want}, got ${got}") }
+}
+
+pub fn ensure_contains(hay: str, needle: str, why: str) fails { CheckFail } {
+    if !hay.contains(needle) { fail fail_check("${why}: expected \"${needle}\" in \"${clip_text(hay, 400)}\"") }
+}
+
+pub fn ensure_not_contains(hay: str, needle: str, why: str) fails { CheckFail } {
+    if hay.contains(needle) { fail fail_check("${why}: did not expect \"${needle}\" in \"${clip_text(hay, 400)}\"") }
+}
+
+pub fn clip_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    "${s[0..std.text.floor_char_boundary(s, max_bytes)]}..."
+}
+
+pub fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${line}\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn repo_root() -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+}
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn read_text_ok(path: str) -> str needs { std.sys.Fs } fails { CheckFail } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail fail_check("cannot read ${path}: ${kind}"),
+        std.Malformed { .. } => fail fail_check("invalid UTF-8 in ${path}"),
+    }
+}
+
+pub fn read_bytes_ok(path: str) -> Vec<u8> needs { std.sys.Fs } fails { CheckFail } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => fail fail_check("cannot read ${path}: ${kind}"),
+    }
+}
+
+pub fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+pub fn parent_dir(path: str) -> str {
+    let last: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == 47 { last = .Some(i) }
+    }
+    match last {
+        .Some(pos) => if pos == 0 { "/" } else { path[0..pos].clone() },
+        .None => ".",
+    }
+}
+
+pub fn write_file(path: str, text: str) needs { std.sys.Fs } fails { CheckFail } {
+    let dir = parent_dir(path)
+    if !dir.is_empty() && dir != "." {
+        try { std.sys.Fs.make_dir_all(dir)? } catch {
+            std.sys.IoError { kind, .. } => fail fail_check("cannot create dir ${dir}: ${kind}"),
+        }
+    }
+    try { std.sys.write_text(path, text)? } catch {
+        std.sys.IoError { kind, .. } => fail fail_check("cannot write ${path}: ${kind}"),
+    }
+}
+
+pub fn write_bytes_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { CheckFail } {
+    let dir = parent_dir(path)
+    if !dir.is_empty() && dir != "." {
+        try { std.sys.Fs.make_dir_all(dir)? } catch {
+            std.sys.IoError { kind, .. } => fail fail_check("cannot create dir ${dir}: ${kind}"),
+        }
+    }
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail fail_check("cannot write ${path}: ${kind}"),
+    }
+}
+
+pub fn write_exec(path: str, text: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CheckFail } {
+    write_file(path, text)?
+    let res = run_plain(".", "chmod", ["0700", path.clone()])?
+    ensure(res.code == 0, "chmod failed on ${path}: ${res.stderr}")?
+}
+
+pub fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { CheckFail } {
+    try { std.sys.Fs.make_dir_all(dst)? } catch {
+        std.sys.IoError { kind, .. } => fail fail_check("cannot create dir ${dst}: ${kind}"),
+    }
+    let entries = try { std.sys.Fs.list(src)? } catch {
+        std.sys.IoError { kind, .. } => fail fail_check("cannot list ${src}: ${kind}"),
+    }
+    for entry in entries {
+        let from = "${src}/${entry.name}"
+        let to = "${dst}/${entry.name}"
+        if entry.kind is .Dir {
+            copy_tree(from, to)?
+        } else {
+            let _ = try { std.sys.Fs.copy_file(from, to)? } catch {
+                std.sys.IoError { kind, .. } => fail fail_check("cannot copy ${from} to ${to}: ${kind}"),
+            }
+        }
+    }
+}
+
+pub fn list_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { CheckFail } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, .. } => fail fail_check("cannot list ${dir}: ${kind}"),
+    }
+    let out: Vec<str> = []
+    for entry in entries { out.push(entry.name.clone()) }
+    out
+}
+
+pub fn make_scratch(prefix: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { CheckFail } {
+    let base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let rnd = try { std.sys.Random.bytes(8)? } catch {
+        std.os.Errno { .. } => fail fail_check("cannot generate random bytes"),
+    }
+    let dir = "${base}/${prefix}-${std.enc.hex_str(rnd)}"
+    try { std.sys.Fs.create_dir_mode(dir, 448u32)? } catch {
+        std.sys.IoError { kind, .. } => fail fail_check("cannot create scratch dir ${dir}: ${kind}"),
+    }
+    dir
+}
+
+pub fn clean_scratch(dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if std.sys.Env.var_non_empty("KEEP") is .Some(_) {
+        say("kept in ${dir}")
+        return
+    }
+    remove_quiet(dir)
+}
+
+pub fn sha256_hex(bytes: Vec<u8>) -> str {
+    let digest = std.crypto.sha256(bytes.view_of())
+    std.enc.hex_str(digest)
+}
+
+pub fn sha256_str(s: str) -> str {
+    sha256_hex(std.bytes.of_str(s))
+}
+
+pub fn file_mode_low(path: str) -> u32 needs { std.sys.Fs } fails { CheckFail } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind, .. } => fail fail_check("cannot stat ${path}: ${kind}"),
+    }
+    st.mode.to_u32() & 511u32
+}
+
+pub fn blood_bin(root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLOOD_BIN") is .Some(given) { return given }
+    let ws = read_text_or_empty("${root}/workspace.blood")
+    let pin = ""
+    for line in std.text.lines(ws) {
+        let t = line.trim()
+        if t.starts_with("toolchain:") {
+            pin = t["toolchain:".len()..].trim().replace("\"", "")
+        }
+    }
+    if !pin.is_empty() {
+        if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+            let candidate = "${home}/.blood/toolchains/v${pin}/blood"
+            if path_exists(candidate) { return candidate }
+        }
+    }
+    "blood"
+}
+
+pub struct CmdResult { pub code: u8, pub stdout: str, pub stderr: str }
+
+pub fn env_with(overrides: Vec<(str, Option<str>)>, strip_prefixes: Vec<str> = []) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for kv in std.sys.Env.vars() {
+        let key = kv.0
+        let drop = false
+        for p in strip_prefixes {
+            if key.starts_with(p) { drop = true }
+        }
+        for ov in overrides {
+            if ov.0 == key { drop = true }
+        }
+        if !drop { out.push("${key}=${kv.1}") }
+    }
+    for i in 0..overrides.len() {
+        let key = overrides[i].0
+        let shadowed = false
+        for j in (i + 1)..overrides.len() {
+            if overrides[j].0 == key { shadowed = true }
+        }
+        if !shadowed && overrides[i].1 is .Some(v) {
+            out.push("${key}=${v}")
+        }
+    }
+    out
+}
+
+pub fn env_exact(pairs: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for kv in pairs { out.push("${kv.0}=${kv.1}") }
+    out
+}
+
+pub fn exit_code_u8(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { number } => if number > 127u8 { 255u8 } else { 128u8 + number },
+        .Unknown => 255u8,
+    }
+}
+
+pub fn spawn_captured(cwd: str, program: str, args: Vec<str>, env: Option<Vec<str>> = .None, stdin_mode: std.sys.StdinMode = .Null, own_group: bool = true) -> std.sys.IoChild needs { std.sys.Process } fails { CheckFail } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.env = env.clone()
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    let opts = std.sys.SpawnOptions { stdin: stdin_mode, stdout: .Capture, stderr: .Capture, own_group, reset_sigpipe: true }
+    try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { kind, .. } => fail fail_check("could not spawn ${program}: ${kind}"),
+    }
+}
+
+pub fn drain_child(mut child: std.sys.IoChild, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes, slice_ns: u64 = 2_000_000u64) -> Option<std.sys.Exit> needs { std.sys.Process } {
+    let _ = try { child.read_stdout_within(mut out, slice_ns)? } catch { std.sys.IoError { .. } => 0u64 }
+    let _ = try { child.read_stderr_within(mut err, slice_ns)? } catch { std.sys.IoError { .. } => 0u64 }
+    try { child.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
+}
+
+pub fn finish_child_streams(mut child: std.sys.IoChild, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes) needs { std.sys.Process } {
+    loop {
+        let got = try { child.read_stdout_within(mut out, 20_000_000u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 { break }
+    }
+    loop {
+        let got = try { child.read_stderr_within(mut err, 20_000_000u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 { break }
+    }
+}
+
+pub fn run_plain(cwd: str, program: str, args: Vec<str>, env: Option<Vec<str>> = .None, timeout_ms: u64 = 60_000u64) -> CmdResult needs { std.sys.Process, std.sys.Clock } fails { CheckFail } {
+    let child = spawn_captured(cwd, program, args, env, .Null, true)?
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let exit: Option<std.sys.Exit> = .None
+    while exit is .None {
+        exit = drain_child(mut child, mut out, mut err, 5_000_000u64)
+        if exit is .None && std.sys.Clock.now() >= deadline {
+            child.abort()
+            fail fail_check("${program} timed out after ${timeout_ms} ms")
+        }
+    }
+    finish_child_streams(mut child, mut out, mut err)
+    child.abort()
+    let code = match exit { .Some(st) => exit_code_u8(st), .None => 255u8 }
+    CmdResult { code, stdout: std.text.from_utf8_lossy(out), stderr: std.text.from_utf8_lossy(err) }
+}
+
+pub fn build_target(root: str, entry: str, out: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { CheckFail } {
+    let blood = blood_bin(root)
+    let res = run_plain(root, blood, ["build", entry.clone(), "--dev", "-o", out.clone()], .None, 180_000u64)?
+    if res.code != 0 {
+        fail fail_check("building ${entry} failed (exit ${res.code}):\n${res.stdout}\n${res.stderr}")
+    }
+}
+
+// --- Non-blocking HTTP/1.1 test server ---
+
+pub struct HttpReq {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub raw_target: str,
+    pub headers: Vec<(str, str)>,
+    pub body: str,
+}
+
+pub fn HttpReq.header(r: HttpReq, name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    for h in r.headers {
+        if h.0 == lower { return h.1.clone() }
+    }
+    ""
+}
+
+pub struct HttpRes {
+    pub status: u16,
+    pub reason: str,
+    pub content_type: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+fn status_reason(status: u16) -> str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        302 => "Found",
+        400 => "Bad Request",
+        404 => "Not Found",
+        409 => "Conflict",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+
+pub fn res_bytes(status: u16, content_type: str, body: Vec<u8>, headers: Vec<(str, str)> = []) -> HttpRes {
+    HttpRes { status, reason: status_reason(status), content_type: content_type.clone(), headers: headers.clone(), body: body.clone() }
+}
+
+pub fn res_html(status: u16, body: str) -> HttpRes {
+    res_bytes(status, "text/html; charset=utf-8", std.bytes.of_str(body))
+}
+
+pub fn res_json(status: u16, body: str) -> HttpRes {
+    res_bytes(status, "application/json", std.bytes.of_str(body))
+}
+
+pub fn res_text(status: u16, body: str, headers: Vec<(str, str)> = []) -> HttpRes {
+    res_bytes(status, "text/plain", std.bytes.of_str(body), headers)
+}
+
+pub fn res_status(status: u16, headers: Vec<(str, str)> = []) -> HttpRes {
+    res_bytes(status, "text/plain", [], headers)
+}
+
+struct HttpConn { fd: std.os.Fd, buf: std.bytes.Bytes }
+
+pub linear struct HttpListener {
+    pub fd: std.os.Fd,
+    pub port: u16,
+    callers: Vec<HttpConn>,
+}
+
+pub linear struct PendingHttp {
+    fd: std.os.Fd,
+    pub req: HttpReq,
+}
+
+pub fn listen_http(dual_stack: bool = false) -> HttpListener needs { std.sys.Net } fails { CheckFail } {
+    let listener: Option<std.os.Fd> = if dual_stack {
+        try {
+            Option<std.os.Fd>.Some(std.sys.Net.listen(std.sys.SocketAddr.unspecified_v6(0u16), std.sys.ListenOptions { v6_only: .Some(false) })?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+    } else {
+        .None
+    }
+    let fd = match move listener {
+        .Some(f) => f,
+        .None => try {
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        } catch {
+            std.sys.IoError { kind, .. } => fail fail_check("could not bind HTTP server: ${kind}"),
+        },
+    }
+    let port = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move fd)
+            fail fail_check("could not configure HTTP listener: ${kind}")
+        },
+    }
+    HttpListener { fd, port, callers: [] }
+}
+
+pub fn close_http(move srv: HttpListener) needs { std.sys.Net } {
+    let HttpListener { fd, port: _, callers } = srv
+    for c in move callers {
+        let HttpConn { fd: cfd, buf: _ } = c
+        std.sys.Net.close_quiet(move cfd)
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn find_header_end(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 4 { return .None }
+    for i in 0..(bytes.len() - 3) {
+        if bytes[i] == 13 && bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn decode_chunked(raw: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    loop {
+        let line_end: Option<u64> = .None
+        if pos + 1 < raw.len() {
+            for i in pos..(raw.len() - 1) {
+                if raw[i] == 13 && raw[i + 1] == 10 {
+                    line_end = .Some(i)
+                    break
+                }
+            }
+        }
+        let .Some(le) = line_end else { return .None }
+        let size_s = std.text.from_utf8_lossy(raw[pos..le])
+        let semi = size_s.find(";") ?? size_s.len()
+        let hex = size_s[0..semi].trim()
+        let size: u64 = 0
+        for i in 0..hex.len() {
+            let b = hex.byte(i)
+            let d: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+                else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+                else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+                else { return .None }
+            size = size * 16 + d
+        }
+        let data_start = le + 2
+        if size == 0 {
+            if raw.len() < data_start + 2 { return .None }
+            return .Some(out)
+        }
+        if raw.len() < data_start + size + 2 { return .None }
+        for i in 0..size { out.push(raw[data_start + i]) }
+        pos = data_start + size + 2
+    }
+}
+
+pub fn parse_http_bytes(view: [u8]) -> Option<HttpReq> {
+    let .Some(hdr_end) = find_header_end(view) else { return .None }
+    let head = std.text.from_utf8_lossy(view[0..hdr_end])
+    let lines = std.text.lines(head)
+    if lines.is_empty() { return .None }
+    let first = lines[0].split(" ")
+    if first.len() < 2 { return .None }
+    let method = first[0].clone()
+    let target = first[1].clone()
+    let headers: Vec<(str, str)> = []
+    let content_len: u64 = 0
+    let chunked = false
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") ?? continue
+        let name = std.text.ascii_lower_str(lines[i][0..colon].trim())
+        let value = lines[i][colon + 1..].trim().clone()
+        if name == "content-length" { content_len = std.text.parse_u64(value) ?? 0 }
+        if name == "transfer-encoding" && std.text.ascii_lower_str(value).contains("chunked") { chunked = true }
+        headers.push((name, value))
+    }
+    let body_start = hdr_end + 4
+    let body_bytes: Vec<u8> = []
+    if chunked {
+        let .Some(decoded) = decode_chunked(view[body_start..]) else { return .None }
+        body_bytes = decoded
+    } else {
+        if view.len() < body_start + content_len { return .None }
+        body_bytes = view[body_start..(body_start + content_len)].to_vec()
+    }
+    let q = target.find("?") ?? target.len()
+    let path = target[0..q].clone()
+    let query = if q < target.len() { target[q + 1..].clone() } else { "" }
+    .Some(HttpReq { method, path, query, raw_target: target, headers, body: std.text.from_utf8_lossy(body_bytes) })
+}
+
+fn parse_http_req(buf: std.bytes.Bytes) -> Option<HttpReq> {
+    parse_http_bytes(buf.view_of())
+}
+
+/// Accepts incoming sockets and returns one complete HTTP request when ready.
+pub fn next_http(mut srv: HttpListener) -> Option<PendingHttp> needs { std.sys.Net } {
+    loop {
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(srv.fd)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(cfd) = accepted else { break }
+        let ok = try { std.sys.Net.set_nonblocking(cfd, true)?; true } catch { std.sys.IoError { .. } => false }
+        if ok {
+            srv.callers.push(HttpConn { fd: cfd, buf: std.bytes.Bytes.new() })
+        } else {
+            std.sys.Net.close_quiet(move cfd)
+        }
+    }
+    let picked: Option<PendingHttp> = .None
+    let have = false
+    let staying: Vec<HttpConn> = []
+    let callers = std.mem.take(mut srv.callers)
+    for one in move callers {
+        if have {
+            staying.push(one)
+            continue
+        }
+        let HttpConn { fd: cfd, buf } = one
+        let closed = false
+        loop {
+            let n: Option<u64> = try {
+                .Some(std.sys.Net.recv_upto(cfd, mut buf, 65_536u64)?)
+            } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => .None,
+                std.sys.IoError { .. } => { closed = true; .None },
+            }
+            match n {
+                .Some(0u64) => { closed = true; break },
+                .Some(_) => {},
+                .None => break,
+            }
+        }
+        if parse_http_req(buf) is .Some(req) {
+            let old = std.mem.replace(mut picked, .Some(PendingHttp { fd: cfd, req }))
+            match move old {
+                .Some(p) => {
+                    let PendingHttp { fd: ofd, req: _ } = p
+                    std.sys.Net.close_quiet(move ofd)
+                },
+                .None => {},
+            }
+            have = true
+        } else if closed {
+            std.sys.Net.close_quiet(move cfd)
+        } else {
+            staying.push(HttpConn { fd: cfd, buf })
+        }
+    }
+    let leftover = std.mem.replace(mut srv.callers, move staying)
+    for c in move leftover {
+        let HttpConn { fd: cfd, buf: _ } = c
+        std.sys.Net.close_quiet(move cfd)
+    }
+    picked
+}
+
+pub fn reply_http(move pending: PendingHttp, res: HttpRes) needs { std.sys.Net } {
+    let PendingHttp { fd, req } = pending
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("HTTP/1.1 ${res.status} ${res.reason}\r\n")
+    let has_ct = false
+    let has_cl = false
+    for h in res.headers {
+        let lower = std.text.ascii_lower_str(h.0)
+        if lower == "content-type" { has_ct = true }
+        if lower == "content-length" { has_cl = true }
+        wire.push_str("${h.0}: ${h.1}\r\n")
+    }
+    if !has_ct { wire.push_str("Content-Type: ${res.content_type}\r\n") }
+    if !has_cl { wire.push_str("Content-Length: ${res.body.len()}\r\n") }
+    wire.push_str("Cache-Control: no-store\r\nConnection: close\r\n\r\n")
+    if req.method != "HEAD" {
+        wire.push_bytes(res.body.view_of())
+    }
+    let _ = try { std.sys.Net.set_nonblocking(fd, false)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Net.send(fd, wire.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Net.close_quiet(move fd)
+}
+
+// --- JSON helpers on std.json.Value ---
+
+pub fn j_parse(text: str) -> std.json.Value fails { CheckFail } {
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail fail_check("invalid JSON: ${clip_text(text, 240)}"),
+    }
+}
+
+pub fn j_field(v: std.json.Value, key: str) -> std.json.Value {
+    try { v.get(key)? } catch { NotFound => std.json.Value.Null }
+}
+
+pub fn j_has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+
+pub fn j_str(v: std.json.Value, key: str) -> str {
+    j_field(v, key).as_str() ?? ""
+}
+
+pub fn j_u64(v: std.json.Value, key: str) -> u64 {
+    j_field(v, key).as_u64() ?? 0u64
+}
+
+pub fn j_bool(v: std.json.Value, key: str) -> bool {
+    j_field(v, key).as_bool() ?? false
+}
+
+pub fn j_arr(v: std.json.Value) -> Vec<std.json.Value> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            out
+        },
+        _ => [],
+    }
+}
+
+pub fn j_strs(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in j_arr(v) {
+        if item.as_str() is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+pub fn j_quote(s: str) -> str {
+    std.json.Value.Str { value: s.clone() }.encode()
+}

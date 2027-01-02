@@ -12,10 +12,8 @@ A release is a Git tag `vX.Y.Z`. [COMPATIBILITY.md](COMPATIBILITY.md) says which
    ```bash
    ./install.sh --here
    blood check && blood test
-   node --test test/mutation-cli.mjs
-   node test/selftest.mjs "$CHROME" && node test/structure.mjs "$CHROME" && node test/authoring.mjs "$CHROME"
-   node test/regression.mjs && node test/regression-web.mjs "$CHROME" && node test/requirements.mjs "$CHROME" && node test/visual.mjs "$CHROME"
-   node test/visual-plans-native.mjs "$CHROME"
+   blood build suites.checks.main --dev -o bin/checks
+   ./bin/checks all "$CHROME"
    docker build -t bloodtest:next . && docker run --rm bloodtest:next doctor
    ```
 
@@ -27,16 +25,12 @@ A release is a Git tag `vX.Y.Z`. [COMPATIBILITY.md](COMPATIBILITY.md) says which
 git tag -a vX.Y.Z -m "bloodtest X.Y.Z" && git push origin vX.Y.Z
 ```
 
-[`release.yml`](.github/workflows/release.yml) then checks that the tag is the version in the code and the changelog, builds the command on Linux (x86-64, arm64) and macOS (arm64), attaches the archives with their SHA-256 sums to a GitHub release whose notes are that version's part of the changelog, and pushes the Docker image `ghcr.io/tonymcgarry/bloodtest` as `X.Y.Z`, `X.Y` and `latest`.
+[release.yml](.github/workflows/release.yml) then checks that the tag is the version in the code and the changelog, builds the command on Linux (x86_64, arm64) and macOS (arm64), attaches the archives with their SHA-256 sums to a GitHub release whose notes are that version's part of the changelog, and pushes the Docker image `ghcr.io/tonymcgarry/bloodtest` as `X.Y.Z`, `X.Y` and `latest`.
 
-An archive holds what `install.sh` installs: `bin/bloodtest`, the library and the helpers. It still needs Blood on the machine, which `install-blood.sh` inside it installs: bloodtest compiles each suite, so it cannot be one file with nothing beside it.
+An archive holds what `install.sh` installs: `bin/bloodtest` and the library. It still needs Blood on the machine, which `install-blood.sh` inside it installs: bloodtest compiles each suite, so it cannot be one file with nothing beside it.
 
 ## A new Blood version
 
 1. Change `toolchain` in [`workspace.blood`](workspace.blood), and the installer digest in [`install-blood.sh`](install-blood.sh), as its comment says.
 2. `blood pkg fetch`, then fix what no longer compiles. Blood's own `share/migrations/UPGRADE.md` lists what changed.
 3. If a change reaches test code, show the line before and after under **Breaking**, and make the release a minor one.
-
-## Not yet done
-
-The release workflow has not run: there is no tag yet. Expect to fix it on the first release, and delete this section once it has worked.

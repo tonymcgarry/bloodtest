@@ -1,0 +1,1000 @@
+/// Native Blood ports of `test/selftest.mjs`, `test/structure.mjs`, and `test/authoring.mjs`.
+namespace suites.checks
+
+// --- 1. check_selftest ---
+
+fn selftest_expected_failure(title: str) -> Option<Vec<str>> {
+    match title {
+        "[fails] an expectation that never comes true" => .Some(["expect the text of heading \"Payees\" to be Refunds: its text differs after 1000 ms, got \"Payees\""]),
+        "[fails] an ambiguous click" => .Some(["click #payees li: it matches 2 elements"]),
+        "[fails] an error the page throws" => .Some(["the page threw: Error: the page broke"]),
+        "[fails] a body that stops the program" => .Some(["the test stopped its program"]),
+        "[fails] a broken rule comes down to the smallest case" => .Some(["the smallest that does is (700): it is not"]),
+        "[fails] rules find what keeps people out" => .Some(["names no language", "without words for it", "without a label", "contrast of"]),
+        "[fails] a picture shows what moved" => .Some(["% of the points differ"]),
+        "[fails] what a search shows depends on which answer is last" => .Some(["bo", "b"]),
+        "[fails] a banner covers a button at some widths" => .Some(["701", "799"]),
+        _ => .None,
+    }
+}
+
+fn selftest_conditions_html(moved: bool) -> str {
+    let style = if moved { " style=\"margin-left:40px\"" } else { "" }
+    "<!DOCTYPE html><html lang=\"en\"><title>Conditions</title><meta name=\"viewport\" content=\"width=device-width\"><link rel=\"icon\" href=\"data:,\"><h1${style}>Conditions</h1><p id=\"now\"></p><button id=\"wait\">Wait</button> <button id=\"send\">Send</button><p id=\"waited\"></p><p id=\"sent\"></p><script>\nconst $$ = (id) => document.getElementById(id), post = () => fetch(\"/api/rate\").then(() => { $$(\"sent\").textContent = \"sent\"; }, () => { $$(\"sent\").textContent = \"waiting\"; });\nif (navigator.language === \"de-DE\") $$(\"now\").textContent = new Date().toLocaleString() + \" \" + (1234.5).toLocaleString();\n$$(\"wait\").onclick = () => setTimeout(() => { $$(\"waited\").textContent = \"a minute later\"; }, 60000);\n$$(\"send\").onclick = post; addEventListener(\"online\", post);\n</script></html>"
+}
+
+fn selftest_barriers_html() -> str {
+    r#"<!DOCTYPE html><title>Barriers</title><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="9" height="9"><input><p style="color:#bbb">Hard to read</p>"#
+}
+
+fn selftest_search_html() -> str {
+    r#"<!DOCTYPE html><html lang="en"><title>Search</title><link rel="icon" href="data:,"><input id="q" autofocus><p id="found"></p><script>
+const q = document.getElementById("q"); q.focus();
+q.oninput = async () => { document.getElementById("found").textContent = await (await fetch("/find?q=" + q.value)).json(); };
+</script></html>"#
+}
+
+fn selftest_banner_html() -> str {
+    r#"<!DOCTYPE html><html lang="en"><title>Pay</title><link rel="icon" href="data:,"><style>#banner{display:none;position:fixed;inset:0;background:#fff}@media (min-width:701px) and (max-width:799px){#banner{display:block}}</style><button>Pay</button><div id="banner">Offer</div></html>"#
+}
+
+fn selftest_pay_charge(bank: str, scratch: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CheckFail } {
+    let tmp = "${scratch}/charge_body.json"
+    let first = run_plain(".", "curl", ["-s", "-o", tmp.clone(), "-w", "%{http_code}", "-X", "POST", "${bank}/charges", "-d", "{}"], .None, 15_000u64)?
+    if first.stdout.trim() != "200" {
+        let _ = run_plain(".", "curl", ["-s", "-o", tmp.clone(), "-w", "%{http_code}", "-X", "POST", "${bank}/charges", "-d", "{}"], .None, 15_000u64)?
+    }
+    read_text_or_empty(tmp)
+}
+
+fn selftest_handle_req(req: HttpReq, page_html: str, scratch: str, mut sold_out: bool) -> HttpRes needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CheckFail } {
+    if req.path == "/api/orders" && req.method == "POST" {
+        let run_id = req.header("x-run-id")
+        let header_json = if run_id.is_empty() { "null" } else { j_quote(run_id) }
+        return res_json(201u16, "{\"order\":${req.body},\"header\":${header_json}}")
+    }
+    if req.path == "/api/rate" {
+        return res_json(200u16, "{\"rate\":99}")
+    }
+    if req.path == "/seat" {
+        let st: u16 = if sold_out { 409u16 } else { 201u16 }
+        sold_out = true
+        return res_json(st, "{}")
+    }
+    if req.path == "/invoices/1" {
+        let st: u16 = if req.header("x-person") == "ada" { 200u16 } else { 404u16 }
+        return res_json(st, "{}")
+    }
+    if req.path.starts_with("/delivery/") {
+        let n = std.text.parse_i64(req.path[10..]) ?? 0i64
+        let price: u64 = if n >= 50i64 { 0u64 } else { 5u64 }
+        return res_json(200u16, "{\"price\":${price}}")
+    }
+    if req.path == "/api/orders" {
+        return res_json(404u16, "{}")
+    }
+    if req.path.starts_with("/split/") {
+        let n = std.text.parse_i64(req.path[7..]) ?? 0i64
+        return res_json(200u16, "{\"sum\":${n}}")
+    }
+    if req.path == "/pay" {
+        let parsed = j_parse(req.body)?
+        let bank = j_str(parsed, "bank")
+        let body = selftest_pay_charge(bank, scratch)?
+        return res_json(200u16, body)
+    }
+    if req.path.starts_with("/conditions") {
+        return res_html(200u16, selftest_conditions_html(req.raw_target.ends_with("moved")))
+    }
+    if req.path == "/barriers" {
+        return res_html(200u16, selftest_barriers_html())
+    }
+    if req.path == "/search" {
+        return res_html(200u16, selftest_search_html())
+    }
+    if req.path == "/banner" {
+        return res_html(200u16, selftest_banner_html())
+    }
+    if req.path == "/statement" {
+        return res_html(200u16, "<!DOCTYPE html><title>Statement</title><p>Nothing here yet</p>")
+    }
+    res_html(200u16, page_html)
+}
+
+fn selftest_run_served(
+    mut srv: HttpListener,
+    page_html: str,
+    scratch: str,
+    program: str,
+    args: Vec<str>,
+    env: Vec<str>,
+    timeout_ms: u64 = 120_000u64,
+) -> CmdResult needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { CheckFail } {
+    let sold_out = false
+    let child = spawn_captured(".", program, args, .Some(env.clone()), .Null, true)?
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let exit: Option<std.sys.Exit> = .None
+    while exit is .None {
+        loop {
+            match move next_http(mut srv) {
+                .Some(pending) => {
+                    let res = try {
+                        selftest_handle_req(pending.req, page_html, scratch, mut sold_out)?
+                    } catch {
+                        CheckFail { why } => res_text(500u16, why),
+                    }
+                    reply_http(move pending, res)
+                },
+                .None => break,
+            }
+        }
+        exit = drain_child(mut child, mut out, mut err, 2_000_000u64)
+        if exit is .None && std.sys.Clock.now() >= deadline {
+            child.abort()
+            fail fail_check("${program} timed out after ${timeout_ms} ms")
+        }
+    }
+    finish_child_streams(mut child, mut out, mut err)
+    child.abort()
+    let code = match exit { .Some(st) => exit_code_u8(st), .None => 255u8 }
+    CmdResult { code, stdout: std.text.from_utf8_lossy(out), stderr: std.text.from_utf8_lossy(err) }
+}
+
+fn report_specs(report: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for suite in j_arr(j_field(report, "suites")) {
+        for spec in j_arr(j_field(suite, "specs")) {
+            out.push(spec.clone())
+        }
+    }
+    out
+}
+
+fn has_png_recursive(dir: str) -> bool needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return false }
+    for entry in entries {
+        let full = "${dir}/${entry.name}"
+        if entry.kind is .Dir {
+            if has_png_recursive(full) { return true }
+        } else if entry.name.ends_with(".png") {
+            return true
+        }
+    }
+    false
+}
+
+fn selftest_check_report(report_path: str, log: str, count: u64, what: str, took_ms: u64) needs { std.sys.Fs, std.sys.Stdio } fails { CheckFail } {
+    let report = j_parse(read_text_ok(report_path)?)?
+    let specs = report_specs(report)
+    ensure_eq_u64(specs.len(), count, "${what}: spec count\n${log}")?
+    for spec in specs {
+        let title = j_str(spec, "title")
+        let tests = j_arr(j_field(spec, "tests"))
+        ensure(!tests.is_empty(), "${what}: no test entry for ${title}")?
+        let results = j_arr(j_field(tests[0], "results"))
+        ensure(!results.is_empty(), "${what}: no result entry for ${title}")?
+        let result = results[results.len() - 1]
+        let status = j_str(result, "status")
+        let wanted = if selftest_expected_failure(title) is .Some(_) {
+            "failed"
+        } else if title == "is not written yet" {
+            "skipped"
+        } else {
+            "passed"
+        }
+        ensure_eq(status, wanted, "${what}: ${title}\n${log}")?
+        if selftest_expected_failure(title) is .Some(parts) {
+            let text = result.encode().replace("\\\"", "\"")
+            for p in parts {
+                ensure_contains(text, p, "${what}: failure message for ${title}")?
+            }
+        }
+    }
+    say("ok: ${specs.len()} tests as they should be in ${took_ms} ms (${what})")
+}
+
+fn last_result_status(spec: std.json.Value) -> str {
+    let tests = j_arr(j_field(spec, "tests"))
+    if tests.is_empty() { return "" }
+    let results = j_arr(j_field(tests[0], "results"))
+    if results.is_empty() { return "" }
+    j_str(results[results.len() - 1u64], "status")
+}
+
+pub fn check_selftest(browsers: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CheckFail } {
+    ensure(!browsers.is_empty(), "check_selftest requires at least one browser")?
+    let root = repo_root()
+    let page_html = read_text_ok("${root}/test/page.html")?
+    let scratch = make_scratch("bloodtest-selftest")?
+    defer clean_scratch(scratch)
+
+    let srv = listen_http(false)?
+    defer close_http(move srv)
+    let url = "http://127.0.0.1:${srv.port}"
+
+    let selftest_bin = "${scratch}/selftest"
+    let tour_bin = "${scratch}/tour"
+    build_target(root, "suites.selftest.main", selftest_bin)?
+    build_target(root, "suites.tour.main", tour_bin)?
+
+    for i in 0..browsers.len() {
+        let browser = browsers[i].clone()
+        let report_path = "${scratch}/report-${i}.json"
+        remove_quiet(report_path)
+        let base_env = env_with([("BLOODTEST_HEADERS", .Some("{\"x-run-id\":\"run-7\"}"))])
+
+        let t0 = std.sys.Clock.now()
+        let res = selftest_run_served(mut srv, page_html, scratch, selftest_bin, [
+            "--browser", browser.clone(),
+            "--base-url", url.clone(),
+            "--report", report_path.clone(),
+            "--action-timeout", "2000",
+            "--expect-timeout", "1000",
+            "--workers", "6",
+        ], base_env.clone())?
+        let took = (std.sys.Clock.now() - t0) / 1_000_000u64
+        selftest_check_report(report_path, res.stderr, 18u64, "selftest, ${browser}", took)?
+
+        let pics = "${scratch}/pictures-${i}"
+        let evidence = "${scratch}/evidence-${i}"
+        try { std.sys.Fs.make_dir_all(pics)? } catch {
+            std.sys.IoError { kind, .. } => fail fail_check("cannot create ${pics}: ${kind}"),
+        }
+        let pic_new_env = env_with([
+            ("BLOODTEST_HEADERS", .Some("{\"x-run-id\":\"run-7\"}")),
+            ("PICTURES", .Some(pics.clone())),
+            ("BLOODTEST_PICTURES", .Some("new")),
+        ])
+        let _ = selftest_run_served(mut srv, page_html, scratch, tour_bin, [
+            "--browser", browser.clone(),
+            "--base-url", url.clone(),
+            "--report", report_path.clone(),
+            "--action-timeout", "2000",
+            "--expect-timeout", "1000",
+            "--grep", "looks as it did",
+        ], pic_new_env)?
+
+        remove_quiet(report_path)
+        let pic_env = env_with([
+            ("BLOODTEST_HEADERS", .Some("{\"x-run-id\":\"run-7\"}")),
+            ("PICTURES", .Some(pics.clone())),
+        ])
+        let t1 = std.sys.Clock.now()
+        let tour_res = selftest_run_served(mut srv, page_html, scratch, tour_bin, [
+            "--browser", browser.clone(),
+            "--base-url", url.clone(),
+            "--report", report_path.clone(),
+            "--action-timeout", "2000",
+            "--expect-timeout", "1000",
+            "--evidence", evidence.clone(),
+        ], pic_env)?
+        let tour_took = (std.sys.Clock.now() - t1) / 1_000_000u64
+        selftest_check_report(report_path, tour_res.stderr, 19u64, "tour, ${browser}", tour_took)?
+        ensure(has_png_recursive(evidence), "the evidence has no picture of the difference")?
+
+        let folder = "${scratch}/suite-${i}"
+        copy_tree("${root}/test/suite", folder)?
+        let folder_report = "${scratch}/folder-${i}.json"
+        remove_quiet(folder_report)
+        let folder_res = selftest_run_served(mut srv, page_html, scratch, "${root}/bin/bloodtest", [
+            "run", folder.clone(),
+            "--browser", browser.clone(),
+            "--base-url", url.clone(),
+            "--report", folder_report.clone(),
+        ], env_with([]))?
+        ensure_eq_u64(folder_res.code.to_u64(), 1u64, "folder suite exit code\n${folder_res.stderr}")?
+        ensure_contains(folder_res.stderr, "2 passed", "folder suite output")?
+        ensure_contains(folder_res.stderr, "1 failed", "folder suite output")?
+
+        let frep = j_parse(read_text_ok(folder_report)?)?
+        let suites = j_arr(j_field(frep, "suites"))
+        ensure_eq_u64(suites.len(), 2u64, "folder suite file count")?
+        ensure_eq(j_str(suites[0], "file"), "specs/orders.spec.blood", "folder suite[0] file")?
+        ensure_eq(j_str(suites[1], "file"), "specs/payees.spec.blood", "folder suite[1] file")?
+        let s0_specs = j_arr(j_field(suites[0], "specs"))
+        let s1_specs = j_arr(j_field(suites[1], "specs"))
+        ensure_eq_u64(s0_specs.len(), 2u64, "folder suite[0] spec count")?
+        ensure_eq_u64(s1_specs.len(), 1u64, "folder suite[1] spec count")?
+        ensure_eq(last_result_status(s0_specs[0]), "passed", "orders[0] status")?
+        ensure_eq(last_result_status(s0_specs[1]), "failed", "orders[1] status")?
+        ensure_eq(last_result_status(s1_specs[0]), "passed", "payees[0] status")?
+        say("ok: a folder of tests (${browser})")
+    }
+}
+
+// --- 2. check_structure ---
+
+fn structure_html(body: str) -> str {
+    "<!DOCTYPE html><html lang=\"en\"><meta charset=\"utf-8\"><title>Shop</title><link rel=\"icon\" href=\"data:,\">${body}</html>"
+}
+
+fn structure_card_html() -> str {
+    structure_html(r#"<form><label>Card number <input name="card-holder-ref"></label> <button>Pay</button></form><p role="status"></p><script>
+document.querySelector("form").onsubmit = (e) => { e.preventDefault(); document.querySelector("[role=status]").textContent = "Paid with " + document.querySelector("input").value; };</script>"#)
+}
+
+struct StructureState {
+    seeds: i64,
+    logins: u64,
+    ended: u64,
+    unsteady: u64,
+}
+
+fn parse_session_cookie(cookie: str) -> str {
+    let key = "session="
+    let idx = cookie.find(key) ?? return "nobody"
+    let rest = cookie[(idx + key.len())..]
+    let end: u64 = 0
+    while end < rest.len() {
+        let b = rest.byte(end)
+        let is_word = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+        if !is_word { break }
+        end += 1
+    }
+    if end == 0 { "nobody" } else { rest[0..end].clone() }
+}
+
+struct TlsConn {
+    fd: std.os.Fd,
+    conn: tls.Conn,
+    rx: Vec<u8>,
+    tx: Vec<u8>,
+    plain: Vec<u8>,
+    ready: bool,
+}
+
+fn close_tls_conn(move c: TlsConn) needs { std.sys.Net, tls.Tls } {
+    let TlsConn { fd, conn, rx: _, tx: _, plain: _, ready: _ } = c
+    tls.Tls.close(move conn)
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn close_tls_conns(move conns: Vec<TlsConn>) needs { std.sys.Net, tls.Tls } {
+    for c in move conns { close_tls_conn(move c) }
+}
+
+fn flush_tls_tx(fd: std.os.Fd, mut tx: Vec<u8>) -> bool needs { std.sys.Net } {
+    if tx.is_empty() { return true }
+    let ok = try { std.sys.Net.send(fd, tx.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    tx.clear()
+    ok
+}
+
+fn tls_seed32() -> [u8; 32] needs { std.sys.Random } fails { CheckFail } {
+    let raw = try { std.sys.Random.bytes(32)? } catch {
+        std.os.Errno { .. } => fail fail_check("cannot generate TLS seed"),
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = raw[i] }
+    out
+}
+
+fn open_dual_listener() -> (std.os.Fd, u16) needs { std.sys.Net } fails { CheckFail } {
+    let v6: Option<std.os.Fd> = try {
+        Option<std.os.Fd>.Some(std.sys.Net.listen(std.sys.SocketAddr.unspecified_v6(0u16), std.sys.ListenOptions { v6_only: .Some(false) })?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let fd = match move v6 {
+        .Some(f) => f,
+        .None => try {
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        } catch {
+            std.sys.IoError { kind, .. } => fail fail_check("could not bind TLS server: ${kind}"),
+        },
+    }
+    let port = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move fd)
+            fail fail_check("could not configure TLS listener: ${kind}")
+        },
+    }
+    (fd, port)
+}
+
+fn tls_http_reply(req: HttpReq) -> Vec<u8> {
+    if req.path == "/moved" {
+        return std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: /echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    if req.method == "HEAD" {
+        return std.bytes.of_str("HTTP/1.1 204 No Content\r\nx-served-by: tls\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    let sent = if req.body.is_empty() { "null" } else { req.body.clone() }
+    let run_id = req.header("x-run-id")
+    let run_json = if run_id.is_empty() { "null" } else { j_quote(run_id) }
+    let body = "{\"sent\":${sent},\"run\":${run_json}}"
+    std.bytes.of_str("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nx-served-by: tls\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")
+}
+
+fn poll_tls_server(tls_fd: std.os.Fd, tls_srv: tls.Server, mut conns: Vec<TlsConn>) needs { std.sys.Net, std.sys.Random, tls.Tls } {
+    loop {
+        let accepted: Option<std.os.Fd> = try {
+            Option<std.os.Fd>.Some(std.sys.Net.accept_nonblocking(tls_fd)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match move accepted {
+            .None => break,
+            .Some(cfd) => {
+                let nb_ok = try { std.sys.Net.set_nonblocking(cfd, true)?; true } catch { std.sys.IoError { .. } => false }
+                let seed_opt: Option<[u8; 32]> = try { Option<[u8; 32]>.Some(tls_seed32()?) } catch { CheckFail { .. } => .None }
+                match seed_opt {
+                    .Some(seed) if nb_ok => {
+                        let conn_opt: Option<tls.Conn> = try {
+                            Option<tls.Conn>.Some(tls.Tls.accept(tls_srv, seed)?)
+                        } catch {
+                            _ => .None,
+                        }
+                        match move conn_opt {
+                            .Some(conn) => conns.push(TlsConn { fd: cfd, conn, rx: [], tx: [], plain: [], ready: false }),
+                            .None => std.sys.Net.close_quiet(move cfd),
+                        }
+                    },
+                    _ => std.sys.Net.close_quiet(move cfd),
+                }
+            },
+        }
+    }
+    let staying: Vec<TlsConn> = []
+    let current = std.mem.take(mut conns)
+    for item in move current {
+        let TlsConn { fd: cfd, conn, rx, tx, plain, ready } = item
+        let tmp = std.bytes.Bytes.new()
+        let closed = false
+        loop {
+            let got: Option<u64> = try {
+                Option<u64>.Some(std.sys.Net.recv_upto(cfd, mut tmp, 16_384u64)?)
+            } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => .None,
+                std.sys.IoError { .. } => { closed = true; .None },
+            }
+            match got {
+                .Some(0u64) => { closed = true; break },
+                .Some(_) => {
+                    for b in tmp.view_of() { rx.push(b) }
+                    tmp.clear()
+                },
+                .None => break,
+            }
+        }
+        let failed = false
+        let now_ready = ready
+        if !now_ready {
+            loop {
+                let stepped: Option<tls.Step> = try {
+                    Option<tls.Step>.Some(tls.Tls.step(conn, mut rx, mut tx)?)
+                } catch {
+                    _ => { failed = true; .None },
+                }
+                if !tx.is_empty() {
+                    let _ = try { std.sys.Net.set_nonblocking(cfd, false)?; true } catch { std.sys.IoError { .. } => false }
+                    if !flush_tls_tx(cfd, mut tx) { failed = true }
+                    let _ = try { std.sys.Net.set_nonblocking(cfd, true)?; true } catch { std.sys.IoError { .. } => false }
+                }
+                match stepped {
+                    .Some(.ServerEstablished { .. }) => { now_ready = true; break },
+                    .Some(.NeedMore) => break,
+                    _ => break,
+                }
+            }
+        }
+        let answered = false
+        let req_opt: Option<HttpReq> = .None
+        if !failed && now_ready {
+            loop {
+                let opened: Option<tls.Opened> = try {
+                    Option<tls.Opened>.Some(tls.Tls.open_record(conn, mut rx, mut plain, mut tx)?)
+                } catch {
+                    _ => { failed = true; .None },
+                }
+                if !tx.is_empty() {
+                    let _ = try { std.sys.Net.set_nonblocking(cfd, false)?; true } catch { std.sys.IoError { .. } => false }
+                    if !flush_tls_tx(cfd, mut tx) { failed = true }
+                    let _ = try { std.sys.Net.set_nonblocking(cfd, true)?; true } catch { std.sys.IoError { .. } => false }
+                }
+                match opened {
+                    .Some(.Data) => {},
+                    .Some(.Handled) => {},
+                    .Some(.PeerClosed) => { closed = true; break },
+                    .Some(.NeedMore) => break,
+                    .None => break,
+                }
+            }
+            if !failed {
+                req_opt = parse_http_bytes(plain.view_of())
+            }
+        }
+        match req_opt {
+            .Some(req) => {
+                answered = true
+                let resp = tls_http_reply(req)
+                let _ = try { tls.Tls.seal(conn, resp.view_of(), mut tx)?; true } catch { _ => false }
+                let _ = tls.Tls.close_notify(move conn, mut tx)
+                let _ = try { std.sys.Net.set_nonblocking(cfd, false)?; true } catch { std.sys.IoError { .. } => false }
+                let _ = flush_tls_tx(cfd, mut tx)
+                std.sys.Net.close_quiet(move cfd)
+            },
+            .None => {
+                if failed || closed {
+                    tls.Tls.close(move conn)
+                    std.sys.Net.close_quiet(move cfd)
+                } else {
+                    staying.push(TlsConn { fd: cfd, conn, rx, tx, plain, ready: now_ready })
+                }
+            },
+        }
+        let _ = answered
+    }
+    let leftover = std.mem.replace(mut conns, move staying)
+    for c in move leftover { close_tls_conn(move c) }
+}
+
+fn generate_test_certs(scratch: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CheckFail } {
+    write_file("${scratch}/ca.cnf", "[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\n[dn]\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n")?
+    write_file("${scratch}/leaf.ext", "[v3_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n")?
+    let r1 = run_plain(".", "openssl", [
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", "${scratch}/ca-key.pem",
+        "-out", "${scratch}/ca.pem",
+        "-days", "2",
+        "-subj", "/CN=Bloodtest Test CA",
+        "-config", "${scratch}/ca.cnf",
+    ])?
+    ensure(r1.code == 0, "openssl ca failed: ${r1.stderr}")?
+    let r2 = run_plain(".", "openssl", [
+        "req", "-new", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", "${scratch}/key.pem",
+        "-out", "${scratch}/leaf.csr",
+        "-subj", "/CN=localhost",
+    ])?
+    ensure(r2.code == 0, "openssl leaf csr failed: ${r2.stderr}")?
+    let r3 = run_plain(".", "openssl", [
+        "x509", "-req",
+        "-in", "${scratch}/leaf.csr",
+        "-CA", "${scratch}/ca.pem",
+        "-CAkey", "${scratch}/ca-key.pem",
+        "-CAcreateserial",
+        "-out", "${scratch}/cert.pem",
+        "-days", "2",
+        "-extfile", "${scratch}/leaf.ext",
+        "-extensions", "v3_leaf",
+    ])?
+    ensure(r3.code == 0, "openssl sign leaf failed: ${r3.stderr}")?
+}
+
+fn structure_handle_req(req: HttpReq, port: u16, tls_port: u16, mut st: StructureState) -> HttpRes {
+    let other = "http://localhost:${port}"
+    match req.path {
+        "/" => res_html(200u16, structure_html("<h1>Home</h1><p id=\"price\">12</p>")),
+        "/host" => res_html(200u16, structure_html("<h1>Checkout</h1><iframe id=\"same\" src=\"/card\" style=\"border:8px solid #ccc;width:420px;height:120px\"></iframe><iframe id=\"other\" src=\"${other}/card\" style=\"width:420px;height:120px\"></iframe><div style=\"height:1400px\"></div><iframe id=\"nested\" src=\"${other}/wrap\" style=\"width:520px;height:220px\"></iframe>")),
+        "/wrap" => res_html(200u16, structure_html("<p>Wrapped</p><iframe src=\"http://127.0.0.1:${port}/card\" style=\"margin:20px;width:400px;height:110px\"></iframe>")),
+        "/card" => res_html(200u16, structure_card_html()),
+        "/seed" => { st.seeds += 1i64; res_text(200u16, "ok") },
+        "/unseed" => { st.seeds -= 1i64; res_text(200u16, "ok") },
+        "/seeds" => res_text(200u16, "${st.seeds}"),
+        "/ended" => { st.ended += 1u64; res_text(200u16, "ok") },
+        "/login" => { st.logins += 1u64; res_bytes(200u16, "application/json", std.bytes.of_str("{}"), [("Set-Cookie", "session=ada; Path=/")]) },
+        "/logins" => res_text(200u16, "${st.logins}"),
+        "/me" => res_text(200u16, parse_session_cookie(req.header("cookie"))),
+        "/secure-address" => res_text(200u16, "https://localhost:${tls_port}"),
+        "/unsteady" => res_html(200u16, structure_html(r#"<p id="state">loading</p><script>fetch("/api/state").then((r) => r.json()).then((s) => { document.getElementById("state").textContent = s.state; }, () => {});</script>"#)),
+        "/api/state" => {
+            st.unsteady += 1u64
+            if st.unsteady == 1u64 {
+                res_json(503u16, "{\"state\":\"busy\"}")
+            } else {
+                res_json(200u16, "{\"state\":\"ready\"}")
+            }
+        },
+        _ => res_text(404u16, "not here"),
+    }
+}
+
+fn find_spec_by(specs: Vec<std.json.Value>, part: str, log: str) -> std.json.Value fails { CheckFail } {
+    for spec in specs {
+        if j_str(spec, "title").contains(part) { return spec.clone() }
+    }
+    fail fail_check("no test \"${part}\"\n${log}")
+}
+
+fn extract_between(text: str, start_marker: str, end_marker: str) -> str fails { CheckFail } {
+    let s_idx = text.find(start_marker) ?? fail fail_check("missing marker: ${start_marker}")
+    let from = s_idx + start_marker.len()
+    let rest = text[from..]
+    let e_idx = rest.find(end_marker) ?? fail fail_check("missing end marker: ${end_marker}")
+    rest[0..e_idx].clone()
+}
+
+pub fn check_structure(browser: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } fails { CheckFail } {
+    let root = repo_root()
+    let scratch = make_scratch("bloodtest-structure")?
+    defer clean_scratch(scratch)
+
+    generate_test_certs(scratch)?
+    let cert_bytes = read_bytes_ok("${scratch}/cert.pem")?
+    let key_bytes = read_bytes_ok("${scratch}/key.pem")?
+    let identity = try {
+        tls.ServerIdentity.from_pem(cert_bytes.view_of(), key_bytes.view_of(), ["localhost"])?
+    } catch {
+        e => fail fail_check("could not load test TLS identity: ${e}"),
+    }
+    let tls_srv = try {
+        tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0u64) })?
+    } catch {
+        _ => fail fail_check("could not open native TLS 1.3 server"),
+    }
+    defer tls.Tls.close_server(move tls_srv)
+    let (tls_fd, tls_port) = open_dual_listener()?
+    defer std.sys.Net.close_quiet(move tls_fd)
+    let tls_conns: Vec<TlsConn> = []
+    defer close_tls_conns(move tls_conns)
+
+    let srv = listen_http(true)?
+    defer close_http(move srv)
+    let port = srv.port
+    let url = "http://127.0.0.1:${port}"
+
+    let program = "${scratch}/structure"
+    build_target(root, "suites.structure.main", program)?
+
+    let report_path = "${scratch}/report.json"
+    let html_path = "${scratch}/report.html"
+    let junit_path = "${scratch}/junit.xml"
+    let allure_dir = "${scratch}/allure"
+    let quarantine_path = "${scratch}/quarantine.json"
+    write_file(quarantine_path, "[{\"title\":\"[quarantined] is known to fail\",\"reason\":\"the price service is being replaced\",\"until\":\"2999-01-01\"}]")?
+
+    let env = env_with([
+        ("BLOODTEST_HEADERS", .Some("{\"x-run-id\":\"run-7\"}")),
+        ("BLOODTEST_CA", .Some("${scratch}/ca.pem")),
+    ])
+    let st = StructureState { seeds: 0i64, logins: 0u64, ended: 0u64, unsteady: 0u64 }
+    let child = spawn_captured(".", program, [
+        "--browser", browser.clone(),
+        "--base-url", url.clone(),
+        "--action-timeout", "3000",
+        "--expect-timeout", "1500",
+        "--retries", "1",
+        "--report", report_path.clone(),
+        "--html", html_path.clone(),
+        "--junit", junit_path.clone(),
+        "--allure", allure_dir.clone(),
+        "--quarantine", quarantine_path.clone(),
+    ], .Some(env), .Null, true)?
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 180_000_000_000u64
+    let exit: Option<std.sys.Exit> = .None
+    while exit is .None {
+        loop {
+            match move next_http(mut srv) {
+                .Some(pending) => {
+                    let res = structure_handle_req(pending.req, port, tls_port, mut st)
+                    reply_http(move pending, res)
+                },
+                .None => break,
+            }
+        }
+        poll_tls_server(tls_fd, tls_srv, mut tls_conns)
+        exit = drain_child(mut child, mut out, mut err, 2_000_000u64)
+        if exit is .None && std.sys.Clock.now() >= deadline {
+            child.abort()
+            fail fail_check("structure suite timed out")
+        }
+    }
+    finish_child_streams(mut child, mut out, mut err)
+    child.abort()
+    let code = match exit { .Some(s) => exit_code_u8(s), .None => 255u8 }
+    let log = std.text.from_utf8_lossy(err)
+
+    let report = j_parse(read_text_ok(report_path)?)?
+    let specs = report_specs(report)
+    ensure_eq_u64(specs.len(), 17u64, "structure spec count\n${log}")?
+    for spec in specs {
+        let title = j_str(spec, "title")
+        let wanted = if title.contains("[fails]") {
+            "unexpected"
+        } else if title.contains("[flaky]") {
+            "flaky"
+        } else if title.contains("[quarantined]") {
+            "skipped"
+        } else {
+            "expected"
+        }
+        let tests = j_arr(j_field(spec, "tests"))
+        let got = j_str(tests[0], "status")
+        ensure_eq(got, wanted, "${title}\n${log}")?
+    }
+    ensure_eq_u64(code.to_u64(), 1u64, "three tests fail, flaky and quarantined do not")?
+    ensure_eq(j_str(find_spec_by(specs, "pays in a frame of another site", log)?, "title"), "frames @smoke › pays in a frame of another site", "frame group title")?
+    ensure_eq(j_str(find_spec_by(specs, "has the hooks", log)?, "title"), "hooks › inside › has the hooks of the group around it", "nested hook group title")?
+    ensure_eq_u64(st.ended, 4u64, "after_each count")?
+    ensure(st.seeds == 0i64, "after_all cleared what before_all made (got ${st.seeds})")?
+    ensure_contains(log, "✓ after all: the seed is cleared", "after_all log")?
+
+    let lost = find_spec_by(specs, "says which step of a locator", log)?
+    let lost_text = lost.encode().replace("\\\"", "\"")
+    ensure_contains(lost_text, "\"locator\":[{\"step\":\"form\",\"found\":1},{\"step\":\"button \"Refund\"\",\"found\":0}]", "locator steps")?
+
+    let soft_text = find_spec_by(specs, "soft expectations", log)?.encode().replace("\\\"", "\"")
+    ensure_contains(soft_text, "2 soft expectations failed:", "soft expectations")?
+    ensure_contains(soft_text, "to be 13", "soft expectation 1")?
+    ensure_contains(soft_text, "to be Away", "soft expectation 2")?
+
+    let named_steps = j_arr(j_field(j_arr(j_field(j_arr(j_field(find_spec_by(specs, "names its steps", log)?, "tests"))[0], "results"))[0], "steps"))
+    ensure_eq_u64(named_steps.len(), 2u64, "named steps count")?
+    ensure_eq(j_str(named_steps[0], "title"), "open the shop", "step 0 title")?
+    ensure_eq_u64(j_arr(j_field(named_steps[0], "steps")).len(), 2u64, "step 0 children")?
+    ensure_eq(j_str(named_steps[1], "title"), "look at the price", "step 1 title")?
+    ensure_eq_u64(j_arr(j_field(named_steps[1], "steps")).len(), 1u64, "step 1 children")?
+
+    let flaky_test = j_arr(j_field(find_spec_by(specs, "[flaky]", log)?, "tests"))[0]
+    let flaky_results = j_arr(j_field(flaky_test, "results"))
+    ensure_eq_u64(flaky_results.len(), 2u64, "flaky attempts")?
+    ensure_eq(j_str(flaky_results[0], "status"), "failed", "flaky attempt 0")?
+    ensure_eq(j_str(flaky_results[1], "status"), "passed", "flaky attempt 1")?
+    let why = ""
+    for a in j_arr(j_field(flaky_test, "annotations")) {
+        if j_str(a, "type") == "flaky" {
+            why.push(j_str(a, "description"))
+            why.push("\n")
+        }
+    }
+    ensure_contains(why, "/api/state answered 503 in the run that failed and 200 in the run that passed", "flaky http reason")?
+    ensure_contains(why, "the check saw busy in the run that failed, and ready in the run that passed", "flaky check reason")?
+    ensure_eq_u64(j_u64(j_field(report, "stats"), "flaky"), 1u64, "stats.flaky")?
+
+    let q_text = find_spec_by(specs, "[quarantined]", log)?.encode().replace("\\\"", "\"")
+    ensure_contains(q_text, "in quarantine: the price service is being replaced", "quarantine reason")?
+    ensure_contains(log, "1 flaky", "summary flaky")?
+    ensure_contains(log, "3 failed", "summary failed")?
+    ensure_contains(log, "1 failed in quarantine", "summary quarantine")?
+
+    let https_text = find_spec_by(specs, "says why an HTTPS call", log)?.encode().replace("\\\"", "\"")
+    ensure_contains(https_text, "GET https://bloodtest.invalid/nothing got no answer:", "https failure")?
+    ensure_contains(https_text, "Dns", "https dns error")?
+
+    let junit = read_text_ok(junit_path)?
+    ensure_contains(junit, "<testsuites name=\"bloodtest\" tests=\"17\" failures=\"3\" errors=\"0\" skipped=\"1\"", "junit root")?
+    ensure_contains(junit, "<flakyFailure message=\"", "junit flakyFailure")?
+    ensure_contains(junit, "2 soft expectations failed", "junit soft failure")?
+    ensure_contains(junit, "<property name=\"tags\" value=\"smoke\"/>", "junit tag")?
+    ensure_contains(junit, "<skipped message=\"in quarantine: the price service is being replaced; it failed:", "junit skipped")?
+    let py_xml = run_plain(".", "python3", ["-c", "import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])", junit_path])?
+    ensure(py_xml.code == 0, "junit xml parse failed: ${py_xml.stderr}")?
+
+    let allure_names = list_names(allure_dir)?
+    let result_count: u64 = 0
+    let saw_jpeg = false
+    let saw_flaky_allure = false
+    for name in allure_names {
+        if !name.ends_with("-result.json") { continue }
+        result_count += 1u64
+        let ar = j_parse(read_text_ok("${allure_dir}/${name}")?)?
+        let aname = j_str(ar, "name")
+        if aname.contains("frame of another site") {
+            ensure_eq(j_str(ar, "status"), "passed", "allure frame status")?
+            for att in j_arr(j_field(ar, "attachments")) {
+                if j_str(att, "type") == "image/jpeg" { saw_jpeg = true }
+            }
+        }
+        if aname.contains("[flaky]") {
+            if j_bool(j_field(ar, "statusDetails"), "flaky") { saw_flaky_allure = true }
+        }
+    }
+    ensure_eq_u64(result_count, 17u64, "allure result count")?
+    ensure(saw_jpeg, "allure jpeg attachment")?
+    ensure(saw_flaky_allure, "allure flaky statusDetails")?
+
+    let html = read_text_ok(html_path)?
+    let data_json = extract_between(html, "<script id=\"data\" type=\"application/json\">", "</script>")?
+    let data = j_parse(data_json)?
+    ensure_eq_u64(j_arr(j_field(data, "tests")).len(), 17u64, "html report test count")?
+    ensure_contains(html, "data:image/", "html report inline image")?
+    ensure_not_contains(html, "src=\"http", "html report external src")?
+    ensure_not_contains(html, "href=\"http", "html report external href")?
+    say("ok: ${specs.len()} tests as they should be, with the JSON, JUnit, Allure and HTML reports (${browser})")
+
+    let t1 = run_plain(".", program, ["--list", "--json", "--tag", "smoke"])?
+    let t2 = run_plain(".", program, ["--list", "--json", "--tag", "smoke,fixtures"])?
+    let t3 = run_plain(".", program, ["--list", "--json", "--tag", "@smoke", "--not-tag", "fixtures"])?
+    let t4 = run_plain(".", program, ["--list", "--json", "--not-tag", "smoke"])?
+    ensure_eq_u64(j_arr(j_field(j_parse(t1.stdout)?, "tests")).len(), 5u64, "--tag smoke")?
+    ensure_eq_u64(j_arr(j_field(j_parse(t2.stdout)?, "tests")).len(), 7u64, "--tag smoke,fixtures")?
+    ensure_eq_u64(j_arr(j_field(j_parse(t3.stdout)?, "tests")).len(), 5u64, "--tag @smoke --not-tag fixtures")?
+    ensure_eq_u64(j_arr(j_field(j_parse(t4.stdout)?, "tests")).len(), 12u64, "--not-tag smoke")?
+    say("ok: tags")
+}
+
+// --- 3. check_authoring ---
+
+fn authoring_form_html() -> str {
+    r#"<h1>Sign in</h1><form><label>Email <input name="email" type="email"></label><label>Password <input name="password" type="password"></label>
+<label>Plan <select name="plan"><option>Free</option><option>Team $5</option></select></label><label><input type="checkbox" name="keep"> Keep me signed in</label>
+<button type="submit">Sign in</button></form><p role="status">Nobody is signed in</p>
+<script>document.querySelector("form").onsubmit = (e) => { e.preventDefault(); document.querySelector("[role=status]").textContent = "Signed in as " + document.querySelector("[name=email]").value; };</script>"#
+}
+
+fn authoring_acts_html() -> str {
+    r#"<script>
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+const type = (el, value) => { el.focus(); el.value = value; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); };
+addEventListener("load", async () => {
+  while (!globalThis.__bloodtestRecording) await wait(50);
+  await wait(100);
+  type(document.querySelector("[name=email]"), "ada@example.com");
+  type(document.querySelector("[name=password]"), "hunter2");
+  const plan = document.querySelector("select"); plan.selectedIndex = 1; plan.dispatchEvent(new Event("change", { bubbles: true }));
+  document.querySelector("[name=keep]").click();
+  document.querySelector("button").click();
+  await wait(100);
+  document.querySelector("[role=status]").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, altKey: true }));
+});</script>"#
+}
+
+fn authoring_clicks_html() -> str {
+    r#"<script>setInterval(() => document.querySelector("button").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })), 150);</script>"#
+}
+
+fn authoring_handle_req(req: HttpReq) -> HttpRes {
+    match req.path {
+        "/" => res_html(200u16, structure_html("<h1>Home</h1><p id=\"price\">12</p>")),
+        "/recorded" => res_html(200u16, structure_html("${authoring_form_html()}${authoring_acts_html()}")),
+        "/picked" => res_html(200u16, structure_html("${authoring_form_html()}${authoring_clicks_html()}")),
+        "/unseed" => res_text(200u16, "ok"),
+        _ => res_text(404u16, "not here"),
+    }
+}
+
+fn interrupt_group(pid: u32) needs { std.sys.Process, std.sys.Clock } {
+    let _ = try { run_plain(".", "kill", ["-INT", "--", "-${pid}"], .None, 5_000u64)?; true } catch { CheckFail { .. } => false }
+}
+
+pub fn check_authoring(browser: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CheckFail } {
+    let root = repo_root()
+    let scratch = make_scratch("bloodtest-authoring")?
+    defer clean_scratch(scratch)
+
+    let srv = listen_http(true)?
+    defer close_http(move srv)
+    let url = "http://127.0.0.1:${srv.port}"
+
+    let program = "${scratch}/structure"
+    build_target(root, "suites.structure.main", program)?
+    let env = env_with([("BLOODTEST_HEADLESS", .Some("1"))])
+
+    // 1. Recording
+    let recorded = "${scratch}/specs/sign_in.spec.blood"
+    let wanted = "page.expect_text(bloodtest.role(\"status\", \"\")"
+    let rec_child = spawn_captured(".", program, [
+        "--browser", browser.clone(),
+        "--base-url", url.clone(),
+        "--record", recorded.clone(),
+        "--at", "/recorded",
+    ], .Some(env.clone()), .Pipe, true)?
+    let rec_out = std.bytes.Bytes.new()
+    let rec_err = std.bytes.Bytes.new()
+    let rec_deadline = std.sys.Clock.now() + 60_000_000_000u64
+    let rec_sent_int = false
+    let rec_exit: Option<std.sys.Exit> = .None
+    while rec_exit is .None {
+        loop {
+            match move next_http(mut srv) {
+                .Some(pending) => {
+                    let res = authoring_handle_req(pending.req)
+                    reply_http(move pending, res)
+                },
+                .None => break,
+            }
+        }
+        if !rec_sent_int && path_exists(recorded) && read_text_or_empty(recorded).contains(wanted) {
+            interrupt_group(rec_child.pid())
+            rec_sent_int = true
+        }
+        rec_exit = drain_child(mut rec_child, mut rec_out, mut rec_err, 5_000_000u64)
+        if rec_exit is .None && std.sys.Clock.now() >= rec_deadline {
+            rec_child.abort()
+            fail fail_check("recording timed out\n${std.text.from_utf8_lossy(rec_err)}")
+        }
+    }
+    finish_child_streams(mut rec_child, mut rec_out, mut rec_err)
+    rec_child.abort()
+    let suite = read_text_ok(recorded)?
+    ensure_contains(suite, "namespace sign_in", "recording namespace")?
+    ensure_contains(suite, "page.goto(\"/recorded\")", "recording goto")?
+    ensure_contains(suite, "page.fill(bloodtest.label(\"Email\"), \"ada@example.com\")", "recording email")?
+    ensure_not_contains(suite, "hunter2", "password must not be recorded")?
+    ensure_contains(suite, "BLOODTEST_PASSWORD", "recording password env")?
+    ensure_contains(suite, "Team $$$$5", "recording dollar escape")?
+    ensure_contains(suite, "page.set_checked(bloodtest.label(\"Keep me signed in\"), true)", "recording checkbox")?
+    ensure_contains(suite, "page.click(bloodtest.role(\"button\", \"Sign in\"))", "recording click")?
+    ensure_contains(suite, "page.expect_text(bloodtest.role(\"status\", \"\"), \"Signed in as ada@example.com\")", "recording expect_text")?
+    say("ok: a recording is a suite")
+
+    // 2. Picking
+    let pick_child = spawn_captured(".", program, [
+        "--browser", browser.clone(),
+        "--base-url", url.clone(),
+        "--pick",
+        "--at", "/picked",
+    ], .Some(env.clone()), .Pipe, true)?
+    let pick_out = std.bytes.Bytes.new()
+    let pick_err = std.bytes.Bytes.new()
+    let pick_deadline = std.sys.Clock.now() + 60_000_000_000u64
+    let pick_sent_int = false
+    let pick_exit: Option<std.sys.Exit> = .None
+    while pick_exit is .None {
+        loop {
+            match move next_http(mut srv) {
+                .Some(pending) => {
+                    let res = authoring_handle_req(pending.req)
+                    reply_http(move pending, res)
+                },
+                .None => break,
+            }
+        }
+        if !pick_sent_int && std.text.from_utf8_lossy(pick_out).contains("\n") {
+            interrupt_group(pick_child.pid())
+            pick_sent_int = true
+        }
+        pick_exit = drain_child(mut pick_child, mut pick_out, mut pick_err, 5_000_000u64)
+        if pick_exit is .None && std.sys.Clock.now() >= pick_deadline {
+            pick_child.abort()
+            fail fail_check("picking timed out\n${std.text.from_utf8_lossy(pick_err)}")
+        }
+    }
+    finish_child_streams(mut pick_child, mut pick_out, mut pick_err)
+    pick_child.abort()
+    let pick_lines = std.text.lines(std.text.from_utf8_lossy(pick_out))
+    ensure(!pick_lines.is_empty(), "picker produced no output")?
+    ensure_eq(pick_lines[0], "bloodtest.role(\"button\", \"Sign in\")", "picker locator")?
+    say("ok: a click picks a locator")
+
+    // 3. Stepping
+    let dbg_child = spawn_captured(".", program, [
+        "--browser", browser.clone(),
+        "--base-url", url.clone(),
+        "--debug",
+        "--grep", "names its steps",
+    ], .Some(env), .Pipe, true)?
+    let _ = try { dbg_child.write_all(std.bytes.of_str("\n\nc\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+    dbg_child.close_stdin()
+    let dbg_out = std.bytes.Bytes.new()
+    let dbg_err = std.bytes.Bytes.new()
+    let dbg_deadline = std.sys.Clock.now() + 60_000_000_000u64
+    let dbg_exit: Option<std.sys.Exit> = .None
+    while dbg_exit is .None {
+        loop {
+            match move next_http(mut srv) {
+                .Some(pending) => {
+                    let res = authoring_handle_req(pending.req)
+                    reply_http(move pending, res)
+                },
+                .None => break,
+            }
+        }
+        dbg_exit = drain_child(mut dbg_child, mut dbg_out, mut dbg_err, 5_000_000u64)
+        if dbg_exit is .None && std.sys.Clock.now() >= dbg_deadline {
+            dbg_child.abort()
+            fail fail_check("debug stepping timed out\n${std.text.from_utf8_lossy(dbg_err)}")
+        }
+    }
+    finish_child_streams(mut dbg_child, mut dbg_out, mut dbg_err)
+    dbg_child.abort()
+    let dbg_code = match dbg_exit { .Some(s) => exit_code_u8(s), .None => 255u8 }
+    let dbg_log = std.text.from_utf8_lossy(dbg_err)
+    ensure_eq_u64(dbg_code.to_u64(), 0u64, "debug exit code\n${dbg_log}")?
+    let stops: u64 = 0
+    for line in std.text.lines(dbg_log) {
+        if line.contains("Enter: next step") { stops += 1u64 }
+    }
+    ensure_eq_u64(stops, 3u64, "two steps by Enter, then one answered with c\n${dbg_log}")?
+    ensure_contains(dbg_log, "✓ goto /", "debug goto line")?
+    ensure_contains(dbg_log, "1 passed", "debug passed line")?
+    say("ok: a test is stepped through from the terminal")
+}

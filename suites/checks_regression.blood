@@ -1,0 +1,572 @@
+/// Native Blood port of `test/regression.mjs`, `test/regression-web.mjs`, and `test/requirements.mjs`.
+namespace suites.checks
+
+fn sorted_strs(items: Vec<str>) -> Vec<str> {
+    let out = items.clone()
+    out.sort()
+    out
+}
+
+fn ensure_str_vec_eq(got: Vec<str>, want: Vec<str>, why: str) fails { CheckFail } {
+    ensure_eq_u64(got.len(), want.len(), "${why} length")?
+    for i in 0..got.len() {
+        ensure_eq(got[i], want[i], "${why}[${i}]")?
+    }
+}
+
+fn git_cmd(repo: str, args: Vec<str>, env: Vec<str>) needs { std.sys.Process, std.sys.Clock } fails { CheckFail } {
+    let res = run_plain(repo, "git", args, .Some(env.clone()))?
+    ensure(res.code == 0, "git failed (exit ${res.code}): ${res.stderr}")?
+}
+
+fn reg_check(
+    root: str,
+    program: str,
+    repo: str,
+    report: str,
+    base_env: Vec<str>,
+    label: str,
+    expected: Option<Vec<str>>,
+    extra_args: Vec<str> = [],
+    fail_payee: bool = false,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { CheckFail } {
+    remove_quiet(report)
+    let args: Vec<str> = ["--regression", "--regression-root", repo.clone(), "--workers", "2", "--report", report.clone()]
+    for a in extra_args { args.push(a.clone()) }
+    let run_env = base_env.clone()
+    run_env.push("FIXTURE_FAIL_PAYEE=${if fail_payee { "1" } else { "0" }}")
+    let res = run_plain(root, program, args, .Some(run_env), 30_000u64)?
+    let want_code: u8 = match expected {
+        .None => 2u8,
+        .Some(_) => if fail_payee { 1u8 } else { 0u8 },
+    }
+    ensure_eq_u64(res.code.to_u64(), want_code.to_u64(), "${label} exit code (${res.stderr})")?
+    if expected is .Some(exp) {
+        let all: Vec<str> = ["payee", "orders", "third"]
+        let result = j_parse(read_text_ok(report)?)?
+        let spec_titles: Vec<str> = []
+        let spec_statuses: Vec<str> = []
+        for s in j_arr(j_field(result, "suites")) {
+            for sp in j_arr(j_field(s, "specs")) {
+                let title = j_str(sp, "title")
+                spec_titles.push(title.clone())
+                let tests = j_arr(j_field(sp, "tests"))
+                ensure(!tests.is_empty(), "${label}: spec ${title} has no tests")?
+                let results = j_arr(j_field(tests[0], "results"))
+                ensure(!results.is_empty(), "${label}: spec ${title} has no results")?
+                spec_statuses.push(j_str(results[results.len() - 1], "status"))
+            }
+        }
+        ensure_str_vec_eq(spec_titles, exp, "${label} spec titles")?
+        let want_statuses: Vec<str> = []
+        for t in exp {
+            want_statuses.push(if fail_payee && t == "payee" { "failed" } else { "passed" })
+        }
+        ensure_str_vec_eq(spec_statuses, want_statuses, "${label} spec statuses")?
+
+        let reg = j_field(result, "regression")
+        let sel_titles: Vec<str> = []
+        let om_titles: Vec<str> = []
+        for g_idx in 0..2 {
+            let group_val = if g_idx == 0 { j_field(reg, "selected") } else { j_field(reg, "omitted") }
+            ensure(group_val is .List { .. }, "${label}: regression group is not a list")?
+            for item in j_arr(group_val) {
+                let idx = j_u64(item, "index")
+                let title = j_str(item, "title")
+                let reason = j_str(item, "reason")
+                ensure(idx < all.len(), "${label}: index ${idx} out of range")?
+                ensure_eq(all[idx], title, "${label}: all[index] == title")?
+                ensure(!reason.trim().is_empty(), "${label}: empty reason")?
+                if g_idx == 0 { sel_titles.push(title) } else { om_titles.push(title) }
+            }
+        }
+        let has_filter = extra_args.contains("--grep") || extra_args.contains("--shard")
+        if !has_filter {
+            ensure_str_vec_eq(sorted_strs(sel_titles), sorted_strs(exp), "${label} selected")?
+            let want_omitted: Vec<str> = []
+            for t in all {
+                if !exp.contains(t) { want_omitted.push(t.clone()) }
+            }
+            ensure_str_vec_eq(sorted_strs(om_titles), sorted_strs(want_omitted), "${label} omitted")?
+        }
+    }
+    say("ok ${label}")
+}
+
+pub fn check_regression() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CheckFail } {
+    let root = repo_root()
+    let scratch = make_scratch("bloodtest-regression")?
+    defer clean_scratch(scratch)
+    let repo = "${scratch}/fixture"
+    let program = "${scratch}/suite"
+    let report = "${scratch}/report.json"
+    let all: Vec<str> = ["payee", "orders", "third"]
+    let env = env_with([
+        ("GIT_CONFIG_GLOBAL", .Some("/dev/null")),
+        ("GIT_CONFIG_NOSYSTEM", .Some("1")),
+        ("GIT_DIR", .None),
+        ("GIT_WORK_TREE", .None),
+        ("GIT_INDEX_FILE", .None),
+        ("GIT_COMMON_DIR", .None),
+    ])
+
+    build_target(root, "suites.regression.main", program)?
+
+    write_file("${repo}/src/payee/a.txt", "payee")?
+    write_file("${repo}/src/orders/b.txt", "orders")?
+    write_file("${repo}/src/third/c.txt", "third")?
+    write_file("${repo}/shared.txt", "shared")?
+    write_file("${repo}/bloodtest.regression.json", "{\"tests\":{\"third\":[\"src/third/\"]}}")?
+    git_cmd(repo, ["init", "-q"], env)?
+    git_cmd(repo, ["add", "."], env)?
+    git_cmd(repo, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], env)?
+
+    reg_check(root, program, repo, report, env, "first run", .Some(all.clone()))?
+    reg_check(root, program, repo, report, env, "unchanged", .Some([]))?
+    write_file("${repo}/src/payee/a.txt", "edited")?
+    reg_check(root, program, repo, report, env, "edited file", .Some(["payee"]))?
+    reg_check(root, program, repo, report, env, "same dirty tree", .Some([]))?
+    reg_check(root, program, repo, report, env, "explicit baseline", .Some(["payee"]), ["--since", "HEAD"])?
+    reg_check(root, program, repo, report, env, "invalid baseline", .None, ["--since", "no-such-revision"])?
+    write_file("${repo}/src/orders/new file.txt", "untracked")?
+    reg_check(root, program, repo, report, env, "new file", .Some(["orders"]))?
+    write_file("${repo}/src/third/c.txt", "configured")?
+    reg_check(root, program, repo, report, env, "external mapping", .Some(["third"]))?
+    write_file("${repo}/shared.txt", "both")?
+    reg_check(root, program, repo, report, env, "shared dependency", .Some(["payee", "orders"]))?
+    remove_quiet("${repo}/src/orders/b.txt")
+    reg_check(root, program, repo, report, env, "deleted file", .Some(["orders"]))?
+    try {
+        std.sys.Fs.rename("${repo}/src/payee/a.txt", "${repo}/src/orders/a.txt")?
+    } catch {
+        std.sys.IoError { kind, .. } => fail fail_check("rename failed: ${kind}"),
+    }
+    reg_check(root, program, repo, report, env, "both sides of a rename", .Some(["payee", "orders"]))?
+    write_file("${repo}/unknown.txt", "unmapped")?
+    reg_check(root, program, repo, report, env, "unmapped change", .Some(all.clone()))?
+
+    write_file("${repo}/src/payee/retry.txt", "retry")?
+    reg_check(root, program, repo, report, env, "deliberate failure", .Some(["payee"]), [], true)?
+    reg_check(root, program, repo, report, env, "failure kept the previous baseline", .Some(["payee"]))?
+    reg_check(root, program, repo, report, env, "success advanced the baseline", .Some([]))?
+    write_file("${repo}/shared.txt", "again")?
+    reg_check(root, program, repo, report, env, "grep", .Some(["payee"]), ["--grep", "payee"])?
+    reg_check(root, program, repo, report, env, "grep preserved the baseline", .Some(["payee", "orders"]))?
+    write_file("${repo}/src/orders/a.txt", "again")?
+    write_file("${repo}/src/third/c.txt", "again")?
+    reg_check(root, program, repo, report, env, "shard of selected tests", .Some(["third"]), ["--shard", "2/2"])?
+    reg_check(root, program, repo, report, env, "shard preserved the baseline", .Some(["orders", "third"]))?
+    reg_check(root, program, repo, report, env, "unchanged after full selection", .Some([]))?
+    let cache = "${repo}/.git/bloodtest"
+    let cache_names = list_names(cache)?
+    ensure(!cache_names.is_empty(), "expected cache file in ${cache}")?
+    write_file("${cache}/${cache_names[0]}", "{broken")?
+    reg_check(root, program, repo, report, env, "damaged baseline selects the whole suite", .Some(all.clone()))?
+    write_file("${repo}/bloodtest.regression.json", "{broken")?
+    reg_check(root, program, repo, report, env, "invalid mapping fails the run", .None)?
+    write_file("${repo}/bloodtest.regression.json", "{\"tests\":{\"third\":[\"src/third/\"]},\"ignore\":[\"docs/\"]}")?
+    reg_check(root, program, repo, report, env, "updated dependency configuration", .Some(all.clone()))?
+    write_file("${repo}/docs/page.md", "text")?
+    reg_check(root, program, repo, report, env, "ignored change does not run tests", .Some([]))?
+}
+
+fn run_web_regression_once(
+    root: str,
+    program: str,
+    repo: str,
+    report: str,
+    scratch: str,
+    browser: str,
+    mut srv: HttpListener,
+    label: str,
+    expected: Vec<str>,
+    extra_env: Vec<(str, Option<str>)>,
+    change_during_run_in: bool,
+    fail_once_in: bool,
+    order_requests_in: u64,
+) -> (bool, bool, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { CheckFail } {
+    let change_during_run = change_during_run_in
+    let fail_once = fail_once_in
+    let order_requests = order_requests_in
+    let seen: Vec<str> = []
+    let run_env = env_with(extra_env)
+    let args: Vec<str> = [
+        "--regression", "--regression-root", repo.clone(),
+        "--browser", browser.clone(), "--confirm", browser.clone(),
+        "--expect-timeout", "800",
+        "--base-url", "http://127.0.0.1:${srv.port}",
+        "--workers", "2", "--live",
+        "--evidence", "${scratch}/evidence",
+        "--shots", "${scratch}/shots",
+        "--report", report.clone(),
+    ]
+    let child = spawn_captured(root, program, args, .Some(run_env), .Null, true)?
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 30_000u64 * 1_000_000u64
+    let exit: Option<std.sys.Exit> = .None
+    while exit is .None {
+        while next_http(mut srv) is .Some(pending) {
+            let path = pending.req.path.clone()
+            if path == "/api/inventory" {
+                if !seen.contains("inventory API") { seen.push("inventory API") }
+                reply_http(move pending, res_text(200u16, "{}"))
+            } else if path == "/payees.html" || path == "/orders.html" || path == "/shared.js" || path == "/orders.css" {
+                if path.ends_with(".html") {
+                    let name = path[1..(path.len() - 5)].clone()
+                    if !seen.contains(name) { seen.push(name) }
+                }
+                let ct = if path.ends_with(".js") { "text/javascript" }
+                    else if path.ends_with(".css") { "text/css" }
+                    else { "text/html" }
+                if path == "/payees.html" && change_during_run {
+                    change_during_run = false
+                    let _ = try { write_file("${repo}/server/stock.js", "v3")?; true } catch { CheckFail { .. } => false }
+                }
+                if path == "/orders.html" {
+                    order_requests += 1
+                    if fail_once {
+                        fail_once = false
+                        reply_http(move pending, res_bytes(200u16, ct, std.bytes.of_str("<h1>Wrong</h1>")))
+                        continue
+                    }
+                }
+                let body_opt: Option<Vec<u8>> = try { .Some(read_bytes_ok("${repo}/public${path}")?) } catch { CheckFail { .. } => .None }
+                match body_opt {
+                    .Some(body) => reply_http(move pending, res_bytes(200u16, ct, body)),
+                    .None => reply_http(move pending, res_status(500u16)),
+                }
+            } else {
+                reply_http(move pending, res_status(404u16))
+            }
+        }
+        exit = drain_child(mut child, mut out, mut err, 2_000_000u64)
+        if exit is .None && std.sys.Clock.now() >= deadline {
+            child.abort()
+            fail fail_check("${label}: timed out after 30000 ms")
+        }
+    }
+    finish_child_streams(mut child, mut out, mut err)
+    child.abort()
+    let code = match exit { .Some(st) => exit_code_u8(st), .None => 255u8 }
+    let stdout = std.text.from_utf8_lossy(out)
+    let stderr = std.text.from_utf8_lossy(err)
+    ensure_eq_u64(code.to_u64(), 0u64, "${label} exit code (${stderr})")?
+
+    let data = j_parse(read_text_ok(report)?)?
+    let sel_titles: Vec<str> = []
+    for row in j_arr(j_field(j_field(data, "regression"), "selected")) {
+        sel_titles.push(j_str(row, "title"))
+    }
+    ensure_str_vec_eq(sel_titles, expected, "${label} regression.selected")?
+
+    let spec_titles: Vec<str> = []
+    let suites = j_arr(j_field(data, "suites"))
+    ensure(!suites.is_empty(), "${label}: suites empty")?
+    for sp in j_arr(j_field(suites[0], "specs")) {
+        spec_titles.push(j_str(sp, "title"))
+    }
+    ensure_str_vec_eq(spec_titles, expected, "${label} suites[0].specs")?
+    ensure_str_vec_eq(sorted_strs(seen), sorted_strs(expected), "${label} seen")?
+    ensure_contains(stdout, "\"kind\":\"regression\"", "${label} live regression event")?
+
+    let dir = "${repo}/.git/bloodtest"
+    for f in list_names(dir)? {
+        let content = read_text_ok("${dir}/${f}")?
+        ensure_not_contains(content, "sample-private-value", "${label} ${f} private value")?
+        ensure_not_contains(content, "api/inventory", "${label} ${f} api/inventory")?
+    }
+    say("ok ${label}")
+    (change_during_run, fail_once, order_requests)
+}
+
+pub fn check_regression_web(browser: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CheckFail } {
+    let root = repo_root()
+    let scratch = make_scratch("bloodtest-regression-web")?
+    defer clean_scratch(scratch)
+    let repo = "${scratch}/application"
+    let program = "${scratch}/suite"
+    let report = "${repo}/report.json"
+    let all: Vec<str> = ["payees", "orders", "inventory API"]
+
+    build_target(root, "suites.regression_web.main", program)?
+    try {
+        std.sys.Fs.make_dir_all("${repo}/public")?
+        std.sys.Fs.make_dir_all("${repo}/server")?
+    } catch {
+        std.sys.IoError { kind, .. } => fail fail_check("mkdir failed: ${kind}"),
+    }
+    write_file("${repo}/public/payees.html", "<h1>Payees</h1><script src=\"/shared.js?v=1\"></script>")?
+    write_file("${repo}/public/orders.html", "<link rel=\"stylesheet\" href=\"/orders.css\"><h1>Orders</h1><script src=\"/shared.js\"></script>")?
+    write_file("${repo}/public/orders.css", "h1{color:red}")?
+    write_file("${repo}/public/shared.js", "console.log(1)")?
+    write_file("${repo}/server/stock.js", "v1")?
+    write_file("${repo}/bloodtest.regression.json", "{\"staticRoot\":\"public\",\"routes\":{\"/api/inventory\":[\"server/\"]}}")?
+    let git_res = run_plain(repo, "git", ["init", "-q"])?
+    ensure(git_res.code == 0, "git init failed: ${git_res.stderr}")?
+
+    let srv = listen_http(false)?
+    defer close_http(move srv)
+
+    let _ = run_web_regression_once(root, program, repo, report, scratch, browser, mut srv, "initial discovery", all.clone(), [], false, false, 0u64)?
+    let _ = run_web_regression_once(root, program, repo, report, scratch, browser, mut srv, "no changes including the generated report", [], [], false, false, 0u64)?
+    write_file("${repo}/public/orders.css", "h1{color:green}")?
+    let _ = run_web_regression_once(root, program, repo, report, scratch, browser, mut srv, "CSS loaded by one page", ["orders"], [], false, false, 0u64)?
+    write_file("${repo}/public/shared.js", "console.log(2)")?
+    let _ = run_web_regression_once(root, program, repo, report, scratch, browser, mut srv, "script loaded by two pages", ["payees", "orders"], [], false, false, 0u64)?
+    write_file("${repo}/server/stock.js", "v2")?
+    let _ = run_web_regression_once(root, program, repo, report, scratch, browser, mut srv, "API source mapped from request", ["inventory API"], [], false, false, 0u64)?
+    write_file("${repo}/public/payees.html", "<h1>Payees</h1><script src=\"/shared.js\"></script><p>New</p>")?
+    let _ = run_web_regression_once(root, program, repo, report, scratch, browser, mut srv, "one changed document", ["payees"], [], false, false, 0u64)?
+    write_file("${repo}/public/payees.html", "<h1>Payees</h1><p>Updated</p>")?
+    let _ = run_web_regression_once(root, program, repo, report, scratch, browser, mut srv, "file edited during test execution", ["payees"], [], true, false, 0u64)?
+    let _ = run_web_regression_once(root, program, repo, report, scratch, browser, mut srv, "concurrent edit preserved the last good baseline", ["payees", "inventory API"], [], false, false, 0u64)?
+
+    write_file("${repo}/public/orders.css", "h1{color:blue}")?
+    let st = run_web_regression_once(root, program, repo, report, scratch, browser, mut srv, "second browser repeats just the failed selection", ["orders"], [], false, true, 0u64)?
+    ensure_eq_u64(st.2, 2u64, "orderRequests == 2")?
+    let retry = j_parse(read_text_ok(report)?)?
+    ensure_eq_u64(j_u64(j_field(retry, "stats"), "flaky"), 1u64, "retry.stats.flaky")?
+    let result = j_arr(j_field(j_arr(j_field(j_arr(j_field(retry, "suites"))[0], "specs"))[0], "tests"))[0]
+    ensure_eq(j_str(result, "status"), "flaky", "result.status")?
+    let results = j_arr(j_field(result, "results"))
+    ensure_eq_u64(results.len(), 2u64, "retry results len")?
+    ensure_eq_u64(j_u64(results[0], "retry"), 0u64, "retry 0")?
+    ensure_eq(j_str(results[0], "status"), "failed", "retry 0 status")?
+    ensure_eq_u64(j_u64(results[1], "retry"), 1u64, "retry 1")?
+    ensure_eq(j_str(results[1], "status"), "passed", "retry 1 status")?
+    let ev0 = ""
+    let ev1 = ""
+    for att in j_arr(j_field(results[0], "attachments")) {
+        if j_str(att, "name") == "evidence" { ev0 = j_str(att, "path") }
+    }
+    for att in j_arr(j_field(results[1], "attachments")) {
+        if j_str(att, "name") == "evidence" { ev1 = j_str(att, "path") }
+    }
+    ensure(!ev0.is_empty() && !ev1.is_empty() && ev0 != ev1, "distinct evidence paths")?
+    ensure_eq(j_str(j_parse(read_text_ok(ev0)?)?, "status"), "failed", "evidence[0].status")?
+    ensure_eq(j_str(j_parse(read_text_ok(ev1)?)?, "status"), "passed", "evidence[1].status")?
+    let shot = read_bytes_ok("${scratch}/shots/1.png")?
+    ensure(!shot.is_empty(), "shots/1.png non-empty")?
+
+    let _ = run_web_regression_once(root, program, repo, report, scratch, browser, mut srv, "a recovered retry does not advance a clean baseline", ["orders"], [], false, false, 0u64)?
+    let _ = run_web_regression_once(root, program, repo, report, scratch, browser, mut srv, "changed runtime intent", all, [("BLOODTEST_REQUIREMENT", .Some("A new acceptance condition"))], false, false, 0u64)?
+}
+
+fn run_req_once(
+    root: str,
+    program: str,
+    report_path: str,
+    browser: str,
+    mut srv: HttpListener,
+    base_env: Vec<str>,
+    label: str,
+    extra_args: Vec<str>,
+    expected: Vec<str>,
+    want_code: u8,
+    extra_env: Vec<(str, str)>,
+    count: u64,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { CheckFail } {
+    remove_quiet(report_path)
+    let args: Vec<str> = [
+        "--browser", browser.clone(),
+        "--base-url", "http://127.0.0.1:${srv.port}",
+        "--report", report_path.clone(),
+        "--workers", "1", "--live",
+    ]
+    for a in extra_args { args.push(a.clone()) }
+    let run_env = base_env.clone()
+    for kv in extra_env { run_env.push("${kv.0}=${kv.1}") }
+
+    let child = spawn_captured(root, program, args, .Some(run_env), .Null, true)?
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 30_000u64 * 1_000_000u64
+    let exit: Option<std.sys.Exit> = .None
+    while exit is .None {
+        while next_http(mut srv) is .Some(pending) {
+            if pending.req.path == "/api/inventory" {
+                reply_http(move pending, res_json(200u16, "{\"count\":${count}}"))
+            } else {
+                reply_http(move pending, res_html(200u16, "<h1>Payees</h1>"))
+            }
+        }
+        exit = drain_child(mut child, mut out, mut err, 2_000_000u64)
+        if exit is .None && std.sys.Clock.now() >= deadline {
+            child.abort()
+            fail fail_check("${label}: timed out after 30000 ms")
+        }
+    }
+    finish_child_streams(mut child, mut out, mut err)
+    child.abort()
+    let code = match exit { .Some(st) => exit_code_u8(st), .None => 255u8 }
+    let stdout = std.text.from_utf8_lossy(out)
+    let stderr = std.text.from_utf8_lossy(err)
+    ensure_eq_u64(code.to_u64(), want_code.to_u64(), "${label} exit code (${stderr})")?
+
+    let report = j_parse(read_text_ok(report_path)?)?
+    let spec_titles: Vec<str> = []
+    let suites = j_arr(j_field(report, "suites"))
+    ensure(!suites.is_empty(), "${label}: suites empty")?
+    for sp in j_arr(j_field(suites[0], "specs")) {
+        spec_titles.push(j_str(sp, "title"))
+    }
+    ensure_str_vec_eq(spec_titles, expected, "${label} specs")?
+    if j_has(report, "coverage") && !(j_field(report, "coverage") is .Null) {
+        ensure_contains(stdout, "\"kind\":\"coverage\"", "${label} live coverage event")?
+    }
+    say("ok ${label}")
+    report
+}
+
+fn j_set_field(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value fails { CheckFail } {
+    match obj {
+        .Object { keys, values } => {
+            let ks = keys.clone()
+            let vs = values.clone()
+            let replaced = false
+            for i in 0..ks.len() {
+                if ks[i] == key {
+                    vs[i] = val.clone()
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                ks.push(key.clone())
+                vs.push(val.clone())
+            }
+            std.json.Value.Object { keys: ks, values: vs }
+        },
+        _ => fail fail_check("expected JSON object"),
+    }
+}
+
+pub fn check_requirements(browser: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CheckFail } {
+    let root = repo_root()
+    let scratch = make_scratch("bloodtest-requirements")?
+    defer clean_scratch(scratch)
+    let app = "${scratch}/app"
+    let program = "${scratch}/suite"
+    let report_path = "${scratch}/report.json"
+    let req_file = "${scratch}/requirements.json"
+    let prev_file = "${scratch}/base.json"
+    let original = read_text_ok("${root}/test/requirements.json")?
+    let env = env_with([], ["BLOODTEST_", "GIT_"])
+
+    try {
+        std.sys.Fs.make_dir_all(app)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail fail_check("mkdir failed: ${kind}"),
+    }
+    git_cmd(app, ["init", "-q"], env)?
+    git_cmd(app, [
+        "-c", "user.email=test@example.invalid",
+        "-c", "user.name=Fixture",
+        "-c", "commit.gpgsign=false",
+        "-c", "core.hooksPath=/dev/null",
+        "commit", "--allow-empty", "-qm", "base",
+    ], env)?
+    write_file(prev_file, original)?
+    write_file(req_file, original)?
+    build_target(root, "suites.requirements.main", program)?
+
+    let srv = listen_http(false)?
+    defer close_http(move srv)
+
+    let inventory: Vec<str> = ["--requirements", req_file.clone()]
+    let regression: Vec<str> = ["--regression", "--regression-root", app.clone()]
+    let ci: Vec<str> = ["--regression", "--regression-root", app.clone(), "--since", "HEAD"]
+    let compare: Vec<str> = [
+        "--regression", "--regression-root", app.clone(), "--since", "HEAD",
+        "--requirements", req_file.clone(), "--requirements-base", prev_file.clone(),
+    ]
+    let strict: Vec<str> = ["--requirements", req_file.clone(), "--require-coverage"]
+    let both: Vec<str> = ["payees", "inventory API"]
+
+    let green = run_req_once(root, program, report_path, browser, mut srv, env, "verified from executed assertions", strict, both, 0u8, [], 8u64)?
+    ensure_eq_u64(j_u64(j_field(j_field(green, "coverage"), "summary"), "verified"), 2u64, "green verified")?
+    ensure(j_bool(j_field(green, "coverage"), "complete"), "green complete")?
+    let rules = j_arr(j_field(j_field(green, "bloodtest"), "rules"))
+    ensure_eq_u64(rules.len(), 1u64, "green rules len")?
+    ensure_eq(j_str(rules[0], "rule"), "STOCK-01", "green rule")?
+    ensure_eq_u64(j_u64(rules[0], "passed"), 2u64, "green passed")?
+    ensure_eq_u64(j_u64(rules[0], "failed"), 0u64, "green failed")?
+    ensure_eq_u64(j_arr(j_field(rules[0], "exercisedOnly")).len(), 0u64, "green exercisedOnly")?
+
+    let sel_args: Vec<str> = [
+        "--regression", "--regression-root", app.clone(),
+        "--requirements", req_file.clone(), "--cases", "stock", "--compare", browser.clone(),
+    ]
+    let selected = run_req_once(root, program, report_path, browser, mut srv, env, "case filter and second browser use the same selection", sel_args, ["inventory API"], 0u8, [], 8u64)?
+    ensure_eq_u64(j_u64(j_field(j_field(selected, "coverage"), "summary"), "verified"), 1u64, "selected verified")?
+    ensure_eq_u64(j_u64(j_field(j_field(selected, "coverage"), "summary"), "untested"), 1u64, "selected untested")?
+    let bt_tests = j_arr(j_field(j_field(selected, "bloodtest"), "tests"))
+    ensure_eq_u64(bt_tests.len(), 1u64, "selected tests len")?
+    ensure_eq(j_str(j_field(bt_tests[0], "case"), "id"), "stock", "selected case id")?
+    let bt_browsers = j_arr(j_field(j_field(selected, "bloodtest"), "browsers"))
+    ensure_eq_u64(bt_browsers.len(), 1u64, "selected browsers len")?
+    ensure_eq(j_str(bt_browsers[0], "verdict"), "alike", "selected browser verdict")?
+    ensure_eq(j_str(j_arr(j_field(j_field(selected, "regression"), "omitted"))[0], "reason"), "excluded by --cases", "selected omitted reason")?
+
+    let red = run_req_once(root, program, report_path, browser, mut srv, env, "wrong count despite a successful API status", strict, both, 1u8, [], 0u64)?
+    let red_req1 = j_arr(j_field(j_field(red, "coverage"), "requirements"))[1]
+    ensure_eq(j_str(red_req1, "status"), "failed", "red req[1] status")?
+    let found_count = false
+    for c in j_arr(j_field(red_req1, "criteria")) {
+        if j_str(c, "id") == "count" {
+            found_count = true
+            ensure_eq(j_str(j_arr(j_field(c, "evidence"))[0], "status"), "failed", "red count evidence status")?
+        }
+    }
+    ensure(found_count, "red count criterion found")?
+
+    let reg_inv: Vec<str> = [
+        "--regression", "--regression-root", app.clone(), "--requirements", req_file.clone(),
+    ]
+    let _ = run_req_once(root, program, report_path, browser, mut srv, env, "save local requirements baseline", reg_inv, both, 0u8, [], 8u64)?
+    let _ = run_req_once(root, program, report_path, browser, mut srv, env, "unchanged local requirements", reg_inv, [], 0u8, [], 8u64)?
+    let unchanged = run_req_once(root, program, report_path, browser, mut srv, env, "no tests run is not coverage", compare, [], 0u8, [], 8u64)?
+    ensure_eq_u64(j_u64(j_field(j_field(unchanged, "coverage"), "summary"), "untested"), 2u64, "unchanged untested")?
+
+    let next_val = j_parse(original)?
+    let next_reqs = j_arr(j_field(next_val, "requirements"))
+    let req1_criteria = j_arr(j_field(next_reqs[1], "criteria"))
+    req1_criteria.push(j_parse("{\"id\":\"unit\",\"text\":\"Show the unit of measure\"}")?)
+    let next_req1 = j_set_field(next_reqs[1].clone(), "criteria", .List { items: req1_criteria.items })?
+    next_reqs[1] = next_req1
+    let next_obj = j_set_field(next_val, "requirements", .List { items: next_reqs.items })?
+    write_file(req_file, next_obj.encode())?
+
+    let partial = run_req_once(root, program, report_path, browser, mut srv, env, "new criterion selects exactly the linked test", compare, ["inventory API"], 0u8, [], 8u64)?
+    ensure_eq_u64(j_arr(j_field(j_field(partial, "regression"), "changed")).len(), 0u64, "partial changed")?
+    ensure_eq(j_str(j_arr(j_field(j_field(partial, "regression"), "changedRequirements"))[0], "id"), "STOCK-01", "partial changedRequirements[0].id")?
+    ensure_eq_u64(j_u64(j_field(j_field(partial, "coverage"), "summary"), "partial"), 1u64, "partial summary.partial")?
+    ensure_eq_u64(j_u64(j_field(j_field(partial, "coverage"), "summary"), "untested"), 1u64, "partial summary.untested")?
+
+    let _ = run_req_once(root, program, report_path, browser, mut srv, env, "strict coverage rejects missing checks", strict, both, 1u8, [], 8u64)?
+    let _ = run_req_once(root, program, report_path, browser, mut srv, env, "empty Git diff and changed criterion locally", reg_inv, ["inventory API"], 0u8, [], 8u64)?
+    let _ = run_req_once(root, program, report_path, browser, mut srv, env, "runtime requirement outside Git", ci, both, 0u8, [("BLOODTEST_REQUIREMENT", "New business intent")], 8u64)?
+
+    write_file(req_file, original)?
+    let _ = run_req_once(root, program, report_path, browser, mut srv, env, "a runtime requirement with an owner", compare, ["payees"], 0u8, [("BLOODTEST_REQUIREMENT_ID", "PAY-01"), ("BLOODTEST_REQUIREMENT", "Updated name rule")], 8u64)?
+    let ci_inv: Vec<str> = [
+        "--regression", "--regression-root", app.clone(), "--since", "HEAD", "--requirements", req_file.clone(),
+    ]
+    let _ = run_req_once(root, program, report_path, browser, mut srv, env, "without a comparison file all inventoried rules are checked", ci_inv, both, 0u8, [], 8u64)?
+
+    let next_reqs2 = j_arr(j_field(next_obj, "requirements"))
+    next_reqs2.push(j_parse("{\"id\":\"BR-NEW\",\"tests\":[],\"intent\":\"Keep a receipt\",\"criteria\":[{\"id\":\"receipt\",\"text\":\"Receipt kept\"}]}")?)
+    let next_obj2 = j_set_field(next_obj, "requirements", .List { items: next_reqs2.items })?
+    write_file(req_file, next_obj2.encode())?
+    let gap = run_req_once(root, program, report_path, browser, mut srv, env, "new rule with no tests stays visible", compare, both, 0u8, [], 8u64)?
+    let found_br = false
+    for r in j_arr(j_field(j_field(gap, "coverage"), "requirements")) {
+        if j_str(r, "id") == "BR-NEW" {
+            found_br = true
+            ensure_eq(j_str(r, "status"), "untested", "BR-NEW status")?
+        }
+    }
+    ensure(found_br, "BR-NEW found in coverage")?
+    ensure_eq(j_str(j_field(gap, "regression"), "mode"), "full", "gap regression.mode")?
+}
