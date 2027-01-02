@@ -61,6 +61,10 @@ fn Page.observe_resource(mut p: Page, url: str) {
 }
 
 fn Page.save_resources(mut p: Page, index: u64) needs { Access } {
+    if !p.session.is_empty() {
+        let found = p.evaluate("JSON.stringify(performance.getEntriesByType('resource').map((e) => e.name))", 2_000) catch { Fault { .. } => "[]" }
+        for url in texts_of(.Some(found)) { p.observe_resource(url) }
+    }
     try { std.sys.write_text("${p.setup.claims}/${index}/resources.json", std.json.encode(p.resources))? } catch {
         std.sys.IoError { .. } => p.fail("could not record regression dependencies")
     }

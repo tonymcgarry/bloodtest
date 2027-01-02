@@ -240,7 +240,7 @@ fn run_web_regression_once(
                 reply_http(move pending, res_status(404u16))
             }
         }
-        exit = drain_child(mut child, mut out, mut err, 2_000_000u64)
+        exit = drain_child(mut child, mut out, mut err, 500_000u64)
         if exit is .None && std.sys.Clock.now() >= deadline {
             child.abort()
             fail fail_check("${label}: timed out after 30000 ms")
@@ -258,7 +258,7 @@ fn run_web_regression_once(
     for row in j_arr(j_field(j_field(data, "regression"), "selected")) {
         sel_titles.push(j_str(row, "title"))
     }
-    ensure_str_vec_eq(sel_titles, expected, "${label} regression.selected")?
+    ensure_str_vec_eq(sel_titles, expected, "${label} regression.selected (${j_field(data, "regression").encode()})")?
 
     let spec_titles: Vec<str> = []
     let suites = j_arr(j_field(data, "suites"))
@@ -391,7 +391,7 @@ fn run_req_once(
                 reply_http(move pending, res_html(200u16, "<h1>Payees</h1>"))
             }
         }
-        exit = drain_child(mut child, mut out, mut err, 2_000_000u64)
+        exit = drain_child(mut child, mut out, mut err, 500_000u64)
         if exit is .None && std.sys.Clock.now() >= deadline {
             child.abort()
             fail fail_check("${label}: timed out after 30000 ms")

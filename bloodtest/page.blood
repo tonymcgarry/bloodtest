@@ -327,6 +327,9 @@ fn Page.heard(mut p: Page, name: str, params: str, session: str) needs { Access 
     if p.setup.regression && name == "Network.requestWillBeSent" {
         p.observe_resource(json_at(params, "request.url") ?? "")
     }
+    if p.setup.regression && name == "Network.responseReceived" {
+        p.observe_resource(json_at(params, "response.url") ?? "")
+    }
     if p.setup.traced && name == "Network.requestWillBeSent" && !reads_only(json_text(json_part(at, "request") ?? "{}", "method") ?? "GET") { p.wrote = true }
     if name.starts_with("Network.") {
         if p.listening { p.heard_call(name, params) }
@@ -380,7 +383,7 @@ fn Page.attach(mut p: Page, target: str) needs { Access } fails { Fault } {
     for c in p.conditions { p.apply(c)? }
     let headers: Vec<(str, str)> = []
     for h in merged(p.setup.headers, p.wearing) { if h.0.lower() != "cookie" { headers.push(h.clone()) } }
-    if headers.len() + p.wearing.len() > 0 || p.record.on() || p.listening || p.setup.traced || p.setup.regression { let _ = p.link.post(p.session, "Network.enable", "{\"maxPostDataSize\":1000000}")? }
+    if headers.len() + p.wearing.len() > 0 || p.record.on() || p.listening || p.setup.traced || p.setup.regression { let _ = p.send("Network.enable", "{\"maxPostDataSize\":1000000}", 5_000)? }
     if p.guard is .Some(_) { p.intercepting = true }
     if p.intercepting { let _ = p.send("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\"}]}", 5_000)? }
     if headers.len() > 0 { let _ = p.send("Network.setExtraHTTPHeaders", "{\"headers\":${json(headers)}}", 5_000)? }

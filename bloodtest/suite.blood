@@ -303,8 +303,8 @@ fn Suite.end_test(mut s: Suite, index: u64, title: str, accepted: str, began: (u
     let late = if s.page.fault is .Some(_) && std.sys.Clock.now() >= s.page.until { ",\"late\":true" } else { "" }
     let known = if accepted.is_empty() { "" } else { ",\"accepted\":${quoted(accepted)}" }
     let shot = if s.page.fault is .Some(_) { s.page.shoot(s.options.shots, index) } else { "" }
-    if s.options.regression { s.page.save_resources(index) }
     let evidence = s.page.finish_evidence()
+    if s.options.regression { s.page.save_resources(index) }
     say_worker("{\"kind\":\"end\",\"index\":${index},\"title\":${quoted(title)},\"ms\":${ms},\"startedAt\":${began.0}${late}${known}${s.page.result_json()},\"shot\":${quoted(shot)},\"evidence\":${quoted(evidence)}}")
     s.page.end()
 }
